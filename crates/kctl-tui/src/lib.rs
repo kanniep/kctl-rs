@@ -1,7 +1,203 @@
-//! k9s-style multi-scope resource explorer (ratatui 0.30).
+//! k9s-style multi-scope resource explorer (ratatui 0.30 + crossterm 0.29).
 //!
-//! Milestone 1 deliverable — see docs/plan/04-tui-and-cli-ux.md.
-//! This crate stays a stub during Milestone 0 so the workspace compiles end-to-end.
+//! One current-thread event loop: crossterm EventStream + worker AppEvents +
+//! a 30fps tick multiplexed with tokio::select. All GCP I/O runs as async
+//! tasks on the same loop — no thread pools (docs/plan/02 section 5).
 
-/// Placeholder until the TUI shell lands in Milestone 1.
-pub const MILESTONE: u8 = 1;
+pub mod app;
+mod keys;
+pub mod ui;
+pub mod worker;
+
+pub use app::{App, AppEvent, ViewKind};
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use kctl_core::config::{
+    Profile, active_profile, default_mode_map, load_config, resolve_quota_project,
+};
+use kctl_core::scope::ScopeSpec;
+use kctl_gcp::{GcpClient, TokenProvider};
+
+use app::{Action, SPINNER};
+
+/// Launch options (CLI parses flags; None scope = profile org / gcloud project).
+#[derive(Debug, Clone, Default)]
+pub struct TuiOptions {
+    pub scope: Option<ScopeSpec>,
+    pub view: ViewKind,
+}
+
+/// Run the explorer. Refuses non-TTY environments (invariant: safe by default).
+pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        anyhow::bail!("kctl tui requires an interactive TTY");
+    }
+
+    let cfg = load_config().await?;
+    let profile = active_profile(&cfg).await?;
+    let quota = resolve_quota_project(None, &cfg, profile.as_ref());
+    let mut mode_map = profile
+        .as_ref()
+        .map(|p| p.mode_map())
+        .unwrap_or_else(default_mode_map);
+    let profile_name = profile
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "none".into());
+
+    let mut app = App::new(
+        profile_name,
+        quota.clone().unwrap_or_else(|| "-".into()),
+        mode_map.clone(),
+        opts.view,
+    );
+    let initial = match opts.scope {
+        Some(spec) => Some(spec),
+        None => default_scope(profile.as_ref()).await,
+    };
+
+    let tokens = Arc::new(TokenProvider::new());
+    let client = Arc::new(GcpClient::new(tokens, quota).await?);
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(256);
+    let mut cancel = CancellationToken::new();
+    if let Some(spec) = initial {
+        app.set_scope(spec.clone());
+        worker::spawn_load(
+            client.clone(),
+            spec,
+            mode_map.clone(),
+            app.generation,
+            tx.clone(),
+            cancel.child_token(),
+        );
+    } else {
+        app.loading = false;
+        app.status = "no scope — :scope org/<id> | folder/<id> | proj/<id>".into();
+    }
+
+    let mut terminal = ratatui::init();
+    // Always restore the terminal, even on panic.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ratatui::restore();
+        hook(info);
+    }));
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &mut rx,
+        &client,
+        &mut mode_map,
+        &tx,
+        &mut cancel,
+    )
+    .await;
+    ratatui::restore();
+    result
+}
+
+/// Profile org_id > active gcloud project > none (operator sets :scope).
+async fn default_scope(profile: Option<&Profile>) -> Option<ScopeSpec> {
+    if let Some(org) = profile.and_then(|p| p.org_id.as_deref()) {
+        let id = org.trim().trim_start_matches("organizations/").to_string();
+        let spec = ScopeSpec {
+            org: Some(id),
+            recursive: true,
+            ..Default::default()
+        };
+        if spec.validate().is_ok() {
+            return Some(spec);
+        }
+    }
+    if let Some(project) = kctl_gcp::auth::active_gcloud_project().await {
+        return Some(ScopeSpec {
+            projects: vec![project],
+            recursive: true,
+            ..Default::default()
+        });
+    }
+    None
+}
+
+async fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    rx: &mut mpsc::Receiver<AppEvent>,
+    client: &Arc<GcpClient>,
+    mode_map: &mut BTreeMap<String, String>,
+    tx: &mpsc::Sender<AppEvent>,
+    cancel: &mut CancellationToken,
+) -> anyhow::Result<()> {
+    let mut events = crossterm::event::EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(33));
+    loop {
+        terminal.draw(|f| ui::render(f, app))?;
+        let action = tokio::select! {
+            maybe = events.next() => match maybe {
+                Some(Ok(ev)) => keys::handle(app, ev),
+                Some(Err(e)) => anyhow::bail!("terminal event stream: {e}"),
+                None => Action::Nothing,
+            },
+            Some(ev) = rx.recv() => {
+                app.apply(ev);
+                Action::Nothing
+            }
+            _ = tick.tick() => {
+                if app.loading {
+                    app.spinner = (app.spinner + 1) % SPINNER.len();
+                }
+                Action::Nothing
+            }
+        };
+        match action {
+            Action::Reload(spec) => {
+                cancel.cancel();
+                *cancel = CancellationToken::new();
+                app.set_scope(spec.clone());
+                worker::spawn_load(
+                    client.clone(),
+                    spec,
+                    mode_map.clone(),
+                    app.generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::LoadProfile(name) => match kctl_core::config::load_profile(&name).await {
+                Ok(p) => {
+                    *mode_map = p.mode_map();
+                    app.mode_map = mode_map.clone();
+                    app.profile_name = p.name.clone();
+                    app.status = format!("profile: {}", p.name);
+                    if let Some(spec) = app.spec.clone() {
+                        cancel.cancel();
+                        *cancel = CancellationToken::new();
+                        app.set_scope(spec.clone());
+                        worker::spawn_load(
+                            client.clone(),
+                            spec,
+                            mode_map.clone(),
+                            app.generation,
+                            tx.clone(),
+                            cancel.child_token(),
+                        );
+                    }
+                }
+                Err(e) => app.status = format!("profile error: {e}"),
+            },
+            Action::Nothing => {}
+        }
+        if app.should_quit {
+            break;
+        }
+    }
+    Ok(())
+}

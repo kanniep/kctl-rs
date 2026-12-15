@@ -1,0 +1,112 @@
+//! Headless rendering snapshots (TestBackend + insta) and non-TTY safety.
+
+use kctl_core::config::default_mode_map;
+use kctl_core::scope::{CaiScope, HierarchyNode, NodeKind, ProjectNode, ScopeSpec, ScopeTree};
+use kctl_resources::CaiAdapter;
+use kctl_tui::app::{App, AppEvent, ViewKind};
+use serde_json::json;
+
+fn fixture_tree() -> ScopeTree {
+    ScopeTree {
+        roots: vec![HierarchyNode {
+            kind: NodeKind::Org,
+            id: "1".into(),
+            display_name: "org/1".into(),
+            children: vec![HierarchyNode {
+                kind: NodeKind::Folder,
+                id: "100".into(),
+                display_name: "Production".into(),
+                children: vec![HierarchyNode {
+                    kind: NodeKind::Project,
+                    id: "app-pro".into(),
+                    display_name: "app-pro".into(),
+                    children: vec![],
+                }],
+            }],
+        }],
+        projects: vec![ProjectNode {
+            project_id: "app-pro".into(),
+            project_number: "1234".into(),
+            display_name: "app-pro".into(),
+            parent: None,
+            ancestry_path: vec![],
+            ancestry_ids: vec![],
+            labels: Default::default(),
+            inferred_mode: Some("pro".into()),
+        }],
+        cai_roots: vec![CaiScope::Organization("1".into())],
+        warnings: vec![],
+    }
+}
+
+fn loaded_app() -> App {
+    let mut app = App::new(
+        "acme".into(),
+        "ops-alpha".into(),
+        default_mode_map(),
+        ViewKind::Cai,
+    );
+    app.set_scope(ScopeSpec {
+        org: Some("1".into()),
+        recursive: true,
+        ..Default::default()
+    });
+    let generation = app.generation;
+    app.apply(AppEvent::ScopeResolved {
+        generation,
+        tree: fixture_tree(),
+    });
+    let items = [
+        json!({"name": "//run.googleapis.com/projects/app-pro/locations/asia-southeast1/services/api", "assetType": "run.googleapis.com/Service", "state": "ACTIVE"}),
+        json!({"name": "//sqladmin.googleapis.com/projects/app-pro/instances/ledger", "assetType": "sqladmin.googleapis.com/Instance", "state": "RUNNABLE"}),
+        json!({"name": "//redis.googleapis.com/projects/dev-alpha/locations/asia-southeast1/instances/cache", "assetType": "redis.googleapis.com/Instance", "state": "READY"}),
+    ]
+    .iter()
+    .map(CaiAdapter::normalize)
+    .collect();
+    app.apply(AppEvent::DiscoveryDone {
+        generation,
+        items,
+        warnings: vec![],
+    });
+    app.table_state.select(Some(0));
+    app
+}
+
+fn draw(app: &mut App) -> ratatui::backend::TestBackend {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| kctl_tui::ui::render(f, app)).unwrap();
+    terminal.backend().clone()
+}
+
+#[test]
+fn main_layout_snapshot() {
+    let mut app = loaded_app();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn filter_and_inspector_snapshot() {
+    let mut app = loaded_app();
+    app.filter_text = "redis".into();
+    app.recompute_filtered();
+    app.table_state.select(Some(0));
+    app.open_inspector();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn help_overlay_snapshot() {
+    let mut app = loaded_app();
+    app.help_open = true;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[tokio::test]
+async fn run_refuses_non_tty() {
+    assert!(
+        kctl_tui::run(kctl_tui::TuiOptions::default())
+            .await
+            .is_err()
+    );
+}

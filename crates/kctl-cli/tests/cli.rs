@@ -163,3 +163,103 @@ async fn resources_tree_resolves_org_scope_via_crm() {
     );
     assert_eq!(v["cai_roots"][0]["kind"], "organization");
 }
+
+#[tokio::test]
+async fn resources_search_streams_cai_json_and_table() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v3/folders"))
+        .and(query_param("parent", "organizations/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"folders": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v3/projects"))
+        .and(query_param("parent", "organizations/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"projects": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/organizations/1:searchAllResources"))
+        .and(query_param("readMask", "*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+            {"name": "//run.googleapis.com/projects/app-pro/locations/l/services/api", "assetType": "run.googleapis.com/Service", "state": "ACTIVE"},
+            {"name": "//sqladmin.googleapis.com/projects/app-pro/instances/ledger", "assetType": "sqladmin.googleapis.com/Instance", "state": "RUNNABLE"}
+        ]})))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_CAI_ENDPOINT", server.uri())
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args(["gcp", "resources", "search", "--org", "1", "--json"]);
+    let out = cmd.assert().success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["items"][0]["project"], "app-pro");
+    assert_eq!(v["items"][0]["name"], "api");
+    assert_eq!(
+        v["items"][1]["asset_type"],
+        "sqladmin.googleapis.com/Instance"
+    );
+
+    let mut cmd = kctl();
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_CAI_ENDPOINT", server.uri())
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args(["gcp", "resources", "search", "--org", "1"]);
+    cmd.assert()
+        .success()
+        .stdout(predicates::str::contains("api"))
+        .stdout(predicates::str::contains("2 resources"));
+}
+
+#[tokio::test]
+async fn search_type_filter_is_sent_server_side() {
+    let server = MockServer::start().await;
+    for p in ["/v3/folders", "/v3/projects"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .and(query_param("parent", "organizations/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/v1/organizations/1:searchAllResources"))
+        .and(query_param("assetTypes", "redis.googleapis.com/Instance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+            {"name": "//redis.googleapis.com/projects/app-pro/locations/l/instances/cache", "assetType": "redis.googleapis.com/Instance"}
+        ]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_CAI_ENDPOINT", server.uri())
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args([
+            "gcp",
+            "resources",
+            "search",
+            "--org",
+            "1",
+            "--type",
+            "redis.googleapis.com/Instance",
+            "--json",
+        ]);
+    let out = cmd.assert().success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["items"][0]["name"], "cache");
+}

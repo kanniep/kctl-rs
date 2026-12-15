@@ -1,6 +1,6 @@
 [package]
 name = "kctl-tui"
-description = "k9s-style multi-scope resource explorer TUI (Milestone 1)."
+description = "k9s-style multi-scope resource explorer TUI (ratatui 0.30, single event loop)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,21 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+kctl-core = { workspace = true }
+kctl-gcp = { workspace = true }
+kctl-resources = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+tui-input = { workspace = true }
+tui-tree-widget = { workspace = true }
+tui-scrollview = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+serde = { workspace = true }

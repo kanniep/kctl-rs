@@ -5,9 +5,11 @@
 //! See docs/plan/03-resource-adapters.md.
 
 pub mod adapter;
+pub mod cai;
 pub mod plan;
 
 pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
+pub use cai::{CaiAdapter, CaiAsset, CaiFilter};
 pub use plan::{
     ApplyOptions, BatchMutationReport, ChangeDisposition, FieldDiff, PlannedChange, ResourceId,
 };

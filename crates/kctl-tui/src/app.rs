@@ -1,0 +1,708 @@
+//! TUI application state: pure state machine, no terminal I/O.
+//!
+//! Background workers deliver AppEvent over mpsc; stale generations are
+//! ignored so rapid rescoping never interleaves old discovery results.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use ratatui::widgets::TableState;
+use serde_json::Value;
+use tui_input::Input;
+use tui_tree_widget::{TreeItem, TreeState};
+
+use kctl_core::config::infer_mode;
+use kctl_core::scope::{HierarchyNode, NodeKind, ScopeSpec, ScopeTree};
+use kctl_resources::CaiAsset;
+
+pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const LOG_CAP: usize = 500;
+
+/// Resource views. M1 ships CAI; service views land in M2/M3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewKind {
+    #[default]
+    Cai,
+    Run,
+    Sql,
+    Redis,
+    AlloyDb,
+}
+
+impl ViewKind {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "cai" | "resources" | "assets" => Ok(Self::Cai),
+            "run" | "cloudrun" => Ok(Self::Run),
+            "sql" | "cloudsql" => Ok(Self::Sql),
+            "redis" | "memorystore" => Ok(Self::Redis),
+            "alloydb" => Ok(Self::AlloyDb),
+            other => anyhow::bail!("unknown view {other:?} (cai|run|sql|redis|alloydb)"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cai => "CAI Resources",
+            Self::Run => "Cloud Run",
+            Self::Sql => "Cloud SQL",
+            Self::Redis => "Memorystore Redis",
+            Self::AlloyDb => "AlloyDB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Tree,
+    Table,
+    Inspector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Command,
+    Filter,
+}
+
+/// Events delivered by background workers (generation-tagged against stale loads).
+#[derive(Debug)]
+pub enum AppEvent {
+    ScopeResolved {
+        generation: u64,
+        tree: ScopeTree,
+    },
+    DiscoveryChunk {
+        generation: u64,
+        root: String,
+        added: usize,
+    },
+    DiscoveryDone {
+        generation: u64,
+        items: Vec<CaiAsset>,
+        warnings: Vec<String>,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+    Log(String),
+}
+
+/// Parsed :command palette input.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Quit,
+    View(ViewKind),
+    Scope(ScopeSpec),
+    Profile(String),
+}
+
+/// Side effects the event loop must perform after a key/command.
+#[derive(Debug)]
+pub enum Action {
+    Nothing,
+    Reload(ScopeSpec),
+    LoadProfile(String),
+}
+
+/// Parse a command-palette line (pure, unit-testable).
+pub fn parse_command(raw: &str) -> Result<Command, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("empty command — try cai, scope org/<id>, profile <name>, q".into());
+    }
+    let (head, rest) = raw.split_once(' ').unwrap_or((raw, ""));
+    let rest = rest.trim();
+    match head {
+        "q" | "quit" | "exit" => Ok(Command::Quit),
+        "cai" | "resources" | "assets" => Ok(Command::View(ViewKind::Cai)),
+        "run" | "sql" | "redis" | "alloydb" => ViewKind::parse(head)
+            .map(Command::View)
+            .map_err(|e| e.to_string()),
+        "scope" => parse_scope_arg(rest).map(Command::Scope),
+        "profile" => {
+            if rest.is_empty() {
+                Err("usage: profile <name>".into())
+            } else {
+                Ok(Command::Profile(rest.to_string()))
+            }
+        }
+        other => Err(format!(
+            "unknown command {other:?} — try cai, scope org/<id>, profile <name>, q"
+        )),
+    }
+}
+
+fn parse_scope_arg(rest: &str) -> Result<ScopeSpec, String> {
+    let (kind, ids) = rest
+        .split_once('/')
+        .ok_or_else(|| "usage: scope org/<id> | folder/<id> | proj/<id>".to_string())?;
+    let ids: Vec<String> = ids
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err("empty scope id".into());
+    }
+    let numeric = |raw: &str, prefix: &str, what: &str| -> Result<String, String> {
+        let id = raw.trim_start_matches(prefix).to_string();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("invalid {what} id {id:?}: expected a numeric id"));
+        }
+        Ok(id)
+    };
+    let spec = match kind {
+        "org" | "organization" => ScopeSpec {
+            org: Some(numeric(&ids[0], "organizations/", "org")?),
+            recursive: true,
+            ..Default::default()
+        },
+        "folder" => {
+            let mut folders = Vec::new();
+            for i in &ids {
+                folders.push(numeric(i, "folders/", "folder")?);
+            }
+            ScopeSpec {
+                folders,
+                recursive: true,
+                ..Default::default()
+            }
+        }
+        "proj" | "project" => ScopeSpec {
+            projects: ids,
+            recursive: true,
+            ..Default::default()
+        },
+        other => return Err(format!("unknown scope kind {other:?} (org|folder|proj)")),
+    };
+    spec.validate().map_err(|e| e.to_string())?;
+    Ok(spec)
+}
+
+/// run.googleapis.com/Service -> run/Service (compact column).
+pub fn short_type(asset_type: &str) -> String {
+    match asset_type.split_once(".googleapis.com/") {
+        Some((svc, kind)) => format!("{svc}/{kind}"),
+        None => asset_type.to_string(),
+    }
+}
+
+fn node_identifier(node: &HierarchyNode) -> String {
+    let kind = match node.kind {
+        NodeKind::Org => "org",
+        NodeKind::Folder => "folder",
+        NodeKind::Project => "proj",
+    };
+    format!("{kind}:{}", node.id)
+}
+
+fn build_tree_items(roots: &[HierarchyNode]) -> Vec<TreeItem<'static, String>> {
+    roots
+        .iter()
+        .map(|n| {
+            let id = node_identifier(n);
+            let label = if n.kind == NodeKind::Project {
+                n.id.clone()
+            } else {
+                n.display_name.clone()
+            };
+            if n.children.is_empty() {
+                TreeItem::new_leaf(id, label)
+            } else {
+                TreeItem::new(id.clone(), label, build_tree_items(&n.children))
+                    .unwrap_or_else(|_| TreeItem::new_leaf(id, n.display_name.clone()))
+            }
+        })
+        .collect()
+}
+
+/// The full TUI state. Rendering reads it; keys/events mutate it.
+pub struct App {
+    pub generation: u64,
+    pub view: ViewKind,
+    pub spec: Option<ScopeSpec>,
+    pub scope_label: String,
+    pub tree: Option<ScopeTree>,
+    pub tree_items: Vec<TreeItem<'static, String>>,
+    pub tree_state: TreeState<String>,
+    pub tree_visible: bool,
+    pub focus: Focus,
+    pub assets: Vec<CaiAsset>,
+    pub filter_text: String,
+    pub mode_filter: Option<String>,
+    pub mode_map: BTreeMap<String, String>,
+    pub filtered: Vec<usize>,
+    pub selected: HashSet<usize>,
+    pub table_state: TableState,
+    pub input: Input,
+    pub input_mode: InputMode,
+    pub inspector: Option<Value>,
+    pub inspector_title: String,
+    pub inspector_scroll: tui_scrollview::ScrollViewState,
+    pub drawer_open: bool,
+    pub drawer_scroll: u16,
+    pub log: VecDeque<String>,
+    pub loading: bool,
+    pub spinner: usize,
+    pub status: String,
+    pub help_open: bool,
+    pub should_quit: bool,
+    pub profile_name: String,
+    pub quota_label: String,
+}
+
+impl App {
+    pub fn new(
+        profile_name: String,
+        quota_label: String,
+        mode_map: BTreeMap<String, String>,
+        view: ViewKind,
+    ) -> Self {
+        Self {
+            generation: 0,
+            view,
+            spec: None,
+            scope_label: "-".into(),
+            tree: None,
+            tree_items: vec![],
+            tree_state: TreeState::default(),
+            tree_visible: true,
+            focus: Focus::Table,
+            assets: vec![],
+            filter_text: String::new(),
+            mode_filter: None,
+            mode_map,
+            filtered: vec![],
+            selected: HashSet::new(),
+            table_state: TableState::default(),
+            input: Input::default(),
+            input_mode: InputMode::Normal,
+            inspector: None,
+            inspector_title: String::new(),
+            inspector_scroll: tui_scrollview::ScrollViewState::default(),
+            drawer_open: false,
+            drawer_scroll: 0,
+            log: VecDeque::new(),
+            loading: false,
+            spinner: 0,
+            status: String::new(),
+            help_open: false,
+            should_quit: false,
+            profile_name,
+            quota_label,
+        }
+    }
+
+    /// Begin a new scope generation (clears stale data, bumps generation).
+    pub fn set_scope(&mut self, spec: ScopeSpec) {
+        self.generation += 1;
+        self.scope_label = spec.label();
+        self.spec = Some(spec);
+        self.loading = true;
+        self.assets.clear();
+        self.filtered.clear();
+        self.selected.clear();
+        self.inspector = None;
+        if self.focus == Focus::Inspector {
+            self.focus = Focus::Table;
+        }
+        self.table_state.select(None);
+        self.status = "resolving scope…".into();
+    }
+
+    pub fn apply(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::Log(msg) => self.push_log(msg),
+            AppEvent::ScopeResolved { generation, tree } => {
+                if generation != self.generation {
+                    return;
+                }
+                for w in &tree.warnings {
+                    self.push_log(format!("[warning] {}: {}", w.scope, w.message));
+                }
+                self.tree_items = build_tree_items(&tree.roots);
+                self.tree_state.select_first();
+                if let Some(root) = tree.roots.first() {
+                    self.tree_state.open(vec![node_identifier(root)]);
+                }
+                self.tree = Some(tree);
+            }
+            AppEvent::DiscoveryChunk {
+                generation,
+                root,
+                added,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.status = format!("loading {root} (+{added})");
+            }
+            AppEvent::DiscoveryDone {
+                generation,
+                items,
+                warnings,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.assets = items;
+                self.loading = false;
+                self.selected.clear();
+                for w in warnings {
+                    self.push_log(format!("[warning] {w}"));
+                }
+                self.recompute_filtered();
+                self.status = format!("{} resources", self.filtered.len());
+            }
+            AppEvent::Error {
+                generation,
+                message,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.loading = false;
+                self.status = format!("error: {message}");
+                self.push_log(format!("[error] {message}"));
+            }
+        }
+    }
+
+    /// Client-side incremental filter + env-mode filter over loaded assets.
+    pub fn recompute_filtered(&mut self) {
+        let text = self.filter_text.trim().to_lowercase();
+        self.filtered = self
+            .assets
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                if let Some(mode) = &self.mode_filter {
+                    if infer_mode(&a.project, &self.mode_map).as_deref() != Some(mode.as_str()) {
+                        return false;
+                    }
+                }
+                if text.is_empty() {
+                    return true;
+                }
+                asset_haystack(a).contains(&text)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let len = self.filtered.len();
+        if len == 0 {
+            self.table_state.select(None);
+        } else {
+            let cur = self.table_state.selected().unwrap_or(0);
+            self.table_state.select(Some(cur.min(len - 1)));
+        }
+    }
+
+    pub fn cycle_mode(&mut self) {
+        self.mode_filter = match self.mode_filter.as_deref() {
+            None => Some("alpha".into()),
+            Some("alpha") => Some("beta".into()),
+            Some("beta") => Some("pro".into()),
+            _ => None,
+        };
+        self.recompute_filtered();
+        self.status = format!(
+            "mode filter: {} ({} shown)",
+            self.mode_filter.as_deref().unwrap_or("ALL"),
+            self.filtered.len()
+        );
+    }
+
+    pub fn current_asset(&self) -> Option<&CaiAsset> {
+        let pos = self.table_state.selected()?;
+        let idx = *self.filtered.get(pos)?;
+        self.assets.get(idx)
+    }
+
+    pub fn toggle_selection(&mut self) {
+        if let Some(pos) = self.table_state.selected() {
+            if let Some(&idx) = self.filtered.get(pos) {
+                if !self.selected.insert(idx) {
+                    self.selected.remove(&idx);
+                }
+            }
+        }
+    }
+
+    pub fn select_all_filtered(&mut self) {
+        self.selected.extend(self.filtered.iter().copied());
+    }
+
+    pub fn open_inspector(&mut self) {
+        let Some(a) = self.current_asset() else {
+            return;
+        };
+        let title = a.full_name.clone();
+        let raw = a.raw.clone();
+        self.inspector_title = title;
+        self.inspector = Some(raw);
+        self.inspector_scroll = tui_scrollview::ScrollViewState::default();
+        self.focus = Focus::Inspector;
+    }
+
+    /// Map the selected tree node to a new scope (Enter in the tree pane).
+    pub fn selected_tree_scope(&self) -> Option<ScopeSpec> {
+        let last = self.tree_state.selected().last()?;
+        let (kind, id) = last.split_once(':')?;
+        let spec = match kind {
+            "org" => ScopeSpec {
+                org: Some(id.to_string()),
+                recursive: true,
+                ..Default::default()
+            },
+            "folder" => ScopeSpec {
+                folders: vec![id.to_string()],
+                recursive: true,
+                ..Default::default()
+            },
+            "proj" => ScopeSpec {
+                projects: vec![id.to_string()],
+                recursive: true,
+                ..Default::default()
+            },
+            _ => return None,
+        };
+        spec.validate().ok()?;
+        Some(spec)
+    }
+
+    pub fn execute_command(&mut self, cmd: Command) -> Action {
+        match cmd {
+            Command::Quit => {
+                self.should_quit = true;
+                Action::Nothing
+            }
+            Command::View(ViewKind::Cai) => {
+                self.view = ViewKind::Cai;
+                match self.spec.clone() {
+                    Some(spec) => Action::Reload(spec),
+                    None => {
+                        self.status = "set a scope first: :scope org/<id>".into();
+                        Action::Nothing
+                    }
+                }
+            }
+            Command::View(other) => {
+                self.status = format!("{} view lands in M2/M3 — staying on CAI", other.label());
+                Action::Nothing
+            }
+            Command::Scope(spec) => Action::Reload(spec),
+            Command::Profile(name) => Action::LoadProfile(name),
+        }
+    }
+
+    pub fn push_log(&mut self, msg: String) {
+        if self.log.len() >= LOG_CAP {
+            self.log.pop_front();
+        }
+        self.log.push_back(msg);
+    }
+}
+
+fn asset_haystack(a: &CaiAsset) -> String {
+    format!(
+        "{} {} {} {} {} {} {}",
+        a.name,
+        a.display_name,
+        a.full_name,
+        a.asset_type,
+        a.project,
+        a.location,
+        a.labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+    .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kctl_core::config::default_mode_map;
+    use kctl_core::scope::{CaiScope, ProjectNode};
+    use kctl_resources::CaiAdapter;
+    use serde_json::json;
+
+    fn fixture_tree() -> ScopeTree {
+        ScopeTree {
+            roots: vec![HierarchyNode {
+                kind: NodeKind::Org,
+                id: "1".into(),
+                display_name: "org/1".into(),
+                children: vec![HierarchyNode {
+                    kind: NodeKind::Folder,
+                    id: "100".into(),
+                    display_name: "Production".into(),
+                    children: vec![HierarchyNode {
+                        kind: NodeKind::Project,
+                        id: "app-pro".into(),
+                        display_name: "app-pro".into(),
+                        children: vec![],
+                    }],
+                }],
+            }],
+            projects: vec![ProjectNode {
+                project_id: "app-pro".into(),
+                project_number: "1234".into(),
+                display_name: "app-pro".into(),
+                parent: None,
+                ancestry_path: vec![],
+                ancestry_ids: vec![],
+                labels: BTreeMap::new(),
+                inferred_mode: Some("pro".into()),
+            }],
+            cai_roots: vec![CaiScope::Organization("1".into())],
+            warnings: vec![],
+        }
+    }
+
+    fn fixture_assets() -> Vec<CaiAsset> {
+        [
+            json!({"name": "//run.googleapis.com/projects/app-pro/locations/l/services/api", "assetType": "run.googleapis.com/Service"}),
+            json!({"name": "//sqladmin.googleapis.com/projects/app-pro/instances/ledger", "assetType": "sqladmin.googleapis.com/Instance"}),
+            json!({"name": "//redis.googleapis.com/projects/dev-alpha/locations/l/instances/cache", "assetType": "redis.googleapis.com/Instance"}),
+        ]
+        .iter()
+        .map(CaiAdapter::normalize)
+        .collect()
+    }
+
+    fn loaded_app() -> App {
+        let mut app = App::new(
+            "acme".into(),
+            "ops-alpha".into(),
+            default_mode_map(),
+            ViewKind::Cai,
+        );
+        app.set_scope(ScopeSpec {
+            org: Some("1".into()),
+            recursive: true,
+            ..Default::default()
+        });
+        let generation = app.generation;
+        app.apply(AppEvent::ScopeResolved {
+            generation,
+            tree: fixture_tree(),
+        });
+        app.apply(AppEvent::DiscoveryDone {
+            generation,
+            items: fixture_assets(),
+            warnings: vec![],
+        });
+        app
+    }
+
+    #[test]
+    fn command_parsing() {
+        assert_eq!(parse_command("q").unwrap(), Command::Quit);
+        assert_eq!(parse_command("cai").unwrap(), Command::View(ViewKind::Cai));
+        assert_eq!(parse_command("run").unwrap(), Command::View(ViewKind::Run));
+        let Command::Scope(spec) = parse_command("scope org/123").unwrap() else {
+            panic!()
+        };
+        assert_eq!(spec.org.as_deref(), Some("123"));
+        assert!(spec.recursive);
+        let Command::Scope(spec) = parse_command("scope folder/100,200").unwrap() else {
+            panic!()
+        };
+        assert_eq!(spec.folders, vec!["100", "200"]);
+        let Command::Scope(spec) = parse_command("scope proj/app-pro,dev-alpha").unwrap() else {
+            panic!()
+        };
+        assert_eq!(spec.projects, vec!["app-pro", "dev-alpha"]);
+        assert_eq!(
+            parse_command("profile acme").unwrap(),
+            Command::Profile("acme".into())
+        );
+        assert!(parse_command("bogus").is_err());
+        assert!(parse_command("scope").is_err());
+        assert!(parse_command("scope org/abc").is_err());
+        assert!(parse_command("profile").is_err());
+    }
+
+    #[test]
+    fn filter_and_mode_and_selection() {
+        let mut app = loaded_app();
+        assert_eq!(app.filtered.len(), 3);
+        app.filter_text = "redis".into();
+        app.recompute_filtered();
+        assert_eq!(app.filtered.len(), 1);
+        app.filter_text.clear();
+        app.mode_filter = Some("pro".into());
+        app.recompute_filtered();
+        assert_eq!(app.filtered.len(), 2);
+        app.mode_filter = None;
+        app.recompute_filtered();
+        app.table_state.select(Some(0));
+        app.toggle_selection();
+        assert_eq!(app.selected.len(), 1);
+        app.toggle_selection();
+        assert!(app.selected.is_empty());
+        app.select_all_filtered();
+        assert_eq!(app.selected.len(), 3);
+    }
+
+    #[test]
+    fn stale_generations_ignored() {
+        let mut app = loaded_app();
+        let stale = app.generation - 1;
+        app.apply(AppEvent::DiscoveryDone {
+            generation: stale,
+            items: vec![],
+            warnings: vec![],
+        });
+        assert_eq!(app.assets.len(), 3);
+        app.apply(AppEvent::Error {
+            generation: stale,
+            message: "old".into(),
+        });
+        assert!(!app.status.contains("old"));
+    }
+
+    #[test]
+    fn tree_selection_maps_to_scope() {
+        let mut app = loaded_app();
+        app.tree_state
+            .select(vec!["org:1".into(), "folder:100".into()]);
+        let spec = app.selected_tree_scope().unwrap();
+        assert_eq!(spec.folders, vec!["100"]);
+        app.tree_state.select(vec![
+            "org:1".into(),
+            "folder:100".into(),
+            "proj:app-pro".into(),
+        ]);
+        let spec = app.selected_tree_scope().unwrap();
+        assert_eq!(spec.projects, vec!["app-pro"]);
+    }
+
+    #[test]
+    fn inspector_opens_raw_payload() {
+        let mut app = loaded_app();
+        app.table_state.select(Some(0));
+        app.open_inspector();
+        assert_eq!(app.focus, Focus::Inspector);
+        assert!(app.inspector.is_some());
+        assert!(app.inspector_title.contains("services/api"));
+    }
+
+    #[test]
+    fn mode_cycle_order() {
+        let mut app = loaded_app();
+        app.cycle_mode();
+        assert_eq!(app.mode_filter.as_deref(), Some("alpha"));
+        app.cycle_mode();
+        assert_eq!(app.mode_filter.as_deref(), Some("beta"));
+        app.cycle_mode();
+        assert_eq!(app.mode_filter.as_deref(), Some("pro"));
+        app.cycle_mode();
+        assert_eq!(app.mode_filter, None);
+    }
+}

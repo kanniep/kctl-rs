@@ -254,14 +254,27 @@ impl GcpClient {
     /// Lazy async stream of pages: each poll fetches exactly one page and yields
     /// its body[list_key] array. Consumers can stop early (take/filter) without
     /// paying for remaining pages — the streaming backbone for CAI/ETL flows.
-    pub fn iter_pages(
-        &self,
+    pub fn iter_pages<'a>(
+        &'a self,
         url: &str,
         list_key: &str,
         params: Vec<(String, String)>,
         page_size: u32,
         quota: bool,
-    ) -> impl futures::Stream<Item = Result<Vec<Value>, GcpApiError>> + '_ {
+    ) -> impl futures::Stream<Item = Result<Vec<Value>, GcpApiError>> + use<'a> {
+        self.iter_pages_opts(url, list_key, params, page_size, quota, None)
+    }
+
+    /// iter_pages with a per-request timeout override (CAI uses 60s reads).
+    pub fn iter_pages_opts<'a>(
+        &'a self,
+        url: &str,
+        list_key: &str,
+        params: Vec<(String, String)>,
+        page_size: u32,
+        quota: bool,
+        timeout: Option<Duration>,
+    ) -> impl futures::Stream<Item = Result<Vec<Value>, GcpApiError>> + use<'a> {
         // Arc-cloned per poll: unfold's closure is FnMut, so the async block
         // must own its captures instead of moving them out on first call.
         let url = Arc::new(url.to_string());
@@ -287,6 +300,7 @@ impl GcpClient {
                 let opts = RequestOpts {
                     params,
                     quota,
+                    timeout,
                     ..Default::default()
                 };
                 match self.request(Method::GET, &url, opts).await {

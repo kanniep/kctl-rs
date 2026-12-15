@@ -92,7 +92,7 @@ pub struct ScopeTree {
 }
 
 /// Validated, normalized scope input (Org | Folder(s) | Project(s) | file).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeSpec {
     pub org: Option<String>,
     pub folders: Vec<String>,

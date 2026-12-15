@@ -79,18 +79,88 @@ fn init_tracing(verbose: bool) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(LogWriter)
         .init();
+}
+
+// While the TUI owns the terminal, tracing must never write to stdout/stderr
+// (invariant: route logs to ~/.cache/kctl/kctl.log instead).
+static TUI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOG_FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+    std::sync::OnceLock::new();
+
+struct LogWriter;
+
+enum LogTarget {
+    Stderr(std::io::Stderr),
+    File(&'static std::sync::Mutex<std::fs::File>),
+}
+
+impl std::io::Write for LogTarget {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Stderr(s) => s.write(buf),
+            Self::File(m) => m.lock().expect("log file mutex").write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Stderr(s) => s.flush(),
+            Self::File(m) => m.lock().expect("log file mutex").flush(),
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = LogTarget;
+    fn make_writer(&'a self) -> Self::Writer {
+        if TUI_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            let file = LOG_FILE.get_or_init(|| {
+                let path = kctl_core::paths::cache_dir().join("kctl.log");
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+                    .map(std::sync::Mutex::new)
+            });
+            if let Some(m) = file {
+                return LogTarget::File(m);
+            }
+        }
+        LogTarget::Stderr(std::io::stderr())
+    }
 }
 
 fn is_tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-fn tui_stub() -> anyhow::Result<ExitCode> {
-    println!("The k9s-style TUI explorer lands in Milestone 1 (docs/plan/04-tui-and-cli-ux.md).");
-    println!("Meanwhile, explore scopes natively:");
-    println!("  kctl gcp resources tree --org <id> | --folder <id,...> | -p <project,...>");
+/// Launch the k9s-style explorer; scope flags optional (profile org / gcloud project fallback).
+async fn launch_tui(
+    view: Option<String>,
+    scope: &kctl_core::scope::ScopeArgs,
+) -> anyhow::Result<ExitCode> {
+    let has_scope = scope.org.is_some()
+        || !scope.folder.is_empty()
+        || !scope.project.is_empty()
+        || scope.projects_file.is_some();
+    let spec = if has_scope {
+        Some(scope.to_spec().await?)
+    } else {
+        None
+    };
+    let view = match view {
+        Some(v) => kctl_tui::ViewKind::parse(&v)?,
+        None => kctl_tui::ViewKind::default(),
+    };
+    TUI_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let result = kctl_tui::run(kctl_tui::TuiOptions { scope: spec, view }).await;
+    TUI_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+    result?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -98,24 +168,28 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
         None => {
             if is_tty() {
-                tui_stub()
+                launch_tui(None, &kctl_core::scope::ScopeArgs::default()).await
             } else {
                 Cli::command().print_help()?;
                 println!();
                 Ok(ExitCode::SUCCESS)
             }
         }
-        Some(Command::Tui { .. }) => {
+        Some(Command::Tui { view, scope }) => {
             if !is_tty() {
                 eprintln!("kctl tui requires an interactive TTY");
                 return Ok(ExitCode::from(2));
             }
-            tui_stub()
+            launch_tui(view, &scope).await
         }
         Some(Command::Gcp { cmd }) => match cmd {
             GcpCommand::Resources { cmd } => match cmd {
                 ResourcesCommand::Tree(args) => {
                     commands::resources::run_tree(&args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                ResourcesCommand::Search(args) => {
+                    commands::resources::run_search(&args, cli.quota_project.as_deref()).await?;
                     Ok(ExitCode::SUCCESS)
                 }
             },

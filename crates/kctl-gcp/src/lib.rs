@@ -4,6 +4,7 @@
 //! No TUI/terminal dependencies; progress flows over typed async channels.
 
 pub mod auth;
+pub mod cai;
 pub mod client;
 pub mod error;
 pub mod lro;

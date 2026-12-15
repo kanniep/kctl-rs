@@ -248,6 +248,20 @@ pub async fn principal_key() -> Option<String> {
     }
 }
 
+/// Active gcloud project (env CLOUDSDK_CORE_PROJECT > active config INI).
+/// Used as the TUI default scope when no profile org_id is configured.
+pub async fn active_gcloud_project() -> Option<String> {
+    if let Some(p) = env_nonempty("CLOUDSDK_CORE_PROJECT") {
+        return Some(p);
+    }
+    let sections = read_active_gcloud_config().await;
+    sections
+        .get("core")
+        .and_then(|s| s.get("project"))
+        .cloned()
+        .filter(|p| !p.is_empty())
+}
+
 fn cache_file(dir: &Path, key: &str) -> PathBuf {
     let hash = hex(&Sha256::digest(key.as_bytes()));
     dir.join(format!("{hash}.json"))

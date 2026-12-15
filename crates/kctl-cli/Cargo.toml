@@ -17,6 +17,10 @@ workspace = true
 [dependencies]
 kctl-core = { workspace = true, features = ["clap"] }
 kctl-gcp = { workspace = true }
+kctl-resources = { workspace = true }
+kctl-tui = { workspace = true }
+comfy-table = { workspace = true }
+owo-colors = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 tokio = { workspace = true }

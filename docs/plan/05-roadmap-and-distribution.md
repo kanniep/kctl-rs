@@ -11,14 +11,15 @@
 - [x] Implement unified LRO pollers (`poll_sql_operation` Cloud SQL Admin v1; `poll_aip_operation` AIP-151 for Redis/AlloyDB/Cloud Run v2) emitting `OperationEvent` over mpsc. *Background `OperationManager` registry lands with the TUI drawer in M1/M2.*
 - **Acceptance Gate (measured):** release binary **7.8 MB**; `kctl --version` median **4.8 ms** / `--help` **5.0 ms** including ~1.7 ms Python spawn-harness overhead (`/bin/true` baseline) → net process startup **~3 ms**; `--version`/`--help`/completions never build a runtime. One `current_thread` event loop, `max_blocking_threads(2)` (tokio::fs only), hickory async DNS (no getaddrinfo threadpool), bundled Mozilla TLS roots (no blocking OS cert-store reads) — see 02 section 5. **43 tests** green (`cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`), incl. wiremock gates for 403 subfolder resilience, 429 RetryInfo backoff, single 401 replay, lazy streaming pagination (`take(1)` = 1 request), quota header, and end-to-end `gcp resources tree` org/folder resolution.
 
-### Milestone 1 — Universal CAI Explorer & `k9s`-Style TUI Shell (`kctl-tui`, `kctl-resources::cai`)
-- [ ] Implement `CaiResourceAdapter` (`{org|folder|project}:searchAllResources` streaming pagination, type/query/location/mode filters, raw resource JSON inspector).
-- [ ] Implement `kctl gcp resources search` CLI subcommand (`comfy-table` + `--json`).
-- [ ] Build `kctl-tui` shell on `ratatui 0.30.2` + `crossterm 0.29` (`event-stream`):
-  - Collapsible left `Scope Hierarchy` tree (`tui-tree-widget`) with live rescoping on `Enter`.
-  - `:` command palette, `/` live filter (`tui-input`), multi-row selection (`Space` / `Ctrl-a`), JSON inspector (`tui-scrollview`), and `o` background LRO/log drawer.
-  - Automatic TTY dispatch (`kctl` -> TUI on TTY, `--help` on non-TTY).
-- **Acceptance Gate:** Headless `ratatui::backend::TestBackend` + `insta` snapshot tests verify layout rendering, scope switching, filtering, and non-TTY safety.
+### Milestone 1 — Universal CAI Explorer & `k9s`-Style TUI Shell (`kctl-tui`, `kctl-resources::cai`) — DONE
+- [x] Implement `CaiAdapter` (`{org|folder|project}:searchAllResources` lazy streaming via `iter_pages`, server-side type/query filters, client-side location/text filters, item-limit early stop, cross-root dedup, denied-root resilience, raw JSON inspector from `readMask=*`).
+- [x] Implement `kctl gcp resources search` CLI subcommand (`comfy-table` + `--json`; `--type/--query/--location/--text/--limit`, env-mode client-side filter, warnings on stderr).
+- [x] Build `kctl-tui` shell on `ratatui 0.30.2` + `crossterm 0.29` (`event-stream`), one `tokio::select!` loop (keys + worker events + 30fps tick):
+  - Collapsible left `Scope Hierarchy` tree (`tui-tree-widget`, root auto-open) with live rescoping on `Enter`; `t` focus/toggle.
+  - `:` command palette (`cai`, `scope org|folder|proj/<id>`, `profile <name>`, `q`; service views placeholder until M2/M3), `/` live filter (`tui-input`), multi-row selection (`Space` / `Ctrl-a`), `Enter` JSON inspector (`tui-scrollview`), `o` log drawer (LRO ops populate in M2), `m` env-mode cycle, `R` refresh, `?` help overlay.
+  - Automatic TTY dispatch (`kctl` -> TUI on TTY, `--help` on non-TTY; `kctl tui` exits 2 on non-TTY). Gen-tagged events + `CancellationToken` drop stale loads on rapid rescoping. Tracing routed to `~/.cache/kctl/kctl.log` while the TUI owns the terminal.
+- **Acceptance Gate (measured):** **66 tests** green workspace-wide, incl. 3 `insta` `TestBackend` snapshots (main layout, filter+inspector, help overlay), non-TTY refusal, command parsing, stale-generation rejection, tree->scope mapping, and wiremock CAI streaming/limit/dedup gates; `clippy -D warnings` clean.
+- *Notes:* `throbber-widgets-tui` replaced by a built-in braille spinner (fewer deps); `indicatif`/`jiff` deferred to M2; service action keys (`w/u/r/s/l`) land with M2/M3 adapters.
 
 ### Milestone 2 — Cloud SQL, Memorystore Redis & AlloyDB Adapters
 - [ ] Implement two-stage CAI pre-filter + live service hydration for `CloudSqlAdapter`, `RedisAdapter`, and `AlloyDbAdapter` across `org | folder | project` scopes.

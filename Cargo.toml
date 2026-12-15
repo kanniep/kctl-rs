@@ -17,11 +17,13 @@ repository = "https://github.com/kanniep/kctl-rs"
 
 # NOTE: docs/plan/00-README.md pins the full Phase-1 crate manifest. Entries are
 # activated here as milestones land (cargo warns on unused workspace deps).
-# M1 adds: ratatui/crossterm/tui-*/comfy-table/owo-colors/indicatif/insta/jiff.
-# M2+ adds: csv/urlencoding. M4 adds: flate2/tar/tokio-util.
+# M1 landed: ratatui/crossterm/tui-*/comfy-table/owo-colors/insta/tokio-util.
+# M2 adds: indicatif/jiff. M2+ adds: csv/urlencoding. M4 adds: flate2/tar.
 [workspace.dependencies]
 kctl-core = { path = "crates/kctl-core" }
 kctl-gcp = { path = "crates/kctl-gcp" }
+kctl-resources = { path = "crates/kctl-resources" }
+kctl-tui = { path = "crates/kctl-tui" }
 
 # CLI & shell completions
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -50,6 +52,18 @@ anyhow = "1.0.105"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 
+# TUI (ratatui 0.30 modular release + crossterm 0.29 async event-stream)
+ratatui = { version = "0.30.2", features = ["crossterm", "layout-cache"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+tui-input = { version = "0.15.6", features = ["ratatui-crossterm"] }
+tui-tree-widget = "0.24.1"
+tui-scrollview = "0.6.8"
+tokio-util = { version = "0.7.20", features = ["rt"] }
+
+# Non-TUI CLI rendering
+comfy-table = "8.0.1"
+owo-colors = { version = "4.4.2", features = ["supports-colors"] }
+
 # Integrity (token cache keys now; self-update checksums in M4)
 sha2 = "0.11.3"
 
@@ -57,6 +71,7 @@ sha2 = "0.11.3"
 wiremock = "0.6.5"
 assert_cmd = "2.2.2"
 predicates = "3.1"
+insta = { version = "1.49.0", features = ["json"] }
 tempfile = "3.19"
 
 [workspace.lints.cargo]
