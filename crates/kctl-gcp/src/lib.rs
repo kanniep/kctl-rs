@@ -7,10 +7,12 @@ pub mod auth;
 pub mod cai;
 pub mod client;
 pub mod error;
+pub mod errorreporting;
 pub mod logging;
 pub mod lro;
 pub mod monitoring;
 pub mod scope;
+pub mod trace;
 
 pub use auth::TokenProvider;
 pub use client::{GcpClient, RequestOpts, ensure_crypto_provider, plain_https_client};

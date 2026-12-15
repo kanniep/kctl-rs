@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod cai;
 pub mod cloudrun;
+pub mod investigate;
 pub mod maintenance;
 pub mod observability;
 pub mod plan;

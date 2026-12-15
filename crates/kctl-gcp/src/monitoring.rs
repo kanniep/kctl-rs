@@ -162,3 +162,81 @@ pub async fn query_time_series(
         .await?;
     Ok(raws.iter().map(parse_time_series).collect())
 }
+
+/// A normalized alerting incident (read-only Monitoring v3 Alert).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Alert {
+    pub name: String,
+    pub state: String,
+    pub policy_name: String,
+    pub condition_name: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub resource_type: String,
+    pub resource_labels: BTreeMap<String, String>,
+    pub summary: String,
+}
+
+fn parse_alert(v: &Value) -> Alert {
+    let resource = v.get("resource").cloned().unwrap_or(Value::Null);
+    let condition = v.get("conditionName").and_then(Value::as_str).unwrap_or("");
+    Alert {
+        name: v
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        state: v
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("STATE_UNSPECIFIED")
+            .to_string(),
+        policy_name: v
+            .get("policyName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        condition_name: condition.to_string(),
+        start_time: v
+            .get("startTime")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        end_time: v
+            .get("endTime")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        resource_type: resource
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        resource_labels: labels_map(resource.get("labels").unwrap_or(&Value::Null)),
+        summary: v
+            .get("summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(condition)
+            .to_string(),
+    }
+}
+
+/// List alerting incidents for a project (optionally filtered by state, e.g. OPEN).
+pub async fn list_alerts(
+    client: &GcpClient,
+    base: &str,
+    project: &str,
+    state: Option<&str>,
+    page_size: usize,
+) -> Result<Vec<Alert>, GcpApiError> {
+    let url = format!("{}/projects/{}/alerts", base.trim_end_matches('/'), project);
+    let mut params = vec![("pageSize".to_string(), page_size.to_string())];
+    if let Some(s) = state {
+        params.push(("filter".to_string(), format!("state=\"{s}\"")));
+    }
+    let raws = client
+        .list_all(&url, "alerts", params, page_size as u32, true)
+        .await?;
+    Ok(raws.iter().map(parse_alert).collect())
+}
