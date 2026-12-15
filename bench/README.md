@@ -53,7 +53,8 @@ Criterion HTML reports land in `target/criterion/`.
 |---|---|---|---|
 | tui/recompute_filtered_1000 | 3.07 ms | 2.04 ms | **-33%** |
 | tui/recompute_filtered_10000 | 37.3 ms | 23.1 ms | **-38%** |
-| tui/render_frame_1000 | 8.74 ms | ~7.5 ms | borrowed cells (noise-dominated) |
+| tui/render_frame_1000 | 8.74 ms | 1.16 ms | **-82%** (windowing) |
+| tui/render_frame_10000 | O(fleet) | 1.15 ms | **O(viewport)** — flat vs fleet size |
 | resources/sql/plan_1000 | 1.25 ms | — | fleet dry-run plan |
 | resources/run/nat_summary_1000 | 1.71 ms | — | NAT math |
 | gcp/list_all_500_loopback | 1.63 ms | — | ~306k items/s loopback |
@@ -74,13 +75,15 @@ HTTP/2 + JSON + paging path without GCP quota.
    10k-row org (-38%).
 2. **Borrowed render cells**: `render_table` builds cells from `&str` borrowed
    from row data instead of `String::clone()` per cell per frame.
+3. **Render windowing**: `render_table` now constructs only the visible viewport
+   (~37 rows) per frame, not the whole filtered fleet, with a selection-derived
+   scroll offset and a viewport-local `TableState`. Render is now **O(viewport)**:
+   1k and 10k rows both draw in ~1.15 ms (-82% / -95% vs the old O(fleet) path).
+   Selection highlight, `▶` symbol, and `[x]` markers are preserved (snapshots
+   unchanged).
 
 ## Known future work (not yet done)
 
-- **Render windowing**: `render_table` constructs a `Row` for *every* filtered
-  item each frame; ratatui only paints the viewport. For 10k+ row fleets, build
-  only the visible window (~40 rows) to make render O(viewport) not O(fleet).
-  Deferred: needs manual scroll-offset handling and would churn TUI snapshots.
 - **Incremental filtering**: narrowing re-filters only the previous match set.
 - **sha2 ASM**: the `sha2` crate has no ASM acceleration here; a one-shot update
   hash of 8 MB at ~74 ms is acceptable, so not prioritized.

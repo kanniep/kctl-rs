@@ -205,8 +205,19 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
             ],
         )
     };
-    let rows: Vec<Row> = app
-        .filtered
+    // Window to the visible viewport: construct only ~viewport rows per frame
+    // instead of the whole filtered fleet (ratatui paints only the viewport).
+    // Offset is derived from the selection so it needs no persisted state.
+    let visible = area.height.saturating_sub(3) as usize; // 2 borders + 1 header
+    let total = app.filtered.len();
+    let sel = app.table_state.selected().unwrap_or(0);
+    let offset = if visible == 0 || total <= visible || sel < visible {
+        0
+    } else {
+        (sel + 1 - visible).min(total - visible)
+    };
+    let end = (offset + visible).min(total);
+    let rows: Vec<Row> = app.filtered[offset..end]
         .iter()
         .map(|&idx| {
             let row = &app.rows[idx];
@@ -273,7 +284,14 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
         )
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("▶ ");
-    f.render_stateful_widget(table, area, &mut app.table_state);
+    // Render the window with a viewport-local state (offset 0); the global
+    // selection lives in app.table_state and drives navigation/offset above.
+    let mut window_state = ratatui::widgets::TableState::default().with_selected(if total == 0 {
+        None
+    } else {
+        Some(sel - offset)
+    });
+    f.render_stateful_widget(table, area, &mut window_state);
 }
 
 fn render_inspector(f: &mut Frame, area: Rect, app: &mut App) {

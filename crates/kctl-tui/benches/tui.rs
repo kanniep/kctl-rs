@@ -57,20 +57,17 @@ fn bench_filter(c: &mut Criterion) {
 }
 
 fn bench_render(c: &mut Criterion) {
-    c.bench_function("tui/render_frame_1000", |b| {
-        b.iter_batched(
-            || {
-                let app = app_with(1000, "");
-                let terminal =
-                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-                (app, terminal)
-            },
-            |(mut app, mut term)| {
+    for n in [1000usize, 10000] {
+        // Build the fleet ONCE outside the timed loop so we measure only the
+        // per-frame draw (windowed render), not app construction/filtering.
+        let mut app = app_with(n, "");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        c.bench_function(&format!("tui/render_frame_{n}"), |b| {
+            b.iter(|| {
                 term.draw(|f| kctl_tui::ui::render(f, &mut app)).unwrap();
-            },
-            BatchSize::SmallInput,
-        );
-    });
+            });
+        });
+    }
 }
 
 criterion_group!(benches, bench_filter, bench_render);
