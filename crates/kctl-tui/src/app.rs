@@ -6,6 +6,7 @@
 //! confirmation, and live LRO operation tracking.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use ratatui::widgets::TableState;
 use serde_json::Value;
@@ -14,9 +15,13 @@ use tui_tree_widget::{TreeItem, TreeState};
 
 use kctl_core::config::infer_mode;
 use kctl_core::scope::{HierarchyNode, NodeKind, ScopeSpec, ScopeTree};
+use kctl_gcp::logging::LogEntry;
 use kctl_gcp::lro::OperationEvent;
 use kctl_resources::cloudrun::{self, CloudRunAdapter, NatSummary, RunMutation, RunResource};
 use kctl_resources::maintenance::{self, MaMutation};
+use kctl_resources::observability::{
+    MetricSeries, ObsTarget, Range, target_from_ma, target_from_run,
+};
 use kctl_resources::{
     BatchMutationReport, CaiAsset, ChangeDisposition, MaResource, MaintenanceAdapter,
     PlannedChange, ResourceAdapter, ResourceId, ServiceKind,
@@ -213,6 +218,11 @@ pub enum AppEvent {
         warnings: Vec<String>,
     },
     Operation(OperationEvent),
+    MonitorData {
+        generation: u64,
+        metrics: Vec<MetricSeries>,
+        logs: Vec<LogEntry>,
+    },
     ApplyDone {
         generation: u64,
         report: BatchMutationReport,
@@ -244,6 +254,8 @@ pub enum Action {
         mutation: AnyMutation,
         targets: AnyTargets,
     },
+    OpenMonitor(ObsTarget),
+    RefreshMonitor,
 }
 
 /// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.
@@ -316,6 +328,7 @@ pub enum Modal {
     NatAudit {
         summary: NatSummary,
     },
+    Monitor(Box<MonitorState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +337,49 @@ pub enum FormKind {
     Reschedule,
     Deny,
     Scale,
+}
+
+/// Which pane of the monitoring drill-down is focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorTab {
+    Metrics,
+    Logs,
+}
+
+/// Live observability drill-down for one resource (metrics charts + log tail).
+#[derive(Debug)]
+pub struct MonitorState {
+    pub target: ObsTarget,
+    pub tab: MonitorTab,
+    pub range: Range,
+    pub metrics: Vec<MetricSeries>,
+    pub logs: Vec<LogEntry>,
+    pub metric_sel: usize,
+    pub log_scroll: u16,
+    pub severity: Option<String>,
+    pub loading: bool,
+    pub generation: u64,
+    pub next_refresh: Instant,
+    pub error: Option<String>,
+}
+
+impl MonitorState {
+    pub fn new(target: ObsTarget, generation: u64) -> Self {
+        Self {
+            target,
+            tab: MonitorTab::Metrics,
+            range: Range::H1,
+            metrics: vec![],
+            logs: vec![],
+            metric_sel: 0,
+            log_scroll: 0,
+            severity: None,
+            loading: true,
+            generation,
+            next_refresh: Instant::now(),
+            error: None,
+        }
+    }
 }
 
 /// Parse a command-palette line (pure, unit-testable).
@@ -615,6 +671,24 @@ impl App {
                             r["name"].as_str().unwrap_or("-"),
                             r["error"].as_str().unwrap_or("unknown")
                         ));
+                    }
+                }
+            }
+            AppEvent::MonitorData {
+                generation,
+                metrics,
+                logs,
+            } => {
+                if let Modal::Monitor(state) = &mut self.modal {
+                    if state.generation == generation {
+                        state.metrics = metrics;
+                        state.logs = logs;
+                        state.loading = false;
+                        state.error = None;
+                        state.next_refresh = Instant::now() + Duration::from_secs(15);
+                        if state.metric_sel >= state.metrics.len() {
+                            state.metric_sel = state.metrics.len().saturating_sub(1);
+                        }
                     }
                 }
             }
@@ -1033,6 +1107,82 @@ impl App {
         let summary =
             cloudrun::nat_summary_from_run(&self.scope_label, &resources, &self.mode_map, true);
         self.modal = Modal::NatAudit { summary };
+    }
+
+    /// Open the monitoring drill-down for the current resource (M key).
+    pub fn open_monitor(&mut self) -> Action {
+        let target = match self.current_row() {
+            Some(Row::Run(r)) => target_from_run(r),
+            Some(Row::Ma(r)) => target_from_ma(r),
+            _ => {
+                self.status = "monitoring requires a run/sql/redis/alloydb resource".into();
+                return Action::Nothing;
+            }
+        };
+        let generation = self.generation;
+        self.modal = Modal::Monitor(Box::new(MonitorState::new(target.clone(), generation)));
+        Action::OpenMonitor(target)
+    }
+
+    pub fn monitor_toggle_tab(&mut self) {
+        if let Modal::Monitor(s) = &mut self.modal {
+            s.tab = match s.tab {
+                MonitorTab::Metrics => MonitorTab::Logs,
+                MonitorTab::Logs => MonitorTab::Metrics,
+            };
+        }
+    }
+
+    pub fn monitor_range(&mut self, next: bool) -> Action {
+        if let Modal::Monitor(s) = &mut self.modal {
+            s.range = if next { s.range.next() } else { s.range.prev() };
+            s.loading = true;
+            return Action::RefreshMonitor;
+        }
+        Action::Nothing
+    }
+
+    pub fn monitor_refresh(&mut self) -> Action {
+        if let Modal::Monitor(s) = &mut self.modal {
+            s.loading = true;
+            return Action::RefreshMonitor;
+        }
+        Action::Nothing
+    }
+
+    pub fn monitor_nav(&mut self, delta: i32) {
+        if let Modal::Monitor(s) = &mut self.modal {
+            match s.tab {
+                MonitorTab::Metrics => {
+                    let n = s.metrics.len();
+                    if n > 0 {
+                        let cur = s.metric_sel as i32;
+                        s.metric_sel = (cur + delta).clamp(0, n as i32 - 1) as usize;
+                    }
+                }
+                MonitorTab::Logs => {
+                    if delta > 0 {
+                        s.log_scroll = s.log_scroll.saturating_add(delta as u16);
+                    } else {
+                        s.log_scroll = s.log_scroll.saturating_sub((-delta) as u16);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn monitor_cycle_severity(&mut self) -> Action {
+        if let Modal::Monitor(s) = &mut self.modal {
+            s.severity = match s.severity.as_deref() {
+                None => Some("WARNING".into()),
+                Some("WARNING") => Some("ERROR".into()),
+                Some("ERROR") => Some("CRITICAL".into()),
+                _ => None,
+            };
+            s.loading = true;
+            return Action::RefreshMonitor;
+        }
+        Action::Nothing
     }
 
     pub fn execute_command(&mut self, cmd: Command) -> Action {
@@ -1623,6 +1773,77 @@ mod tests {
                 .iter()
                 .all(|&i| app.rows[i].project().ends_with("-pro"))
         );
+    }
+
+    #[test]
+    fn open_monitor_run_row() {
+        let mut app = run_app(&["app-pro"]);
+        assert!(matches!(app.open_monitor(), Action::OpenMonitor(_)));
+        assert!(matches!(app.modal, Modal::Monitor(_)));
+    }
+
+    #[test]
+    fn open_monitor_cai_noop() {
+        let mut app = loaded_app();
+        assert!(matches!(app.open_monitor(), Action::Nothing));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains("run/sql/redis/alloydb"));
+    }
+
+    #[test]
+    fn monitor_interactions() {
+        let mut app = run_app(&["app-pro"]);
+        app.open_monitor();
+        app.monitor_toggle_tab();
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.tab == MonitorTab::Logs));
+        assert!(matches!(app.monitor_range(true), Action::RefreshMonitor));
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.range == Range::H6));
+        assert!(matches!(
+            app.monitor_cycle_severity(),
+            Action::RefreshMonitor
+        ));
+        assert!(
+            matches!(&app.modal, Modal::Monitor(s) if s.severity.as_deref() == Some("WARNING"))
+        );
+    }
+
+    #[test]
+    fn monitor_data_applies() {
+        use kctl_resources::observability::MetricPoint;
+        let mut app = run_app(&["app-pro"]);
+        app.open_monitor();
+        let generation = app.generation;
+        let series = MetricSeries {
+            key: "cpu".into(),
+            title: "CPU".into(),
+            unit: "%".into(),
+            points: vec![MetricPoint {
+                time: 1.0,
+                value: 2.0,
+            }],
+            current: Some(2.0),
+        };
+        let entry = LogEntry {
+            timestamp: "t".into(),
+            severity: "ERROR".into(),
+            message: "boom".into(),
+            log_name: "l".into(),
+            resource_type: "cloud_run_revision".into(),
+            resource_labels: Default::default(),
+        };
+        app.apply(AppEvent::MonitorData {
+            generation,
+            metrics: vec![series],
+            logs: vec![entry],
+        });
+        match &app.modal {
+            Modal::Monitor(s) => {
+                assert!(!s.loading);
+                assert_eq!(s.metrics.len(), 1);
+                assert_eq!(s.logs.len(), 1);
+            }
+            _ => panic!("expected monitor modal"),
+        }
     }
 
     #[test]

@@ -230,3 +230,40 @@ pub fn spawn_apply_run(
         }
     });
 }
+
+/// Spawn a monitoring fetch (curated metrics + log tail) for one resource.
+pub fn spawn_monitor(
+    client: Arc<GcpClient>,
+    target: kctl_resources::observability::ObsTarget,
+    range: kctl_resources::observability::Range,
+    severity: Option<String>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let (mon_base, log_base) = kctl_resources::observability::default_bases();
+        let now = jiff::Timestamp::now();
+        let (metrics, logs) = tokio::join!(
+            kctl_resources::observability::fetch_metrics(&client, &mon_base, &target, range, now),
+            kctl_resources::observability::fetch_logs(
+                &client,
+                &log_base,
+                &target,
+                severity.as_deref(),
+                None,
+                100
+            ),
+        );
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::MonitorData {
+                generation,
+                metrics: metrics.unwrap_or_default(),
+                logs: logs.unwrap_or_default(),
+            })
+            .await;
+    });
+}

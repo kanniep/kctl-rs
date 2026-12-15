@@ -71,6 +71,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             );
         }
         Modal::NatAudit { summary } => render_nat(f, area, summary),
+        Modal::Monitor(state) => render_monitor(f, area, state),
     }
     if app.help_open {
         render_help(f, area);
@@ -366,9 +367,9 @@ fn render_input(f: &mut Frame, area: Rect, app: &App) {
 
 fn render_hints(f: &mut Frame, area: Rect, app: &App) {
     let text = if app.view == ViewKind::Run {
-        " [:] cmd  [/] filter  [s] scale  [n] nat-audit  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
     } else if app.view.service().is_some() {
-        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
     } else {
         " [:] cmd  [/] filter  [t] tree  [Space] select  [Enter] inspect  [m] mode  [o] log  [R] refresh  [?] help  [q] quit"
     };
@@ -505,7 +506,7 @@ fn render_diff(
 fn render_help(f: &mut Frame, area: Rect) {
     let rect = popup(area, 70, 76);
     f.render_widget(Clear, rect);
-    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
+    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
     let p = Paragraph::new(text)
         .block(Block::bordered().title(Line::from(" Keybindings — Esc to close ").bold()))
         .wrap(Wrap { trim: true });
@@ -557,4 +558,163 @@ fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary) {
         )
         .wrap(Wrap { trim: false });
     f.render_widget(p, rect);
+}
+
+fn sev_color(sev: &str) -> Color {
+    match sev {
+        "ERROR" | "CRITICAL" | "ALERT" | "EMERGENCY" => Color::Red,
+        "WARNING" => Color::Yellow,
+        "INFO" | "NOTICE" => Color::Green,
+        "DEBUG" => Color::DarkGray,
+        _ => Color::Gray,
+    }
+}
+
+fn metric_value(v: Option<f64>, unit: &str) -> String {
+    match v {
+        Some(x) if unit == "B" => format!("{:.0}", x),
+        Some(x) => format!("{:.2}", x),
+        None => "-".into(),
+    }
+}
+
+fn render_metric_chart(
+    f: &mut Frame,
+    area: Rect,
+    s: &kctl_resources::observability::MetricSeries,
+    selected: bool,
+) {
+    let data: Vec<(f64, f64)> = s.points.iter().map(|p| (p.time, p.value)).collect();
+    let (xmin, xmax) = match (data.first(), data.last()) {
+        (Some(a), Some(b)) => (a.0, b.0.max(a.0 + 1.0)),
+        _ => (0.0, 1.0),
+    };
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (_, v) in &data {
+        ymin = ymin.min(*v);
+        ymax = ymax.max(*v);
+    }
+    if !ymin.is_finite() {
+        ymin = 0.0;
+        ymax = 1.0;
+    }
+    if (ymax - ymin).abs() < 1e-9 {
+        ymax = ymin + 1.0;
+    }
+    let border = if selected {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let title = format!(
+        " {}: {}{} ",
+        s.title,
+        metric_value(s.current, &s.unit),
+        s.unit
+    );
+    let ds = ratatui::widgets::Dataset::default()
+        .marker(ratatui::symbols::Marker::Braille)
+        .graph_type(ratatui::widgets::GraphType::Line)
+        .style(Style::default().fg(Color::Cyan))
+        .data(&data);
+    let chart = ratatui::widgets::Chart::new(vec![ds])
+        .block(
+            Block::bordered()
+                .border_style(Style::default().fg(border))
+                .title(Line::from(title).bold()),
+        )
+        .x_axis(ratatui::widgets::Axis::default().bounds([xmin, xmax]))
+        .y_axis(
+            ratatui::widgets::Axis::default()
+                .bounds([ymin, ymax])
+                .labels(vec![
+                    Span::from(format!("{:.1}", ymin)),
+                    Span::from(format!("{:.1}", ymax)),
+                ]),
+        );
+    f.render_widget(chart, area);
+}
+
+fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState) {
+    let rect = popup(area, 94, 90);
+    f.render_widget(Clear, rect);
+    let title = format!(
+        " Monitor: {} — {} [Tab] metrics/logs  [/] range  [r] refresh  [s] severity  [Esc] close ",
+        state.target.display,
+        state.range.label()
+    );
+    let block = Block::bordered()
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Line::from(title).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(inner);
+    let status = if state.loading {
+        format!(" {} loading…", SPINNER[0])
+    } else {
+        format!(
+            " {} metrics • {} log entries • severity: {} • auto-refresh 15s",
+            state.metrics.len(),
+            state.logs.len(),
+            state.severity.as_deref().unwrap_or("ALL")
+        )
+    };
+    f.render_widget(Paragraph::new(Line::from(status).dim()), parts[0]);
+    let body = parts[1];
+    match state.tab {
+        crate::app::MonitorTab::Metrics => {
+            let n = state.metrics.len();
+            if n == 0 {
+                f.render_widget(Paragraph::new("no metric data (yet)"), body);
+                return;
+            }
+            let cols = 2usize;
+            let rows = n.div_ceil(cols);
+            let row_constraints: Vec<Constraint> = (0..rows)
+                .map(|_| Constraint::Ratio(1, rows as u32))
+                .collect();
+            let row_areas = Layout::vertical(row_constraints).split(body);
+            for (ri, row_area) in row_areas.iter().enumerate() {
+                let col_areas =
+                    Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(*row_area);
+                for ci in 0..cols {
+                    let idx = ri * cols + ci;
+                    if idx >= n {
+                        break;
+                    }
+                    render_metric_chart(
+                        f,
+                        col_areas[ci],
+                        &state.metrics[idx],
+                        idx == state.metric_sel,
+                    );
+                }
+            }
+        }
+        crate::app::MonitorTab::Logs => {
+            let lines: Vec<Line> = state
+                .logs
+                .iter()
+                .map(|e| {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{} ", e.timestamp),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            format!("{:9} ", e.severity),
+                            Style::default().fg(sev_color(&e.severity)),
+                        ),
+                        Span::raw(e.message.chars().take(140).collect::<String>()),
+                    ])
+                })
+                .collect();
+            let p = Paragraph::new(lines)
+                .block(Block::bordered().title(Line::from(" Logs (newest first) ").bold()))
+                .scroll((state.log_scroll, 0))
+                .wrap(Wrap { trim: false });
+            f.render_widget(p, body);
+        }
+    }
 }

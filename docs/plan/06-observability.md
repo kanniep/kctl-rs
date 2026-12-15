@@ -1,6 +1,6 @@
 # 06 — TUI Observability (M5): Metrics + Logs Drill-Down
 
-> Status: M5a (transport + engine) landed; M5b (CLI) and M5c (TUI pane) in progress.
+> Status: M5a (transport + engine), M5b (CLI metrics/logs), and M5c (TUI drill-down pane) landed. 162 tests green.
 
 ## Goal
 Full-loop monitoring inside the TUI for the four explorer services (Cloud Run,

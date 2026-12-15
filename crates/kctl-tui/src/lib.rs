@@ -13,7 +13,7 @@ pub use app::{App, AppEvent, ViewKind};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -25,7 +25,8 @@ use kctl_core::config::{
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::{GcpClient, TokenProvider};
 
-use app::{Action, AnyMutation, AnyTargets, SPINNER};
+use app::{Action, AnyMutation, AnyTargets, Modal, SPINNER};
+use kctl_resources::observability::Range;
 
 /// Launch options (CLI parses flags; None scope = profile org / gcloud project).
 #[derive(Debug, Clone, Default)]
@@ -183,6 +184,17 @@ async fn event_loop(
                 if app.loading {
                     app.spinner = (app.spinner + 1) % SPINNER.len();
                 }
+                // Auto-refresh the monitoring pane on its polling deadline.
+                if let Modal::Monitor(s) = &mut app.modal {
+                    if !s.loading && Instant::now() >= s.next_refresh {
+                        s.loading = true;
+                        s.next_refresh = Instant::now() + Duration::from_secs(15);
+                        worker::spawn_monitor(
+                            client.clone(), s.target.clone(), s.range, s.severity.clone(),
+                            s.generation, tx.clone(), cancel.child_token(),
+                        );
+                    }
+                }
                 Action::Nothing
             }
         };
@@ -222,6 +234,34 @@ async fn event_loop(
                 }
                 _ => {}
             },
+            Action::OpenMonitor(target) => {
+                let (range, severity) = match &app.modal {
+                    Modal::Monitor(s) => (s.range, s.severity.clone()),
+                    _ => (Range::H1, None),
+                };
+                worker::spawn_monitor(
+                    client.clone(),
+                    target,
+                    range,
+                    severity,
+                    app.generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::RefreshMonitor => {
+                if let Modal::Monitor(s) = &app.modal {
+                    worker::spawn_monitor(
+                        client.clone(),
+                        s.target.clone(),
+                        s.range,
+                        s.severity.clone(),
+                        s.generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
+                }
+            }
             Action::LoadProfile(name) => match kctl_core::config::load_profile(&name).await {
                 Ok(p) => {
                     *mode_map = p.mode_map();

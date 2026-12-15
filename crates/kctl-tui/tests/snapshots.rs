@@ -2,9 +2,11 @@
 
 use kctl_core::config::default_mode_map;
 use kctl_core::scope::{CaiScope, HierarchyNode, NodeKind, ProjectNode, ScopeSpec, ScopeTree};
+use kctl_gcp::logging::LogEntry;
 use kctl_resources::CaiAdapter;
 use kctl_resources::cloudrun::{RunMutation, parse_run_job, parse_run_service};
 use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
+use kctl_resources::observability::{MetricPoint, MetricSeries};
 use kctl_tui::app::{App, AppEvent, Row, ViewKind};
 use serde_json::json;
 
@@ -232,6 +234,89 @@ fn nat_modal_snapshot() {
     let mut app = run_app();
     app.select_all_filtered();
     app.open_nat();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+fn monitor_app(logs_tab: bool) -> App {
+    let mut app = run_app();
+    app.open_monitor();
+    let generation = app.generation;
+    let metrics = vec![
+        MetricSeries {
+            key: "requests".into(),
+            title: "Requests".into(),
+            unit: "req".into(),
+            points: vec![
+                MetricPoint {
+                    time: 0.0,
+                    value: 1.0,
+                },
+                MetricPoint {
+                    time: 60.0,
+                    value: 5.0,
+                },
+                MetricPoint {
+                    time: 120.0,
+                    value: 3.0,
+                },
+            ],
+            current: Some(3.0),
+        },
+        MetricSeries {
+            key: "cpu".into(),
+            title: "CPU".into(),
+            unit: "%".into(),
+            points: vec![
+                MetricPoint {
+                    time: 0.0,
+                    value: 0.2,
+                },
+                MetricPoint {
+                    time: 60.0,
+                    value: 0.5,
+                },
+            ],
+            current: Some(0.5),
+        },
+    ];
+    let logs = vec![
+        LogEntry {
+            timestamp: "2023-11-14T22:13:20Z".into(),
+            severity: "ERROR".into(),
+            message: "boom".into(),
+            log_name: "l".into(),
+            resource_type: "cloud_run_revision".into(),
+            resource_labels: Default::default(),
+        },
+        LogEntry {
+            timestamp: "2023-11-14T22:12:20Z".into(),
+            severity: "INFO".into(),
+            message: "ok".into(),
+            log_name: "l".into(),
+            resource_type: "cloud_run_revision".into(),
+            resource_labels: Default::default(),
+        },
+    ];
+    app.apply(AppEvent::MonitorData {
+        generation,
+        metrics,
+        logs,
+    });
+    if logs_tab {
+        app.monitor_toggle_tab();
+    }
+    app
+}
+
+#[test]
+fn monitor_metrics_snapshot() {
+    let mut app = monitor_app(false);
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn monitor_logs_snapshot() {
+    let mut app = monitor_app(true);
     insta::assert_snapshot!(draw(&mut app));
 }
 

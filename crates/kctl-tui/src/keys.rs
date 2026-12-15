@@ -15,6 +15,10 @@ pub fn handle(app: &mut App, event: Event) -> Action {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
+    // Monitoring drill-down captures keys (separate fn to avoid modal borrows).
+    if matches!(app.modal, Modal::Monitor(_)) {
+        return handle_monitor_key(app, key);
+    }
     // Action modals capture keys first (form input / diff confirmation).
     match &mut app.modal {
         Modal::Form { kind, input, .. } => {
@@ -56,6 +60,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             return Action::Nothing;
         }
+        Modal::Monitor(_) => {}
         Modal::None => {}
     }
 
@@ -146,6 +151,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         // Cloud Run actions (:run view; guarded in App).
         KeyCode::Char('s') => app.open_action(FormKind::Scale),
         KeyCode::Char('n') => app.open_nat(),
+        KeyCode::Char('M') => return app.open_monitor(),
         KeyCode::Char('1') => return Action::SwitchView(ViewKind::Cai),
         KeyCode::Char('2') => return Action::SwitchView(ViewKind::Run),
         KeyCode::Char('3') => return Action::SwitchView(ViewKind::Sql),
@@ -192,6 +198,40 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         _ => {}
     }
     Action::Nothing
+}
+
+fn handle_monitor_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.modal = Modal::None;
+            Action::Nothing
+        }
+        KeyCode::Tab => {
+            app.monitor_toggle_tab();
+            Action::Nothing
+        }
+        KeyCode::Char(']') => app.monitor_range(true),
+        KeyCode::Char('[') => app.monitor_range(false),
+        KeyCode::Char('r') => app.monitor_refresh(),
+        KeyCode::Char('s') => app.monitor_cycle_severity(),
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.monitor_nav(1);
+            Action::Nothing
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.monitor_nav(-1);
+            Action::Nothing
+        }
+        KeyCode::PageDown => {
+            app.monitor_nav(10);
+            Action::Nothing
+        }
+        KeyCode::PageUp => {
+            app.monitor_nav(-10);
+            Action::Nothing
+        }
+        _ => Action::Nothing,
+    }
 }
 
 fn reload(app: &App) -> Action {
