@@ -1689,6 +1689,7 @@ dependencies = [
  "criterion",
  "flate2",
  "futures",
+ "jiff",
  "kctl-core",
  "kctl-gcp",
  "kctl-resources",

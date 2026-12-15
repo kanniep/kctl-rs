@@ -24,6 +24,7 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 sha2 = { workspace = true }
 futures = { workspace = true }
+jiff = { workspace = true }
 comfy-table = { workspace = true }
 owo-colors = { workspace = true }
 clap = { workspace = true }

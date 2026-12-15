@@ -44,6 +44,10 @@ pub enum GcpCommand {
         #[command(subcommand)]
         cmd: crate::commands::run::RunCommand,
     },
+    /// Curated metrics for run|sql|redis|alloydb across scopes (read-only).
+    Metrics(crate::commands::obs::MetricsArgs),
+    /// Resource-scoped log tail for run|sql|redis|alloydb (read-only).
+    Logs(crate::commands::obs::LogsArgs),
 }
 
 #[derive(Subcommand)]

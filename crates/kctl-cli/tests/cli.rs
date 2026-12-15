@@ -844,3 +844,107 @@ async fn update_non_tty_requires_yes() {
         .failure()
         .stderr(predicates::str::contains("pass --yes"));
 }
+
+// ---- M5b: observability CLI --------------------------------------------------------------
+
+fn obs_env(cmd: &mut Command, server: &MockServer, tmp: &tempfile::TempDir) {
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_CAI_ENDPOINT", server.uri())
+        .env("KCTL_RUN_ENDPOINT", format!("{}/run", server.uri()))
+        .env("KCTL_MONITORING_ENDPOINT", format!("{}/mon", server.uri()))
+        .env("KCTL_LOGGING_ENDPOINT", format!("{}/log", server.uri()))
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"));
+}
+
+#[tokio::test]
+async fn metrics_run_json_curated_series() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/mon/projects/app-pro/timeSeries"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"timeSeries": [
+            {"metric": {"type": "run.googleapis.com/request_count"},
+             "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api"}},
+             "points": [
+                {"interval": {"endTime": "2023-11-14T22:13:20Z"}, "value": {"doubleValue": 9.0}},
+                {"interval": {"endTime": "2023-11-14T22:12:20Z"}, "value": {"doubleValue": 4.0}}
+             ]}
+        ]})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    obs_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "metrics",
+            "run",
+            "--org",
+            "1",
+            "--resource",
+            "api",
+            "--range",
+            "1h",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["service"], "run");
+    assert_eq!(v["range"], "1h");
+    assert_eq!(v["resources"][0]["display"], "app-pro/api");
+    let metrics = v["resources"][0]["metrics"].as_array().unwrap();
+    assert!(metrics.len() >= 4);
+    assert_eq!(metrics[0]["current"], 9.0);
+}
+
+#[tokio::test]
+async fn logs_run_json_resource_scoped() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/log/entries:list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entries": [
+            {"timestamp": "2023-11-14T22:13:20Z", "severity": "ERROR", "textPayload": "boom",
+             "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api"}}}
+        ]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    obs_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "logs",
+            "run",
+            "--org",
+            "1",
+            "--resource",
+            "api",
+            "--severity",
+            "ERROR",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["resources"][0]["entries"][0]["severity"], "ERROR");
+    assert_eq!(v["resources"][0]["entries"][0]["message"], "boom");
+}
+
+#[tokio::test]
+async fn metrics_unknown_service_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    kctl()
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args(["gcp", "metrics", "bogus", "--org", "1"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unknown service"));
+}

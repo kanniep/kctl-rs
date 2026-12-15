@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use kctl_gcp::logging::{LogEntry, list_entries, logging_api_base};
-use kctl_gcp::monitoring::{MetricPoint, TimeSeriesQuery, monitoring_api_base, query_time_series};
+use kctl_gcp::monitoring::{TimeSeriesQuery, monitoring_api_base, query_time_series};
+
+pub use kctl_gcp::monitoring::MetricPoint;
 use kctl_gcp::{GcpApiError, GcpClient};
 
 use crate::cloudrun::{RunKind, RunResource};
