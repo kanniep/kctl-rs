@@ -1,0 +1,16 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# OS / Editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local outputs & runtime artifacts
+/reports/
+/dist/
+*.log
+.env
+.env.*

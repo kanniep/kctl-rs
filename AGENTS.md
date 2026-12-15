@@ -1,0 +1,41 @@
+# AGENTS.md — `kctl-rs`
+
+TUI-first (`k9s`-style) multi-scope GCP resource explorer and operations CLI written in Rust (Edition 2024).
+
+## Source of Truth
+Read `docs/plan/00-README.md` through `05-roadmap-and-distribution.md` before implementing or changing architecture. Keep code and plan docs synchronized—never silently diverge.
+
+## Non-Negotiable Invariants
+
+1. **Zero Organization Branding (Public Repository)**
+   - Never commit organization names, internal domains, emails, project IDs, bucket names, or naming prefixes anywhere in code, tests, fixtures, comments, or docs.
+   - All organization conventions (quota project, default `org_id`, `project_mode_map`, CMEK/logging templates, Artifact Registry coordinates) live exclusively in user-local `~/.config/kctl/profiles/<name>.toml`.
+2. **Multi-Scope First (`Org | Folder | Project`)**
+   - Resource exploration and bulk update flows must accept unified `ScopeSpec` inputs (`--org`, `--folder`, `-p/--project`, `-f/--projects-file`, plus live scope switching in the TUI).
+   - Never hardcode single-project assumptions into resource adapters; isolate per-project APIs behind `ScopeResolver` + bounded concurrency semaphores.
+   - One denied subfolder or disabled API (`403`/`404` service disabled) must surface as a non-fatal warning—never abort sibling folder/project discovery.
+3. **Safe by Default (CLI & TUI)**
+   - Reads never mutate.
+   - All mutations compute a typed `MutationPlan` (`before -> after` diff per resource) first.
+   - CLI mutations default to dry-run and require `--apply` (or `--yes`); never prompt when `stdin` or `stdout` is non-TTY.
+   - TUI mutations always display the dry-run diff modal and require explicit confirmation before dispatching REST writes.
+   - `--json` outputs machine-readable JSON on `stdout` (warnings/progress go to `stderr` or are suppressed).
+4. **TUI / Domain Separation**
+   - Domain crates (`kctl-core`, `kctl-gcp`, `kctl-resources`) must have zero dependency on `ratatui` or `crossterm`, and must never write directly to `stdout`/`stderr`.
+   - Progress, warnings, and LRO lifecycle updates flow over typed async channels (`tokio::sync::mpsc`) consumed by either `kctl-tui` or the CLI renderer.
+   - While raw terminal mode is active, route `tracing` output to an in-memory ring buffer (TUI log drawer) or `~/.cache/kctl/kctl.log`—never print to `stdout`/`stderr`.
+5. **Explicit Exclusions**
+   - **No Parquet / Arrow** (`arrow`/`parquet` crates are permanently excluded; tabular exports use streaming NDJSON + CSV only).
+   - **No PDF rendering** (PDF report generation crates are permanently excluded; reports emit JSON / Markdown).
+
+## Key Crate Rules (2026 Ecosystem)
+- **`reqwest 0.13`**: `rustls` is default (feature is `rustls`, not `rustls-tls`). Explicitly enable `["rustls", "http2", "json", "query", "stream", "gzip"]` (`query` is opt-in in 0.13). If switching to `rustls-no-provider` + `ring` for pure-Rust `musl` builds, install the `ring` crypto provider once at startup before building any client.
+- **`ratatui 0.30` + `crossterm 0.29` (`event-stream`)**: Use `ratatui::run()` + panic restoration hook; use `Line` for `Block::title()` (`widgets::block::Title` was removed in 0.30); pair with `tui-input 0.15`, `ratatui-textarea 0.9`, `tui-tree-widget 0.24`, and `tui-scrollview 0.6` (do not use unmaintained `tui-textarea 0.7`).
+
+## Quality Gates
+Before committing code changes:
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```

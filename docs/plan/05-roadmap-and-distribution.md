@@ -1,0 +1,59 @@
+# 05 — Implementation Roadmap, Testing Gates & Binary Distribution
+
+## 1. Vertical-Slice Milestones (Phase 1: Multi-Scope Resource Exploration & Updates)
+
+### Milestone 0 — Toolchain, Workspace & Core GCP Engine (`kctl-core`, `kctl-gcp`)
+- [ ] Scaffold Cargo workspace (`kctl-core`, `kctl-gcp`, `kctl-resources`, `kctl-tui`, `kctl-cli`) with Edition 2024 and release profile (`lto = "thin"`, `strip = true`, `codegen-units = 1`).
+- [ ] Port `Config` & `Profile` loader/writer (`~/.config/kctl/config.toml` + `profiles/<name>.toml`) with 100% schema compatibility.
+- [ ] Implement `TokenProvider` (`CLOUDSDK_AUTH_ACCESS_TOKEN*` -> principal-keyed `0600` disk/memory cache -> async `gcloud auth print-access-token` -> ADC metadata fallback).
+- [ ] Implement `GcpClient` (`reqwest 0.13` HTTP/2, `x-goog-user-project`, 429/5xx + `RetryInfo` + per-minute quota backoff, single-flight 401 refresh, `list_all`, `iter_pages`, `list_aggregated`).
+- [ ] Implement `ScopeResolver` (`--org`, `--folder`, `-p/--project`, `-f/--projects-file`, `--env-mode`): CRM v3 recursive folder/project tree + CAI covering-scope calculator + non-fatal warning collection.
+- [ ] Implement unified `LroPoller` (`SqlOperationPoller`, `Aip151OperationPoller`, `CloudRunV2OperationPoller`) and `OperationManager`.
+- **Acceptance Gate:** `kctl --version` / `kctl --help` `< 5 ms`; `kctl gcp resources tree` resolves mocked multi-level org/folder hierarchies under `wiremock` (including 403 subfolder resilience, 429 RetryInfo backoff, and 401 token refresh).
+
+### Milestone 1 — Universal CAI Explorer & `k9s`-Style TUI Shell (`kctl-tui`, `kctl-resources::cai`)
+- [ ] Implement `CaiResourceAdapter` (`{org|folder|project}:searchAllResources` streaming pagination, type/query/location/mode filters, raw resource JSON inspector).
+- [ ] Implement `kctl gcp resources search` CLI subcommand (`comfy-table` + `--json`).
+- [ ] Build `kctl-tui` shell on `ratatui 0.30.2` + `crossterm 0.29` (`event-stream`):
+  - Collapsible left `Scope Hierarchy` tree (`tui-tree-widget`) with live rescoping on `Enter`.
+  - `:` command palette, `/` live filter (`tui-input`), multi-row selection (`Space` / `Ctrl-a`), JSON inspector (`tui-scrollview`), and `o` background LRO/log drawer.
+  - Automatic TTY dispatch (`kctl` -> TUI on TTY, `--help` on non-TTY).
+- **Acceptance Gate:** Headless `ratatui::backend::TestBackend` + `insta` snapshot tests verify layout rendering, scope switching, filtering, and non-TTY safety.
+
+### Milestone 2 — Cloud SQL, Memorystore Redis & AlloyDB Adapters
+- [ ] Implement two-stage CAI pre-filter + live service hydration for `CloudSqlAdapter`, `RedisAdapter`, and `AlloyDbAdapter` across `org | folder | project` scopes.
+- [ ] Implement dry-run `plan_mutation()` and concurrent `apply_mutation()` for:
+  - `set-window` (SQL day/hour/track, Redis `weeklyMaintenanceWindow`, AlloyDB `maintenanceWindows`)
+  - `apply-ma` (in-place maintenance upgrades + per-instance and fleet `min/avg/max` timing)
+  - `reschedule-ma` (SQL & Redis `IMMEDIATE` / `NEXT_AVAILABLE_WINDOW` / `SPECIFIC_TIME`)
+  - `deny-period` (AlloyDB `denyMaintenancePeriods` set & `--clear`)
+- [ ] Wire TUI views (`:sql`, `:redis`, `:alloydb`) + action modals (`w`, `u`, `r`, `D`) + Dry-Run Diff confirmation modal + live background LRO drawer.
+- [ ] Expose CLI commands (`kctl gcp sql|redis|alloydb ...` + `ma` compat aliases).
+- **Acceptance Gate:** `wiremock` tests pin exact HTTP methods, URLs, `updateMask` query params, request bodies, and LRO polling state transitions across all 3 database/cache engines.
+
+### Milestone 3 — Cloud Run Multi-Scope Explorer, Scaling & NAT Audit
+- [ ] Implement `CloudRunAdapter` (`run.googleapis.com/v2` Services & Jobs across org/folders/projects with CAI pre-discovery).
+- [ ] Implement multi-scope `scale` (`minInstanceCount` / `maxInstanceCount`), `set-ingress`, `set-egress`, and `set-labels` with `etag`-safe `PATCH` + Cloud Run v2 LRO polling.
+- [ ] Implement multi-scope `nat-audit` (CLI + TUI `n` summary modal) using profile-driven `project_mode_map`.
+- [ ] Wire `:run` TUI view, `s` scaling diff modal, and `kctl gcp run ...` CLI commands.
+- **Acceptance Gate:** `wiremock` mutation payload pins + NAT port math parity tests against Python `kctl`.
+
+### Milestone 4 — Single-Binary Release, `kctl update` & CI Hardening
+- [ ] Implement `kctl update` (atomic single-binary replacement + SHA-256 verification from GitHub Releases or profile-configured Artifact Registry Generic repo; 24h non-blocking version check in `~/.cache/kctl/version.json`).
+- [ ] GitHub Actions workflows:
+  - `ci.yml`: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
+  - `security.yml`: `gitleaks`, `cargo deny` / `cargo audit`, and zero-org-branding invariant checks.
+  - `release.yml`: Tag `vX.Y.Z` builds static `kctl-linux-amd64.tar.gz` (`x86_64-unknown-linux-musl`), `kctl-linux-arm64.tar.gz` (`aarch64-unknown-linux-musl`), and `kctl-darwin-arm64.tar.gz` (`aarch64-apple-darwin`) + `SHA256SUMS.txt`.
+
+---
+
+## 2. Phase 2+ Expansion Roadmap (Post-Phase 1)
+
+Once Phase 1 multi-scope resource exploration & updates ship and stabilize in daily operations:
+
+1. **Phase 2 — Multi-Scope Governance, IAM, Cost & Operational Audits:**
+   - `iam` (`grant`, `revoke`, `sync-roles` with etag-locked retry), `orgpolicy` (`check` drift + `set` across org/folders/projects), `cost` (`waste` & `budgets`), `audit` (`expiry` for certs/SA keys), `net` (`cert` & batched `sync-lb-dns`), `monitoring` (`setup-alerts` / `verify-alerts`), and `project` (`setup` / `cleanup`).
+2. **Phase 3 — Streaming CAI Inventory ETL & Capacity (`crates/kctl-etl`):**
+   - Constant-memory streaming **NDJSON + CSV** exporter (`serde_json` + `csv` + streaming/resumable GCS upload) and BigQuery view deployer (**Parquet permanently excluded**).
+3. **Phase 4 — 374-Rule Security Hardening Engine (`crates/kctl-harden`):**
+   - Port CAI + direct-fallback collector, JSON path evaluator helpers validated 100% against `rules_catalog.json` + `evaluator_statuses.json` golden fixtures, typed `enum RestAction` applier (retiring regex re-parsing of `gcloud` strings), interactive TUI rule explorer/applier, and JSON/Markdown before-after reports (**PDF permanently excluded**).

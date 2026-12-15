@@ -1,0 +1,153 @@
+# 03 — Phase 1 GCP Resource Adapters (Exploration & Updates)
+
+## 1. Unified `ResourceAdapter` Trait (`kctl-resources`)
+
+Every resource family implements a shared async adapter contract so both the `k9s`-style TUI and scriptable CLI subcommands get multi-scope discovery, deep inspection, dry-run diffing, and concurrent LRO updates without duplicated glue.
+
+```rust
+pub trait ResourceAdapter: Send + Sync {
+    type Item: ResourceSummary + Serialize + Send + Sync;
+    type Filter: Default + Send + Sync;
+    type Mutation: Send + Sync;
+
+    fn kind(&self) -> ResourceKind;           // CaiAsset | CloudRun | CloudSql | Redis | AlloyDb
+    fn aliases(&self) -> &[&str];             // e.g. &["sql", "cloudsql"] for :sql palette
+    fn cai_asset_types(&self) -> &[&str];     // CAI fast-path pre-discovery types
+
+    async fn discover(
+        &self,
+        client: &GcpClient,
+        scope: &ScopeTree,
+        filter: &Self::Filter,
+        events: Option<&mpsc::Sender<DiscoveryEvent>>,
+    ) -> Result<DiscoveryBatch<Self::Item>>;
+
+    async fn inspect_raw(
+        &self,
+        client: &GcpClient,
+        item: &Self::Item,
+    ) -> Result<serde_json::Value>;
+
+    fn plan_mutation(
+        &self,
+        targets: &[Self::Item],
+        mutation: &Self::Mutation,
+    ) -> Result<Vec<PlannedChange>>;
+
+    async fn apply_mutation(
+        &self,
+        client: &GcpClient,
+        targets: &[Self::Item],
+        mutation: &Self::Mutation,
+        opts: ApplyOptions, // concurrency, wait, poll_interval, timeout
+        ops_tx: mpsc::Sender<OperationEvent>,
+    ) -> Result<BatchMutationReport>;
+}
+```
+
+### Two-Stage Multi-Scope Discovery Optimization
+When a user scopes to an **Organization** or large **Folder** (e.g., 200+ projects):
+1. **Stage 1 (CAI Pre-Filter):** Query `cloudasset.googleapis.com/v1/{cai_root}:searchAllResources` with `assetTypes = self.cai_asset_types()` (`quota = true`, `pageSize = 500`). Extract the subset of `project_id`s (and locations) that actually contain matching resources.
+2. **Stage 2 (Live Service API Hydration):** Fan out live service API `LIST` calls (`sqladmin`, `redis`, `alloydb`, `run`) **only** to those matching projects (bounded by `Semaphore(concurrency)`), retrieving real-time fields CAI lags on or omits (such as `availableMaintenanceVersions`, `scheduledMaintenance`, active revision traffic splits, or in-flight state).
+3. **Automatic Fallback:** If CAI returns `403` / disabled on a scope, fall back to walking `scope.projects` directly, treating per-project `is_api_disabled()` (`403`/`404`) as a silent empty result and genuine `403` permission denials as non-fatal `DiscoveryWarning`s.
+
+---
+
+## 2. Domain 1: Universal CAI Resource Explorer (`:cai` / `kctl gcp resources`)
+
+Explore **any** GCP resource across `organizations/{id}`, `folders/{id}`, or `projects/{id}`.
+
+- **Primary Endpoint:** `GET https://cloudasset.googleapis.com/v1/{scope}:searchAllResources`
+  - Query params: `assetTypes` (optional multi-value), `query` (CAI query syntax: labels, state, location, displayName, network), `readMask=*`, `pageSize=500`, `orderBy=assetType,project,displayName`.
+  - Always sends `x-goog-user-project` (`quota = true`).
+- **Key Columns:** `Project` (with folder ancestry tooltip/column), `AssetType` (shortened, e.g. `compute/Instance`, `storage/Bucket`, `run/Service`), `Location`, `Name`, `State`, `Labels`.
+- **Capabilities:**
+  - Instant cross-org search by free-text query, asset type, location, project mode (`alpha`/`beta`/`pro`), or label key/value.
+  - Full `versionedResources[0].resource` JSON inspector + IAM policy fetch (`searchAllIamPolicies` / resource `getIamPolicy`) on demand.
+  - Pivot directly from any Cloud Run, Cloud SQL, Redis, or AlloyDB row into its dedicated operational adapter view (`Enter`) to run domain mutations.
+
+---
+
+## 3. Domain 2: Cloud Run (`:run` / `kctl gcp run`)
+
+Manage **Cloud Run Services & Jobs** across org, folders, and projects, plus fleet-wide NAT port capacity planning.
+
+- **CAI Asset Types:** `run.googleapis.com/Service`, `run.googleapis.com/Job`
+- **Live REST Endpoints (`https://run.googleapis.com/v2`):**
+  - List Services across all regions of a project: `GET /v2/projects/{project}/locations/-/services` (or per discovered region `{loc}` when `-` wildcard is restricted)
+  - List Jobs: `GET /v2/projects/{project}/locations/-/jobs`
+  - Get Service detail: `GET /v2/projects/{project}/locations/{location}/services/{service}`
+  - Update Service: `PATCH /v2/projects/{project}/locations/{location}/services/{service}?updateMask={mask}` -> returns Cloud Run v2 `google.longrunning.Operation`
+- **Normalized Summary Fields:**
+  - `project`, `folder_path`, `location`, `kind` (`Service` | `Job`), `name`, `uri`
+  - `min_instances` (`template.scaling.minInstanceCount`, default `0`; Jobs baseline `1` for NAT audit)
+  - `max_instances` (`template.scaling.maxInstanceCount`)
+  - `cpu` / `memory` / `concurrency` (`template.maxInstanceRequestConcurrency`)
+  - `ingress` (`INGRESS_TRAFFIC_ALL`, `INGRESS_TRAFFIC_INTERNAL_ONLY`, `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`)
+  - `vpc_egress` (`PRIVATE_RANGES_ONLY`, `ALL_TRAFFIC`, connector / Direct VPC subnet)
+  - `latest_ready_revision`, `reconciling` / `terminal_condition`, `labels`
+- **Supported Multi-Scope Actions:**
+  1. **Bulk Scale (`scale`):** Patch `template.scaling.minInstanceCount` and/or `template.scaling.maxInstanceCount` (`updateMask=template.scaling.minInstanceCount,template.scaling.maxInstanceCount`) across selected services (e.g., scale down non-prod folder `min-instances` to `0`, or raise prod floor before traffic events).
+  2. **Network / Ingress / Labels Update (`set-ingress`, `set-egress`, `set-labels`):** Safe field-masked `PATCH` preserving existing revision template fields (`etag` concurrency-safe fetch-modify-patch).
+  3. **NAT Port Capacity Audit (`nat-audit`):** Sums `min_instances` (+ Job baseline `1`) across folders/org (with optional `--env-mode pro` filter from profile `project_mode_map`), computing port demand at `64` (as-is) and `256` (to-be) ports/instance against `64,512` usable ports per NAT IP.
+
+---
+
+## 4. Domain 3: Cloud SQL (`:sql` / `kctl gcp sql`)
+
+Fleet-wide **Cloud SQL** posture inspection and maintenance lifecycle across org, folders, and projects.
+
+- **CAI Asset Type:** `sqladmin.googleapis.com/Instance`
+- **Live REST Endpoints (`https://sqladmin.googleapis.com/v1`):**
+  - List Instances: `GET /v1/projects/{project}/instances`
+  - Patch Instance: `PATCH /v1/projects/{project}/instances/{instance}`
+  - Reschedule Maintenance: `POST /v1/projects/{project}/instances/{instance}/rescheduleMaintenance`
+  - Poll Operation: `GET /v1/projects/{project}/operations/{operation}` (`status == "DONE"`)
+- **Normalized Summary Fields:**
+  - `project`, `folder_path`, `location` (`region`), `name`, `database_version` (e.g. `POSTGRES_16`, `MYSQL_8_0`), `state` (`RUNNABLE`, etc.)
+  - `tier`, `availability_type` (`REGIONAL` HA vs `ZONAL`), `storage_gb`, `private_ip` / `public_ip`
+  - `window_day` (`1=MONDAY .. 7=SUNDAY`), `window_hour` (`0..23` UTC), `update_track` (`canary` | `stable` | `week5`)
+  - `current_version` (`maintenanceVersion`), `available_versions` (`availableMaintenanceVersions`), `latest_version`, `scheduled_start` (`scheduledMaintenance.startTime`)
+  - `ma_status`: `UPDATE_AVAILABLE` | `SCHEDULED` | `NO_WINDOW` | `UP_TO_DATE`
+- **Supported Multi-Scope Actions:**
+  1. **`set-window`:** `PATCH` `{"settings": {"maintenanceWindow": {"day": 1..7, "hour": 0..23, "updateTrack": ...}}}` (skips instances already matching target window/track -> `UNCHANGED`).
+  2. **`apply` (In-Place Maintenance Upgrade):** `PATCH` `{"maintenanceVersion": latest_version}` on instances with `available_versions`, tracking per-instance wall time and fleet `min / avg / max` duration.
+  3. **`reschedule`:** `POST .../rescheduleMaintenance` with `{"reschedule": {"rescheduleType": "IMMEDIATE" | "NEXT_AVAILABLE_WINDOW" | "SPECIFIC_TIME", "scheduleTime"?: rfc3339}}` on instances with `scheduled_start`.
+  4. **`set-labels`:** `PATCH` `settings.userLabels` with `settingsVersion` optimistic concurrency.
+
+---
+
+## 5. Domain 4: Memorystore Redis (`:redis` / `kctl gcp redis`)
+
+Fleet-wide **Memorystore for Redis** inspection and maintenance management across org, folders, and projects.
+
+- **CAI Asset Type:** `redis.googleapis.com/Instance`
+- **Live REST Endpoints (`https://redis.googleapis.com/v1`):**
+  - List Instances across all regions: `GET /v1/projects/{project}/locations/-/instances` (or regional fallback `--region`)
+  - Patch Instance: `PATCH /v1/projects/{project}/locations/{location}/instances/{instance}?updateMask={mask}`
+  - Reschedule Maintenance: `POST /v1/projects/{project}/locations/{location}/instances/{instance}:rescheduleMaintenance`
+  - Poll AIP-151 LRO: `GET /v1/{operation_name}` (`done == true`)
+- **Normalized Summary Fields:**
+  - `project`, `folder_path`, `location`, `name`, `redis_version`, `tier` (`BASIC` | `STANDARD_HA`), `memory_size_gb`, `replica_count`, `state`
+  - `auth_enabled`, `transit_encryption_mode`
+  - `window_day` (`MONDAY`..`SUNDAY` from `maintenancePolicy.weeklyMaintenanceWindow[0].day`), `window_hour` (`startTime.hours`)
+  - `current_version` (`maintenanceVersion`), `available_versions` (`availableMaintenanceVersions`), `latest_version`, `scheduled_start` (`maintenanceSchedule.startTime`)
+  - `ma_status`: `UPDATE_AVAILABLE` | `SCHEDULED` | `NO_WINDOW` | `UP_TO_DATE`
+- **Supported Multi-Scope Actions:**
+  1. **`set-window`:** `PATCH ?updateMask=maintenancePolicy` setting `weeklyMaintenanceWindow[0] = { day, startTime: { hours, minutes: 0, seconds: 0, nanos: 0 } }`.
+  2. **`apply`:** `PATCH ?updateMask=maintenanceVersion` with `{"maintenanceVersion": latest_version}` + AIP-151 LRO tracking.
+  3. **`reschedule`:** `POST ...:rescheduleMaintenance` with `{"rescheduleType": "IMMEDIATE" | "NEXT_AVAILABLE_WINDOW" | "SPECIFIC_TIME", "scheduleTime"?: rfc3339}`.
+  4. **`set-labels` / `scale-memory`:** Field-masked `PATCH ?updateMask=labels` or `memorySizeGb` (with HA capacity guardrails in diff preview).
+
+---
+
+## 6. Domain 5: AlloyDB (`:alloydb` / `kctl gcp alloydb`)
+
+Shares the exact maintenance engine, TUI table views, and AIP-151 LRO poller with Cloud SQL and Redis:
+
+- **CAI Asset Types:** `alloydb.googleapis.com/Cluster`, `alloydb.googleapis.com/Instance`
+- **Live REST Endpoints (`https://alloydb.googleapis.com/v1`):**
+  - `GET /v1/projects/{project}/locations/-/clusters` + `/v1/projects/{project}/locations/-/instances` (correlating `maintenanceVersionName` per cluster)
+  - **`set-window`:** `PATCH .../clusters/{cluster}?updateMask=maintenanceUpdatePolicy` (`maintenanceWindows`)
+  - **`deny-period`:** `PATCH .../clusters/{cluster}?updateMask=maintenanceUpdatePolicy.denyMaintenancePeriods` (set `startDate`/`endDate`/`time` or `--clear`)
+  - **`apply`:** `PATCH .../clusters/{cluster}?updateMask=maintenanceVersionSelectionPolicy` (`MAINTENANCE_VERSION_SELECTION_POLICY_LATEST`), followed by post-LRO instance version re-read to verify upgraded `maintenanceVersionName`.
