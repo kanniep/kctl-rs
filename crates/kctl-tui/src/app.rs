@@ -452,6 +452,10 @@ pub struct App {
     pub rows: Vec<Row>,
     /// Precomputed lowercase search haystack per row (built once at load, not per keystroke).
     pub haystacks: Vec<String>,
+    /// Filter text the current `filtered` set was computed from (incremental narrowing).
+    filter_base: String,
+    /// Mode filter the current `filtered` set was computed from.
+    filter_mode: Option<String>,
     pub filter_text: String,
     pub mode_filter: Option<String>,
     pub mode_map: BTreeMap<String, String>,
@@ -496,6 +500,8 @@ impl App {
             focus: Focus::Table,
             rows: vec![],
             haystacks: vec![],
+            filter_base: String::new(),
+            filter_mode: None,
             filter_text: String::new(),
             mode_filter: None,
             mode_map,
@@ -531,6 +537,8 @@ impl App {
         self.rows.clear();
         self.haystacks.clear();
         self.filtered.clear();
+        self.filter_base = String::new();
+        self.filter_mode = None;
         self.selected.clear();
         self.inspector = None;
         self.modal = Modal::None;
@@ -579,6 +587,7 @@ impl App {
                 }
                 self.rows = rows;
                 self.haystacks = self.rows.iter().map(|r| r.haystack()).collect();
+                self.filter_base = String::new(); // rows changed -> force full scan
                 self.loading = false;
                 self.selected.clear();
                 for w in warnings {
@@ -677,22 +686,44 @@ impl App {
     }
 
     /// Client-side incremental filter + env-mode filter over loaded rows.
+    ///
+    /// Substring matching is monotonic: when the mode is unchanged and the new
+    /// text contains the previous base text, the match set can only shrink, so
+    /// we re-filter just the previous matches (O(matches)) instead of the whole
+    /// fleet (O(rows)). Widening, mode changes, and reloads fall back to a full scan.
     pub fn recompute_filtered(&mut self) {
         let text = self.filter_text.trim().to_lowercase();
         let mode = self.mode_filter.clone();
-        let mut filtered = Vec::with_capacity(self.rows.len());
-        for (idx, row) in self.rows.iter().enumerate() {
-            if let Some(m) = &mode {
-                if row.mode(&self.mode_map).as_deref() != Some(m.as_str()) {
-                    continue;
+        let narrow = mode == self.filter_mode
+            && !text.is_empty()
+            && !self.filter_base.is_empty()
+            && text.contains(&self.filter_base);
+        let filtered = if narrow {
+            let mut f = Vec::with_capacity(self.filtered.len());
+            for &idx in &self.filtered {
+                if self.haystacks[idx].contains(&text) {
+                    f.push(idx);
                 }
             }
-            if !text.is_empty() && !self.haystacks[idx].contains(&text) {
-                continue;
+            f
+        } else {
+            let mut f = Vec::with_capacity(self.rows.len());
+            for (idx, row) in self.rows.iter().enumerate() {
+                if let Some(m) = &mode {
+                    if row.mode(&self.mode_map).as_deref() != Some(m.as_str()) {
+                        continue;
+                    }
+                }
+                if !text.is_empty() && !self.haystacks[idx].contains(&text) {
+                    continue;
+                }
+                f.push(idx);
             }
-            filtered.push(idx);
-        }
+            f
+        };
         self.filtered = filtered;
+        self.filter_base = text;
+        self.filter_mode = mode;
         let len = self.filtered.len();
         if len == 0 {
             self.table_state.select(None);
@@ -1544,6 +1575,54 @@ mod tests {
         let mut app = ma_app(&["app-pro"]);
         app.open_action(FormKind::Scale);
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn incremental_filter_matches_full_scan() {
+        let mut app = loaded_app();
+        // Narrowing chain: each step's incremental result must equal a full scan.
+        for (base, next) in [("", "r"), ("r", "re"), ("re", "red")] {
+            app.filter_text = base.into();
+            app.filter_base = String::new(); // force full scan to establish base
+            app.recompute_filtered();
+            app.filter_text = next.into();
+            app.recompute_filtered(); // incremental narrow
+            let narrow = app.filtered.clone();
+            app.filter_base = String::new(); // force full scan for the same text
+            app.recompute_filtered();
+            assert_eq!(narrow, app.filtered, "narrow != full for {next:?}");
+        }
+        // Widening (backspace) falls back to full scan and restores the superset.
+        app.filter_text = "r".into();
+        app.recompute_filtered();
+        let wide = app.filtered.clone();
+        app.filter_text = "re".into();
+        app.recompute_filtered();
+        app.filter_text = "r".into();
+        app.recompute_filtered();
+        assert_eq!(app.filtered, wide);
+        // Clearing restores all rows.
+        app.filter_text = "".into();
+        app.recompute_filtered();
+        assert_eq!(app.filtered.len(), app.rows.len());
+    }
+
+    #[test]
+    fn mode_change_forces_full_scan() {
+        let mut app = loaded_app();
+        app.filter_text = "a".into();
+        app.recompute_filtered();
+        app.mode_filter = Some("pro".into());
+        app.recompute_filtered(); // mode changed -> full scan
+        let with_mode = app.filtered.clone();
+        app.filter_base = String::new();
+        app.recompute_filtered();
+        assert_eq!(with_mode, app.filtered);
+        assert!(
+            app.filtered
+                .iter()
+                .all(|&i| app.rows[i].project().ends_with("-pro"))
+        );
     }
 
     #[test]

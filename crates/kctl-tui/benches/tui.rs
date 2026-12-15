@@ -70,5 +70,25 @@ fn bench_render(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_filter, bench_render);
+fn bench_filter_narrow(c: &mut Criterion) {
+    // Base "svc1" already matches ~1111 of 10000 rows; narrowing to "svc12"
+    // re-filters only that match set (O(matches)) instead of all 10000 rows.
+    c.bench_function("tui/filter_narrow_10000", |b| {
+        b.iter_batched_ref(
+            || {
+                let mut app = app_with(10000, "svc1");
+                app.recompute_filtered(); // establish base = "svc1"
+                app
+            },
+            |app| {
+                app.filter_text = "svc12".into();
+                app.recompute_filtered();
+                std::hint::black_box(app.filtered.len())
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+
+criterion_group!(benches, bench_filter, bench_filter_narrow, bench_render);
 criterion_main!(benches);

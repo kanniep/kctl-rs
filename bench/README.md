@@ -52,7 +52,8 @@ Criterion HTML reports land in `target/criterion/`.
 | Bench | Before | After | Note |
 |---|---|---|---|
 | tui/recompute_filtered_1000 | 3.07 ms | 2.04 ms | **-33%** |
-| tui/recompute_filtered_10000 | 37.3 ms | 23.1 ms | **-38%** |
+| tui/recompute_filtered_10000 | 37.3 ms | 21.5 ms | **-42%** (full scan) |
+| tui/filter_narrow_10000 | ~21.5 ms | **0.053 ms** | **~400x** (incremental narrowing) |
 | tui/render_frame_1000 | 8.74 ms | 1.16 ms | **-82%** (windowing) |
 | tui/render_frame_10000 | O(fleet) | 1.15 ms | **O(viewport)** — flat vs fleet size |
 | resources/sql/plan_1000 | 1.25 ms | — | fleet dry-run plan |
@@ -81,9 +82,14 @@ HTTP/2 + JSON + paging path without GCP quota.
    1k and 10k rows both draw in ~1.15 ms (-82% / -95% vs the old O(fleet) path).
    Selection highlight, `▶` symbol, and `[x]` markers are preserved (snapshots
    unchanged).
+4. **Incremental filtering**: substring matching is monotonic, so when the mode
+   is unchanged and the new text contains the previous base text, `recompute_filtered`
+   re-filters only the previous match set (O(matches)) instead of the whole fleet.
+   Typing another character at 10k rows drops from ~21.5 ms to **~53 µs (~400x)**.
+   Widening (backspace), mode changes, and reloads fall back to a full scan;
+   correctness is pinned by `incremental_filter_matches_full_scan`.
 
 ## Known future work (not yet done)
 
-- **Incremental filtering**: narrowing re-filters only the previous match set.
 - **sha2 ASM**: the `sha2` crate has no ASM acceleration here; a one-shot update
   hash of 8 MB at ~74 ms is acceptable, so not prioritized.
