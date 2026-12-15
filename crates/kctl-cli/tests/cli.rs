@@ -948,3 +948,135 @@ async fn metrics_unknown_service_errors() {
         .failure()
         .stderr(predicates::str::contains("unknown service"));
 }
+
+// ---- M6b: investigation CLI --------------------------------------------------------------
+
+fn inv_env(cmd: &mut Command, server: &MockServer, tmp: &tempfile::TempDir) {
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_CAI_ENDPOINT", server.uri())
+        .env("KCTL_RUN_ENDPOINT", format!("{}/run", server.uri()))
+        .env("KCTL_MONITORING_ENDPOINT", format!("{}/mon", server.uri()))
+        .env(
+            "KCTL_ERRORREPORTING_ENDPOINT",
+            format!("{}/er", server.uri()),
+        )
+        .env("KCTL_TRACE_ENDPOINT", format!("{}/trace", server.uri()))
+        .env("KCTL_LOGGING_ENDPOINT", format!("{}/log", server.uri()))
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"));
+}
+
+#[tokio::test]
+async fn investigate_run_json_correlates() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("GET")).and(path("/mon/projects/app-pro/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"alerts": [
+            {"name": "alerts/1", "state": "OPEN", "policyName": "policies/p", "conditionName": "c", "startTime": "s"}
+        ]}))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/er/projects/app-pro/groupStats"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"errorGroupStats": [
+            {"group": {"groupId": "g1", "name": "boom"}, "count": 9, "affectedServices": [{"service": "api"}]}
+        ]}))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/trace/projects/app-pro/traces"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"traces": [
+            {"traceId": "abc", "spans": [{"spanId": "1", "name": "/api", "startTime": "2023-11-14T22:13:20Z", "endTime": "2023-11-14T22:13:22Z"}]}
+        ]}))).mount(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "investigate",
+            "run",
+            "--org",
+            "1",
+            "--resource",
+            "api",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["alerts"][0]["state"], "OPEN");
+    assert_eq!(v["error_groups"][0]["count"], 9);
+    assert_eq!(v["error_groups"][0]["source"], "error_reporting");
+    assert!(v["tracing_available"].as_bool().unwrap());
+    assert_eq!(v["traces"][0]["trace_id"], "abc");
+}
+
+#[tokio::test]
+async fn errors_run_json_log_fallback() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/mon/projects/app-pro/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"alerts": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/er/projects/app-pro/groupStats"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"errorGroupStats": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/log/entries:list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entries": [
+            {"timestamp": "2023-11-14T22:13:20Z", "severity": "ERROR", "textPayload": "boom 1", "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api"}}},
+            {"timestamp": "2023-11-14T22:12:20Z", "severity": "ERROR", "textPayload": "boom 2", "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api"}}}
+        ]}))).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/trace/projects/app-pro/traces"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"traces": []})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "errors",
+            "run",
+            "--org",
+            "1",
+            "--resource",
+            "api",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["error_reporting_available"], false);
+    assert_eq!(v["error_groups"][0]["source"], "logs");
+    assert_eq!(v["error_groups"][0]["count"], 2);
+}
+
+#[tokio::test]
+async fn trace_waterfall_with_correlated_logs_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/trace/projects/app-pro/traces/abc123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "traceId": "abc123",
+            "spans": [
+                {"spanId": "2", "parentSpanId": "1", "name": "db", "startTime": "2023-11-14T22:13:21Z", "endTime": "2023-11-14T22:13:22Z", "labels": {"/http/status_code": "500"}},
+                {"spanId": "1", "name": "/api", "startTime": "2023-11-14T22:13:20Z", "endTime": "2023-11-14T22:13:23Z"}
+            ]
+        }))).expect(1).mount(&server).await;
+    Mock::given(method("POST")).and(path("/log/entries:list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entries": [
+            {"timestamp": "2023-11-14T22:13:21Z", "severity": "ERROR", "textPayload": "db failed", "trace": "projects/app-pro/traces/abc123"}
+        ]}))).expect(1).mount(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args(["gcp", "trace", "app-pro", "abc123", "--logs", "--json"])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["trace"]["spans"].as_array().unwrap().len(), 2);
+    assert_eq!(v["trace"]["spans"][0]["span_id"], "1"); // sorted by start
+    assert_eq!(v["correlated_logs"][0]["message"], "db failed");
+}

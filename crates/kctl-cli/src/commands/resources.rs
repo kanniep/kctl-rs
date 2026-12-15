@@ -48,6 +48,16 @@ pub enum GcpCommand {
     Metrics(crate::commands::obs::MetricsArgs),
     /// Resource-scoped log tail for run|sql|redis|alloydb (read-only).
     Logs(crate::commands::obs::LogsArgs),
+    /// Root-cause investigation: alerts + error groups + slow traces.
+    Investigate(crate::commands::investigate::InvestigateArgs),
+    /// Top error groups (Error Reporting or ERROR-log fallback).
+    Errors(crate::commands::investigate::ErrorsArgs),
+    /// Open alerting incidents across projects.
+    Alerts(crate::commands::investigate::AlertsArgs),
+    /// Slow/recent trace search.
+    Traces(crate::commands::investigate::TracesArgs),
+    /// One trace waterfall (+ correlated logs with --logs).
+    Trace(crate::commands::investigate::TraceArgs),
 }
 
 #[derive(Subcommand)]

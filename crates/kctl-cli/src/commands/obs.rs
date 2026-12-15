@@ -57,7 +57,7 @@ pub struct LogsArgs {
     pub json: bool,
 }
 
-fn parse_service(s: &str) -> anyhow::Result<ObsService> {
+pub(crate) fn parse_service(s: &str) -> anyhow::Result<ObsService> {
     match s.trim().to_lowercase().as_str() {
         "run" | "cloudrun" => Ok(ObsService::Run),
         "sql" | "cloudsql" => Ok(ObsService::Sql),
@@ -67,7 +67,7 @@ fn parse_service(s: &str) -> anyhow::Result<ObsService> {
     }
 }
 
-async fn discover_targets(
+pub(crate) async fn discover_targets(
     service: ObsService,
     client: &GcpClient,
     tree: &kctl_core::scope::ScopeTree,
@@ -104,7 +104,7 @@ async fn discover_targets(
     Ok(targets)
 }
 
-async fn setup(
+pub(crate) async fn setup(
     scope: &ScopeArgs,
     quota_flag: Option<&str>,
 ) -> anyhow::Result<(GcpClient, kctl_core::scope::ScopeTree)> {

@@ -234,6 +234,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 commands::obs::run_logs(args, cli.quota_project.as_deref()).await?;
                 Ok(ExitCode::SUCCESS)
             }
+            GcpCommand::Investigate(args) => {
+                commands::investigate::run_investigate(args, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCommand::Errors(args) => {
+                commands::investigate::run_errors(args, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCommand::Alerts(args) => {
+                commands::investigate::run_alerts(args, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCommand::Traces(args) => {
+                commands::investigate::run_traces(args, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCommand::Trace(args) => {
+                commands::investigate::run_trace(args, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
         },
         Some(Command::Config { cmd }) => commands::config_cmd::dispatch(cmd).await,
         Some(Command::Update(args)) => {
