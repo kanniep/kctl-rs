@@ -19,6 +19,11 @@ kctl-core = { workspace = true, features = ["clap"] }
 kctl-gcp = { workspace = true }
 kctl-resources = { workspace = true }
 kctl-tui = { workspace = true }
+reqwest = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+sha2 = { workspace = true }
+futures = { workspace = true }
 comfy-table = { workspace = true }
 owo-colors = { workspace = true }
 clap = { workspace = true }

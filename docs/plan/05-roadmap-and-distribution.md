@@ -39,12 +39,14 @@
 - [x] `:run` TUI view (key 2) live with `s` scaling form -> dry-run diff modal -> confirm (typed `apply` for multi-project pro) and `n` NAT modal; generalized `AnyMutation`/`AnyTargets` diff path shared with maintenance; `kctl gcp run list|scale|set-ingress|set-egress|set-labels|nat-audit` (dry-run default, `--apply`, `--json`, `--service/--kind/--location/--text/--min-gt/--limit`).
 - **Acceptance Gate (measured):** 7 wiremock engine gates (discovery prefilter/fallback, scale payload+LRO, etag-conflict retry, ingress/egress/labels pins, job/unchanged no-write skips, NAT CAI parity) + 5 CLI e2e gates + 8 engine unit tests + 3 new TUI snapshots (run view / scale diff / NAT modal); **128 tests** green workspace-wide, `clippy -D warnings` clean.
 
-### Milestone 4 — Single-Binary Release, `kctl update` & CI Hardening
-- [ ] Implement `kctl update` (atomic single-binary replacement + SHA-256 verification from GitHub Releases or profile-configured Artifact Registry Generic repo; 24h non-blocking version check in `~/.cache/kctl/version.json`).
-- [ ] GitHub Actions workflows:
-  - `ci.yml`: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
-  - `security.yml`: `gitleaks`, `cargo deny` / `cargo audit`, and zero-org-branding invariant checks.
-  - `release.yml`: Tag `vX.Y.Z` builds static `kctl-linux-amd64.tar.gz` (`x86_64-unknown-linux-musl`), `kctl-linux-arm64.tar.gz` (`aarch64-unknown-linux-musl`), and `kctl-darwin-arm64.tar.gz` (`aarch64-apple-darwin`) + `SHA256SUMS.txt`.
+### Milestone 4 — Single-Binary Release, `kctl update` & CI Hardening — DONE
+- [x] `kctl update` (atomic single-binary self-replace + SHA-256 verification): GitHub Releases (default public repo) or profile/config-driven Artifact Registry Generic repo (`version.json` + per-asset sha256); `--check` (report only), `--version <tag>` (pin), `--force` (reinstall), `--yes` (required on non-TTY). Flow: download -> streaming SHA-256 verify -> in-memory gzip+tar extract -> same-dir temp + 0755 + atomic rename over `current_exe`; refuses unverified/mismatched updates. 24h non-blocking version check cached in `~/.cache/kctl/version.json` (detached refresh task + dim stderr notice; never blocks normal commands).
+- [x] GitHub Actions workflows:
+  - `ci.yml`: `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (ubuntu + macos matrix).
+  - `security.yml`: `gitleaks`, `rustsec/audit-check` (cargo audit), and the zero-org-branding grep invariant gate.
+  - `release.yml`: tag `vX.Y.Z` builds static `kctl-linux-amd64.tar.gz` (`x86_64-unknown-linux-musl`, musl-tools), `kctl-linux-arm64.tar.gz` (`aarch64-unknown-linux-musl`, cross), `kctl-darwin-arm64.tar.gz` (`aarch64-apple-darwin`, macos-14) + `SHA256SUMS.txt` -> GitHub Release.
+- [x] Static-binary TLS: reqwest switched to `rustls-no-provider` + the **ring** crypto provider (`kctl_gcp::ensure_crypto_provider()`), eliminating aws-lc-rs/cmake so musl cross-builds are clean; `plain_https_client()` reuses bundled roots for the update engine.
+- **Acceptance Gate (measured):** 10 update-engine tests (7 unit: platform asset / SHA256SUMS parse / version compare / tar extract / atomic-replace+perms / sha256 known vector / cache TTL; 3 wiremock: GitHub manifest+sha attach, Generic version.json, download->verify->extract->replace flow) + 2 CLI e2e (`update --check`, non-TTY `--yes` guard with a no-download pin); workspace **140 tests** green, `clippy -D warnings` clean.
 
 ---
 

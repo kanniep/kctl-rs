@@ -11,6 +11,6 @@ pub mod lro;
 pub mod scope;
 
 pub use auth::TokenProvider;
-pub use client::{GcpClient, RequestOpts};
+pub use client::{GcpClient, RequestOpts, ensure_crypto_provider, plain_https_client};
 pub use error::{GcpApiError, OperationError};
 pub use scope::ScopeResolver;

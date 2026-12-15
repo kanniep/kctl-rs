@@ -8,7 +8,7 @@ All GCP reads and mutations flow through a single pooled HTTP/2 `GcpClient` buil
 
 | Concern | Specification |
 |---|---|
-| **TLS & HTTP/2** | rustls with bundled Mozilla roots (`tls_certs_only(webpki-root-certs)`; optional async-loaded `KCTL_CA_BUNDLE`/`SSL_CERT_FILE`), multiplexed HTTP/2 keep-alive pooling (`pool_max_idle_per_host = 40`, override via `KCTL_HTTP_MAX_CONNECTIONS`), hickory async DNS (section 5). |
+| **TLS & HTTP/2** | rustls (`rustls-no-provider`) with the **ring** crypto provider installed process-wide (`ensure_crypto_provider()`; chosen over aws-lc-rs for static musl builds without cmake), bundled Mozilla roots (`tls_certs_only(webpki-root-certs)`; optional async-loaded `KCTL_CA_BUNDLE`/`SSL_CERT_FILE`), multiplexed HTTP/2 keep-alive pooling (`pool_max_idle_per_host = 40`, override via `KCTL_HTTP_MAX_CONNECTIONS`), hickory async DNS (section 5). |
 | **Quota Project** | Injects `x-goog-user-project: <quota_project>` when `RequestOpts::quota == true` (always enabled for CAI calls) or when configured via `--quota-project` / `config.toml` / active profile. |
 | **Concurrency** | Global client request semaphore + per-operation concurrency bounds prevent multi-folder fan-out from starving sockets or tripping per-minute CRM/SQL rate limits. |
 | **Retry & Backoff** | Retries `429`, `500`, `503`, `529` up to 4 attempts: honors `google.rpc.RetryInfo` (`retryDelay`) when present; uses `15s / 25s / 35s / 45s` on per-minute quota exhaustion (`RATE_LIMIT_EXCEEDED` / `Quota exceeded for quota metric`); otherwise `1s / 2s / 4s / 8s` ±25% jitter. Never retries `4xx` except `429`. |

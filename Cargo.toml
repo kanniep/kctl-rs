@@ -18,7 +18,7 @@ repository = "https://github.com/kanniep/kctl-rs"
 # NOTE: docs/plan/00-README.md pins the full Phase-1 crate manifest. Entries are
 # activated here as milestones land (cargo warns on unused workspace deps).
 # M1 landed: ratatui/crossterm/tui-*/comfy-table/owo-colors/insta/tokio-util.
-# M2 landed: jiff. M3 added no new crates. M4 adds: flate2/tar (csv/urlencoding/indicatif deferred).
+# M2 landed: jiff. M3 added no new crates. M4 adds: flate2/tar/rustls-ring (csv/urlencoding/indicatif deferred).
 [workspace.dependencies]
 kctl-core = { path = "crates/kctl-core" }
 kctl-gcp = { path = "crates/kctl-gcp" }
@@ -30,14 +30,17 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 clap_complete = "4.6.12"
 
 # Async runtime
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "fs", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "fs", "sync", "time", "signal", "io-util", "io-std"] }
 futures = "0.3"
 
 # HTTP/2 GCP transport (reqwest 0.13: rustls default; query opt-in;
 # hickory-dns = fully async DNS instead of the getaddrinfo blocking threadpool)
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "query", "stream", "gzip", "hickory-dns"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "stream", "gzip", "hickory-dns"] }
 # Bundled Mozilla X.509 roots: no blocking OS cert-store reads, static-binary friendly
 webpki-root-certs = "1.0.12"
+# ring crypto provider for rustls-no-provider: pure-Rust-friendly, static musl builds
+# without aws-lc-rs/cmake. Installed as the process default in kctl-gcp.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # Serialization & configuration
 serde = { version = "1.0.230", features = ["derive"] }
@@ -69,6 +72,10 @@ owo-colors = { version = "4.4.2", features = ["supports-colors"] }
 
 # Integrity (token cache keys now; self-update checksums in M4)
 sha2 = "0.11.3"
+
+# Self-update artifact extraction (M4): in-memory gzip+tar, disk I/O via tokio::fs
+flate2 = "1.1"
+tar = "0.4"
 
 # Dev / testing
 wiremock = "0.6.5"

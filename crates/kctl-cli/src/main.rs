@@ -55,12 +55,8 @@ enum Command {
         #[command(flatten)]
         scope: kctl_core::scope::ScopeArgs,
     },
-    /// Upgrade kctl in place (atomic single-binary swap).
-    Update {
-        /// Skip confirmation (required on non-TTY stdin).
-        #[arg(long)]
-        yes: bool,
-    },
+    /// Upgrade kctl in place (atomic single-binary swap + SHA-256 verify).
+    Update(commands::update::UpdateArgs),
     /// Generate shell completions.
     Completions {
         /// Target shell.
@@ -165,6 +161,13 @@ async fn launch_tui(
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    // Non-blocking 24h version notice for scriptable subcommands (never TUI/update).
+    if matches!(
+        cli.command,
+        Some(Command::Gcp { .. }) | Some(Command::Config { .. })
+    ) {
+        commands::update::maybe_refresh_and_notice().await;
+    }
     match cli.command {
         None => {
             if is_tty() {
@@ -226,8 +229,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         },
         Some(Command::Config { cmd }) => commands::config_cmd::dispatch(cmd).await,
-        Some(Command::Update { .. }) => {
-            anyhow::bail!("kctl update lands in Milestone 4 (single-binary self-update)")
+        Some(Command::Update(args)) => {
+            commands::update::run(args).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(Command::Completions { shell }) => {
             clap_complete::generate(shell, &mut Cli::command(), "kctl", &mut std::io::stdout());

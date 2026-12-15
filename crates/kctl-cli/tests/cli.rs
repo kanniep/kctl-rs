@@ -780,3 +780,67 @@ async fn run_nat_audit_json_parity() {
     assert_eq!(v["to_be"]["nat_ip_capacity_pct"], 1.59);
     assert_eq!(v["to_be"]["remaining_instances_per_nat_ip"], 248);
 }
+
+// ---- M4: self-update -------------------------------------------------------------------
+
+#[tokio::test]
+async fn update_check_reports_latest() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/kanniep/kctl-rs/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tag_name": "v9.9.9", "assets": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    kctl()
+        .env("KCTL_UPDATE_API_BASE", server.uri())
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("latest:  9.9.9"))
+        .stdout(predicates::str::contains("update available"));
+}
+
+#[tokio::test]
+async fn update_non_tty_requires_yes() {
+    let server = MockServer::start().await;
+    let asset_url = format!("{}/dl/kctl-linux-amd64.tar.gz", server.uri());
+    let sums_url = format!("{}/dl/SHA256SUMS.txt", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/repos/kanniep/kctl-rs/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tag_name": "v9.9.9",
+            "assets": [
+                {"name": "kctl-linux-amd64.tar.gz", "browser_download_url": asset_url},
+                {"name": "SHA256SUMS.txt", "browser_download_url": sums_url}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/SHA256SUMS.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("abcd  kctl-linux-amd64.tar.gz\n"))
+        .mount(&server)
+        .await;
+    // No --yes on non-TTY stdin -> refuse before any download/replace.
+    Mock::given(method("GET"))
+        .and(path("/dl/kctl-linux-amd64.tar.gz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    kctl()
+        .env("KCTL_UPDATE_API_BASE", server.uri())
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args(["update"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("pass --yes"));
+}

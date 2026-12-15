@@ -83,6 +83,33 @@ pub struct GcpClient {
     request_sem: Arc<Semaphore>,
 }
 
+/// Install the ring crypto provider as the process-wide rustls default.
+/// Idempotent (ignored if already installed). reqwest uses rustls-no-provider
+/// so static musl builds avoid aws-lc-rs/cmake; a provider must be installed
+/// before any TLS client is built.
+// ring is chosen over aws-lc-rs for static musl builds (no cmake/C++); the
+// deprecation only notes ring lacks post-quantum hybrid KEX, acceptable here.
+#[allow(deprecated)]
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Minimal HTTPS client with bundled Mozilla roots + ring provider (no GCP
+/// auth/quota/retry). Used by the self-update engine for GitHub Releases and
+/// Artifact Registry Generic downloads.
+pub async fn plain_https_client() -> Result<reqwest::Client, GcpApiError> {
+    ensure_crypto_provider();
+    let roots: Vec<reqwest::tls::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|c| reqwest::tls::Certificate::from_der(c.as_ref()).ok())
+        .collect();
+    reqwest::Client::builder()
+        .user_agent(concat!("kctl-rs/", env!("CARGO_PKG_VERSION")))
+        .tls_certs_only(roots)
+        .build()
+        .map_err(|e| GcpApiError::transport(format!("cannot build HTTP client: {e}")))
+}
+
 impl GcpClient {
     /// Build the pooled client. Async because an optional custom CA bundle is
     /// read with tokio::fs; everything else is non-blocking initialization.
@@ -90,6 +117,7 @@ impl GcpClient {
         tokens: Arc<TokenProvider>,
         quota_project: Option<String>,
     ) -> Result<Self, GcpApiError> {
+        ensure_crypto_provider();
         let max_conn = std::env::var("KCTL_HTTP_MAX_CONNECTIONS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
