@@ -224,13 +224,13 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
                 };
                 Row::new([
                     Cell::from(marker),
-                    Cell::from(run.project.clone()),
-                    Cell::from(run.location.clone()),
+                    Cell::from(run.project.as_str()),
+                    Cell::from(run.location.as_str()),
                     Cell::from(run.kind.label()),
-                    Cell::from(run.name.clone()),
+                    Cell::from(run.name.as_str()),
                     Cell::from(run.min_display()),
                     Cell::from(run.max_display()),
-                    Cell::from(run.ingress.clone().unwrap_or_else(|| "-".into())),
+                    Cell::from(run.ingress.as_deref().unwrap_or("-")),
                     Cell::from(status).fg(color),
                 ])
             } else if let Some(ma) = row.ma() {
@@ -242,23 +242,23 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
                 };
                 Row::new([
                     Cell::from(marker),
-                    Cell::from(ma.project.clone()),
-                    Cell::from(ma.location.clone()),
-                    Cell::from(ma.name.clone()),
-                    Cell::from(ma.current_version.clone().unwrap_or_else(|| "-".into())),
+                    Cell::from(ma.project.as_str()),
+                    Cell::from(ma.location.as_str()),
+                    Cell::from(ma.name.as_str()),
+                    Cell::from(ma.current_version.as_deref().unwrap_or("-")),
                     Cell::from(ma.window_display()),
-                    Cell::from(ma.status.clone()).fg(color),
+                    Cell::from(ma.status.as_str()).fg(color),
                 ])
             } else {
                 Row::new([
                     Cell::from(marker),
-                    Cell::from(row.project().to_string()),
-                    Cell::from(short_type(&match row {
-                        DataRow::Cai(a) => a.asset_type.clone(),
-                        _ => String::new(),
+                    Cell::from(row.project()),
+                    Cell::from(short_type(match row {
+                        DataRow::Cai(a) => a.asset_type.as_str(),
+                        _ => "",
                     })),
-                    Cell::from(row.location().to_string()),
-                    Cell::from(row.name().to_string()),
+                    Cell::from(row.location()),
+                    Cell::from(row.name()),
                     Cell::from(row.state()),
                 ])
             }

@@ -450,6 +450,8 @@ pub struct App {
     pub tree_visible: bool,
     pub focus: Focus,
     pub rows: Vec<Row>,
+    /// Precomputed lowercase search haystack per row (built once at load, not per keystroke).
+    pub haystacks: Vec<String>,
     pub filter_text: String,
     pub mode_filter: Option<String>,
     pub mode_map: BTreeMap<String, String>,
@@ -493,6 +495,7 @@ impl App {
             tree_visible: true,
             focus: Focus::Table,
             rows: vec![],
+            haystacks: vec![],
             filter_text: String::new(),
             mode_filter: None,
             mode_map,
@@ -526,6 +529,7 @@ impl App {
         self.spec = Some(spec);
         self.loading = true;
         self.rows.clear();
+        self.haystacks.clear();
         self.filtered.clear();
         self.selected.clear();
         self.inspector = None;
@@ -574,6 +578,7 @@ impl App {
                     return;
                 }
                 self.rows = rows;
+                self.haystacks = self.rows.iter().map(|r| r.haystack()).collect();
                 self.loading = false;
                 self.selected.clear();
                 for w in warnings {
@@ -674,23 +679,20 @@ impl App {
     /// Client-side incremental filter + env-mode filter over loaded rows.
     pub fn recompute_filtered(&mut self) {
         let text = self.filter_text.trim().to_lowercase();
-        self.filtered = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                if let Some(mode) = &self.mode_filter {
-                    if row.mode(&self.mode_map).as_deref() != Some(mode.as_str()) {
-                        return false;
-                    }
+        let mode = self.mode_filter.clone();
+        let mut filtered = Vec::with_capacity(self.rows.len());
+        for (idx, row) in self.rows.iter().enumerate() {
+            if let Some(m) = &mode {
+                if row.mode(&self.mode_map).as_deref() != Some(m.as_str()) {
+                    continue;
                 }
-                if text.is_empty() {
-                    return true;
-                }
-                row.haystack().contains(&text)
-            })
-            .map(|(i, _)| i)
-            .collect();
+            }
+            if !text.is_empty() && !self.haystacks[idx].contains(&text) {
+                continue;
+            }
+            filtered.push(idx);
+        }
+        self.filtered = filtered;
         let len = self.filtered.len();
         if len == 0 {
             self.table_state.select(None);

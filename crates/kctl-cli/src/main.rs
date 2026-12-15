@@ -4,8 +4,7 @@
 //! Async policy: docs/plan/02 (section 5) — one current-thread event loop,
 //! no worker thread pool; the tokio::fs blocking pool is hard-capped at 2.
 
-mod commands;
-mod render;
+use kctl_cli::commands;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;

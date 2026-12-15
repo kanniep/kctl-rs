@@ -83,6 +83,8 @@ assert_cmd = "2.2.2"
 predicates = "3.1"
 insta = { version = "1.49.0", features = ["json"] }
 tempfile = "3.19"
+# Statistical microbenchmarks (dev-only; never linked into the kctl binary)
+criterion = { version = "0.5", features = ["async_tokio"] }
 
 [workspace.lints.cargo]
 unused_dependencies = "allow"

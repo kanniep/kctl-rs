@@ -41,3 +41,8 @@ assert_cmd = { workspace = true }
 predicates = { workspace = true }
 wiremock = { workspace = true }
 tempfile = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "update"
+harness = false

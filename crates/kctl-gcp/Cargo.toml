@@ -28,3 +28,8 @@ dirs = { workspace = true }
 [dev-dependencies]
 wiremock = { workspace = true }
 tempfile = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "transport"
+harness = false
