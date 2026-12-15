@@ -7,7 +7,9 @@ pub mod auth;
 pub mod cai;
 pub mod client;
 pub mod error;
+pub mod logging;
 pub mod lro;
+pub mod monitoring;
 pub mod scope;
 
 pub use auth::TokenProvider;

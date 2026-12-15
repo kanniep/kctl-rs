@@ -8,6 +8,7 @@ pub mod adapter;
 pub mod cai;
 pub mod cloudrun;
 pub mod maintenance;
+pub mod observability;
 pub mod plan;
 
 pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
