@@ -263,3 +263,290 @@ async fn search_type_filter_is_sent_server_side() {
     assert_eq!(v["count"], 1);
     assert_eq!(v["items"][0]["name"], "cache");
 }
+
+// ---- M2: fleet maintenance CLI gates -------------------------------------------------
+
+fn ma_env(cmd: &mut Command, server: &MockServer, tmp: &tempfile::TempDir) {
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_CAI_ENDPOINT", server.uri())
+        .env("KCTL_SQL_ENDPOINT", format!("{}/sql", server.uri()))
+        .env("KCTL_REDIS_ENDPOINT", format!("{}/redis", server.uri()))
+        .env("KCTL_ALLOYDB_ENDPOINT", format!("{}/alloydb", server.uri()))
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"));
+}
+
+async fn mount_empty_org(server: &MockServer) {
+    for p in ["/v3/folders", "/v3/projects"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .and(query_param("parent", "organizations/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(server)
+            .await;
+    }
+}
+
+async fn mount_cai(server: &MockServer, asset_type: &str, name: &str) {
+    Mock::given(method("GET"))
+        .and(path("/v1/organizations/1:searchAllResources"))
+        .and(query_param("assetTypes", asset_type))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+            {"name": name, "assetType": asset_type}
+        ]})))
+        .mount(server)
+        .await;
+}
+
+fn sql_fixture() -> Value {
+    json!({
+        "name": "ledger", "region": "asia-southeast1", "state": "RUNNABLE",
+        "maintenanceVersion": "PG_16_1",
+        "availableMaintenanceVersions": ["PG_16_1", "PG_16_2"],
+        "settings": {"maintenanceWindow": {"day": 1, "hour": 1, "updateTrack": "canary"}}
+    })
+}
+
+#[tokio::test]
+async fn sql_list_json_via_cai_prefilter() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    mount_cai(
+        &server,
+        "sqladmin.googleapis.com/Instance",
+        "//sqladmin.googleapis.com/projects/app-pro/instances/ledger",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/sql/projects/app-pro/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [sql_fixture()]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    ma_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args(["gcp", "sql", "list", "--org", "1", "--json"])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["service"], "sql");
+    assert_eq!(v["counts"]["update_available"], 1);
+    assert_eq!(v["items"][0]["name"], "ledger");
+    assert_eq!(v["items"][0]["window_day"], "MONDAY");
+}
+
+#[tokio::test]
+async fn sql_set_window_defaults_to_dry_run_no_writes() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    mount_cai(
+        &server,
+        "sqladmin.googleapis.com/Instance",
+        "//sqladmin.googleapis.com/projects/app-pro/instances/ledger",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/sql/projects/app-pro/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [sql_fixture()]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/sql/projects/app-pro/instances/ledger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "operations/op1"})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    ma_env(&mut cmd, &server, &tmp);
+    cmd.args([
+        "gcp",
+        "sql",
+        "set-window",
+        "--org",
+        "1",
+        "--day",
+        "SUN",
+        "--hour",
+        "2",
+        "--track",
+        "stable",
+    ])
+    .assert()
+    .success()
+    .stdout(predicates::str::contains("DRY-RUN"))
+    .stdout(predicates::str::contains("WILL CHANGE"))
+    .stdout(predicates::str::contains("SUN 02:00 UTC (stable)"));
+}
+
+#[tokio::test]
+async fn sql_set_window_apply_executes_and_polls() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    mount_cai(
+        &server,
+        "sqladmin.googleapis.com/Instance",
+        "//sqladmin.googleapis.com/projects/app-pro/instances/ledger",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/sql/projects/app-pro/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [sql_fixture()]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/sql/projects/app-pro/instances/ledger"))
+        .and(wiremock::matchers::body_json(json!({"settings": {"maintenanceWindow": {"day": 7, "hour": 2, "updateTrack": "stable"}}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "operations/op1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sql/projects/app-pro/operations/op1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "DONE"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    ma_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "sql",
+            "set-window",
+            "--org",
+            "1",
+            "--day",
+            "SUN",
+            "--hour",
+            "2",
+            "--track",
+            "stable",
+            "--apply",
+            "--poll-interval",
+            "0.01",
+            "--timeout",
+            "5",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["counts"]["updated"], 1);
+    assert_eq!(v["results"][0]["status"], "UPDATED");
+    assert_eq!(v["results"][0]["target_window"], "SUN 02:00 UTC (stable)");
+}
+
+#[tokio::test]
+async fn sql_ma_check_compat_alias() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    mount_cai(
+        &server,
+        "sqladmin.googleapis.com/Instance",
+        "//sqladmin.googleapis.com/projects/app-pro/instances/ledger",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/sql/projects/app-pro/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [sql_fixture()]})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    ma_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args(["gcp", "sql", "ma", "check", "--org", "1", "--json"])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["items"][0]["name"], "ledger");
+}
+
+#[tokio::test]
+async fn memorystore_alias_lists_redis() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    mount_cai(
+        &server,
+        "redis.googleapis.com/Instance",
+        "//redis.googleapis.com/projects/app-pro/locations/asia-southeast1/instances/cache",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/redis/projects/app-pro/locations/-/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"instances": [
+            {"name": "projects/app-pro/locations/asia-southeast1/instances/cache", "state": "READY",
+             "maintenanceVersion": "R7_1", "availableMaintenanceVersions": ["R7_2"],
+             "maintenancePolicy": {"weeklyMaintenanceWindow": [{"day": "SATURDAY", "startTime": {"hours": 20}}]}}
+        ]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    ma_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args(["gcp", "memorystore", "list", "--org", "1", "--json"])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["service"], "memorystore");
+    assert_eq!(v["items"][0]["name"], "cache");
+    assert_eq!(v["items"][0]["window_day"], "SATURDAY");
+    assert_eq!(v["items"][0]["window_hour"], 20);
+}
+
+#[tokio::test]
+async fn alloydb_deny_period_dry_run() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    mount_cai(
+        &server,
+        "alloydb.googleapis.com/Cluster",
+        "//alloydb.googleapis.com/projects/app-pro/locations/asia-southeast1/clusters/analytics",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/alloydb/projects/app-pro/locations/-/clusters"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"clusters": [
+            {"name": "projects/app-pro/locations/asia-southeast1/clusters/analytics", "state": "READY",
+             "maintenanceUpdatePolicy": {"maintenanceWindows": [{"day": "MONDAY", "startTime": {"hours": 3}}]}}
+        ]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alloydb/projects/app-pro/locations/-/clusters/-/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"instances": [
+            {"name": "projects/app-pro/locations/asia-southeast1/clusters/analytics/instances/i1", "maintenanceVersionName": "v1"}
+        ]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "operations/x"})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    ma_env(&mut cmd, &server, &tmp);
+    cmd.args([
+        "gcp",
+        "alloydb",
+        "deny-period",
+        "--org",
+        "1",
+        "--start",
+        "2026-12-20",
+        "--end",
+        "2026-12-25",
+    ])
+    .assert()
+    .success()
+    .stdout(predicates::str::contains("DRY-RUN"))
+    .stdout(predicates::str::contains("2026-12-20 .. 2026-12-25"));
+}

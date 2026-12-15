@@ -279,11 +279,19 @@ impl GcpClient {
         // must own its captures instead of moving them out on first call.
         let url = Arc::new(url.to_string());
         let list_key = Arc::new(list_key.to_string());
+        // Caller may pin the page-size param name (SQL Admin uses maxResults).
+        let caller_size = params
+            .iter()
+            .find(|(k, _)| k == "pageSize" || k == "maxResults")
+            .cloned();
         let mut base_params: Vec<(String, String)> = params
             .into_iter()
-            .filter(|(k, _)| k != "pageSize" && k != "pageToken")
+            .filter(|(k, _)| k != "pageSize" && k != "pageToken" && k != "maxResults")
             .collect();
-        base_params.push(("pageSize".into(), page_size.to_string()));
+        match caller_size {
+            Some(kv) => base_params.push(kv),
+            None => base_params.push(("pageSize".into(), page_size.to_string())),
+        }
         let base_params = Arc::new(base_params);
         futures::stream::unfold((None::<String>, 0usize), move |(token, pages)| {
             let url = Arc::clone(&url);

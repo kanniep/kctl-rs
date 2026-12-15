@@ -3,7 +3,8 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
 
-use crate::app::{Action, App, Focus, InputMode, ViewKind, parse_command};
+use crate::app::{Action, App, Focus, FormKind, InputMode, Modal, ViewKind, parse_command};
+use kctl_resources::maintenance::MaMutation;
 
 /// Dispatch one terminal event into the app state machine.
 pub fn handle(app: &mut App, event: Event) -> Action {
@@ -14,7 +15,42 @@ pub fn handle(app: &mut App, event: Event) -> Action {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
-    // Command/filter input modes capture all keys first.
+    // Action modals capture keys first (form input / diff confirmation).
+    match &mut app.modal {
+        Modal::Form { kind, input, .. } => {
+            let kind = *kind;
+            match key.code {
+                KeyCode::Esc => app.modal = Modal::None,
+                KeyCode::Enter => {
+                    let value = input.value_and_reset();
+                    app.commit_form(kind, &value);
+                }
+                _ => {
+                    input.handle_event(&Event::Key(key));
+                }
+            }
+            return Action::Nothing;
+        }
+        Modal::Diff {
+            need_typed_confirm,
+            confirm,
+            ..
+        } => {
+            let typed = *need_typed_confirm;
+            match key.code {
+                KeyCode::Esc => app.modal = Modal::None,
+                KeyCode::Enter => return app.confirm_diff(),
+                _ if typed => {
+                    confirm.handle_event(&Event::Key(key));
+                }
+                _ => {}
+            }
+            return Action::Nothing;
+        }
+        Modal::None => {}
+    }
+
+    // Command/filter input modes capture all keys next.
     match app.input_mode {
         InputMode::Command | InputMode::Filter => {
             match key.code {
@@ -87,16 +123,22 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('m') => app.cycle_mode(),
         KeyCode::Char('R') => return reload(app),
         KeyCode::Char('r') if ctrl => return reload(app),
-        KeyCode::Char('1') => {
-            app.view = ViewKind::Cai;
-            return reload(app);
+        // Maintenance actions (sql/redis/alloydb views; guarded in App).
+        KeyCode::Char('w') => app.open_action(FormKind::Window),
+        KeyCode::Char('u') => {
+            if app.view.service().is_some() {
+                app.open_diff(MaMutation::ApplyLatest);
+            } else {
+                app.status = "maintenance actions require the sql/redis/alloydb view".into();
+            }
         }
-        KeyCode::Char('2') => app.status = "Cloud Run view lands in M3 — staying on CAI".into(),
-        KeyCode::Char('3') => app.status = "Cloud SQL view lands in M2 — staying on CAI".into(),
-        KeyCode::Char('4') => {
-            app.status = "Memorystore Redis view lands in M2 — staying on CAI".into()
-        }
-        KeyCode::Char('5') => app.status = "AlloyDB view lands in M2 — staying on CAI".into(),
+        KeyCode::Char('r') => app.open_action(FormKind::Reschedule),
+        KeyCode::Char('D') => app.open_action(FormKind::Deny),
+        KeyCode::Char('1') => return Action::SwitchView(ViewKind::Cai),
+        KeyCode::Char('2') => app.status = "Cloud Run view lands in M3".into(),
+        KeyCode::Char('3') => return Action::SwitchView(ViewKind::Sql),
+        KeyCode::Char('4') => return Action::SwitchView(ViewKind::Redis),
+        KeyCode::Char('5') => return Action::SwitchView(ViewKind::AlloyDb),
         KeyCode::Char('j') | KeyCode::Down => nav(app, 1),
         KeyCode::Char('k') | KeyCode::Up => nav(app, -1),
         KeyCode::Left if app.focus == Focus::Tree => {
@@ -131,8 +173,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char(' ') if app.focus == Focus::Table => app.toggle_selection(),
         KeyCode::Char('a') if ctrl => app.select_all_filtered(),
         KeyCode::Char('y') => {
-            if let Some(a) = app.current_asset() {
-                app.status = format!("id: {}", a.full_name);
+            if let Some(row) = app.current_row() {
+                app.status = format!("id: {}", row.full_name());
             }
         }
         _ => {}

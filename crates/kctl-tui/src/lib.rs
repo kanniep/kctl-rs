@@ -74,6 +74,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
             client.clone(),
             spec,
             mode_map.clone(),
+            app.view,
             app.generation,
             tx.clone(),
             cancel.child_token(),
@@ -127,6 +128,29 @@ async fn default_scope(profile: Option<&Profile>) -> Option<ScopeSpec> {
     None
 }
 
+/// Cancel stale work and start a fresh load for the current scope+view.
+fn reload_current(
+    app: &mut App,
+    client: &Arc<GcpClient>,
+    mode_map: &BTreeMap<String, String>,
+    tx: &mpsc::Sender<AppEvent>,
+    cancel: &mut CancellationToken,
+) {
+    let Some(spec) = app.spec.clone() else { return };
+    cancel.cancel();
+    *cancel = CancellationToken::new();
+    app.set_scope(spec.clone());
+    worker::spawn_load(
+        client.clone(),
+        spec,
+        mode_map.clone(),
+        app.view,
+        app.generation,
+        tx.clone(),
+        cancel.child_token(),
+    );
+}
+
 async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -147,7 +171,12 @@ async fn event_loop(
                 None => Action::Nothing,
             },
             Some(ev) = rx.recv() => {
+                let refresh = matches!(ev, AppEvent::ApplyDone { .. });
                 app.apply(ev);
+                if refresh {
+                    // Re-discover after an apply so the table reflects new state.
+                    reload_current(app, client, mode_map, tx, cancel);
+                }
                 Action::Nothing
             }
             _ = tick.tick() => {
@@ -158,18 +187,27 @@ async fn event_loop(
             }
         };
         match action {
-            Action::Reload(spec) => {
-                cancel.cancel();
-                *cancel = CancellationToken::new();
-                app.set_scope(spec.clone());
-                worker::spawn_load(
-                    client.clone(),
-                    spec,
-                    mode_map.clone(),
-                    app.generation,
-                    tx.clone(),
-                    cancel.child_token(),
-                );
+            Action::Reload(_) => reload_current(app, client, mode_map, tx, cancel),
+            Action::SwitchView(view) => {
+                app.view = view;
+                if app.spec.is_some() {
+                    reload_current(app, client, mode_map, tx, cancel);
+                } else {
+                    app.status = "set a scope first: :scope org/<id>".into();
+                }
+            }
+            Action::ApplyMa { mutation, targets } => {
+                if let Some(service) = app.view.service() {
+                    worker::spawn_apply(
+                        client.clone(),
+                        service,
+                        targets,
+                        mutation,
+                        app.generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
+                }
             }
             Action::LoadProfile(name) => match kctl_core::config::load_profile(&name).await {
                 Ok(p) => {
@@ -177,19 +215,7 @@ async fn event_loop(
                     app.mode_map = mode_map.clone();
                     app.profile_name = p.name.clone();
                     app.status = format!("profile: {}", p.name);
-                    if let Some(spec) = app.spec.clone() {
-                        cancel.cancel();
-                        *cancel = CancellationToken::new();
-                        app.set_scope(spec.clone());
-                        worker::spawn_load(
-                            client.clone(),
-                            spec,
-                            mode_map.clone(),
-                            app.generation,
-                            tx.clone(),
-                            cancel.child_token(),
-                        );
-                    }
+                    reload_current(app, client, mode_map, tx, cancel);
                 }
                 Err(e) => app.status = format!("profile error: {e}"),
             },

@@ -1,5 +1,5 @@
-//! Rendering: status bar, scope tree, resource table, inspector/drawer, overlays.
-//! Pure functions over App state — no I/O, snapshot-testable with TestBackend.
+//! Rendering: status bar, scope tree, resource table, inspector/ops drawer,
+//! action modals (form + dry-run diff), overlays. Pure over App state.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect, Size};
@@ -9,7 +9,8 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 use tui_scrollview::ScrollView;
 use tui_tree_widget::Tree;
 
-use crate::app::{App, Focus, InputMode, SPINNER, short_type};
+use crate::app::{App, Focus, FormKind, InputMode, Modal, Row as DataRow, SPINNER, short_type};
+use kctl_resources::ChangeDisposition;
 
 /// Draw one frame.
 pub fn render(f: &mut Frame, app: &mut App) {
@@ -46,7 +47,27 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if input_active {
         render_input(f, rows[2], app);
     }
-    render_hints(f, rows[3]);
+    render_hints(f, rows[3], app);
+    match &app.modal {
+        Modal::None => {}
+        Modal::Form { kind, input, hint } => render_form(f, area, *kind, input.value(), hint),
+        Modal::Diff {
+            plan,
+            need_typed_confirm,
+            confirm,
+            targets,
+            ..
+        } => {
+            render_diff(
+                f,
+                area,
+                plan,
+                *need_typed_confirm,
+                confirm.value(),
+                targets.len(),
+            );
+        }
+    }
     if app.help_open {
         render_help(f, area);
     }
@@ -85,7 +106,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
         format!(
             "│ {}/{} shown │ {} sel ",
             app.filtered.len(),
-            app.assets.len(),
+            app.rows.len(),
             app.selected.len()
         ),
         Style::default().fg(Color::DarkGray),
@@ -130,36 +151,78 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
         app.filter_text.clone()
     };
     let title = format!(" {} — /: {} ", app.view.label(), filter);
-    let header = Row::new(["SEL", "PROJECT", "TYPE", "LOCATION", "NAME", "STATE"])
-        .style(Style::default().add_modifier(Modifier::BOLD));
+    let ma_view = app.view.service().is_some();
+    let (header, widths): (Row, Vec<Constraint>) = if ma_view {
+        (
+            Row::new([
+                "SEL", "PROJECT", "LOCATION", "NAME", "VERSION", "WINDOW", "STATUS",
+            ])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+            vec![
+                Constraint::Length(4),
+                Constraint::Length(18),
+                Constraint::Length(17),
+                Constraint::Min(14),
+                Constraint::Length(14),
+                Constraint::Length(20),
+                Constraint::Length(17),
+            ],
+        )
+    } else {
+        (
+            Row::new(["SEL", "PROJECT", "TYPE", "LOCATION", "NAME", "STATE"])
+                .style(Style::default().add_modifier(Modifier::BOLD)),
+            vec![
+                Constraint::Length(4),
+                Constraint::Length(20),
+                Constraint::Length(24),
+                Constraint::Length(18),
+                Constraint::Min(16),
+                Constraint::Length(10),
+            ],
+        )
+    };
     let rows: Vec<Row> = app
         .filtered
         .iter()
         .map(|&idx| {
-            let a = &app.assets[idx];
+            let row = &app.rows[idx];
             let marker = if app.selected.contains(&idx) {
                 "[x]"
             } else {
                 "[ ]"
             };
-            Row::new([
-                Cell::from(marker),
-                Cell::from(a.project.clone()),
-                Cell::from(short_type(&a.asset_type)),
-                Cell::from(a.location.clone()),
-                Cell::from(a.name.clone()),
-                Cell::from(a.state.clone()),
-            ])
+            if let Some(ma) = row.ma() {
+                let color = match ma.status.as_str() {
+                    "UPDATE_AVAILABLE" => Color::Yellow,
+                    "NO_WINDOW" => Color::Red,
+                    "SCHEDULED" => Color::Cyan,
+                    _ => Color::Green,
+                };
+                Row::new([
+                    Cell::from(marker),
+                    Cell::from(ma.project.clone()),
+                    Cell::from(ma.location.clone()),
+                    Cell::from(ma.name.clone()),
+                    Cell::from(ma.current_version.clone().unwrap_or_else(|| "-".into())),
+                    Cell::from(ma.window_display()),
+                    Cell::from(ma.status.clone()).fg(color),
+                ])
+            } else {
+                Row::new([
+                    Cell::from(marker),
+                    Cell::from(row.project().to_string()),
+                    Cell::from(short_type(&match row {
+                        DataRow::Cai(a) => a.asset_type.clone(),
+                        _ => String::new(),
+                    })),
+                    Cell::from(row.location().to_string()),
+                    Cell::from(row.name().to_string()),
+                    Cell::from(row.state()),
+                ])
+            }
         })
         .collect();
-    let widths = [
-        Constraint::Length(4),
-        Constraint::Length(20),
-        Constraint::Length(24),
-        Constraint::Length(18),
-        Constraint::Min(16),
-        Constraint::Length(10),
-    ];
     let table = Table::new(rows, widths)
         .header(header)
         .block(
@@ -188,8 +251,36 @@ fn render_inspector(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_drawer(f: &mut Frame, area: Rect, app: &App) {
-    let text = app.log.iter().cloned().collect::<Vec<_>>().join("\n");
-    let p = Paragraph::new(text)
+    let mut lines: Vec<Line> = Vec::new();
+    if !app.ops.is_empty() {
+        lines.push(Line::from(" Operations (LRO)").bold());
+        for op in &app.ops {
+            let status = op.status.as_deref().unwrap_or(&op.phase);
+            let color = if op.error.is_some() || status == "ERROR" {
+                Color::Red
+            } else if op.status.is_some() {
+                Color::Green
+            } else {
+                Color::Yellow
+            };
+            let mut text = format!(
+                " {} — {} ({:.1}s)",
+                op.op_key,
+                status,
+                op.elapsed_ms as f64 / 1000.0
+            );
+            if let Some(err) = &op.error {
+                text.push_str(&format!(" — {err}"));
+            }
+            lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
+        }
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(" Log").bold());
+    for msg in &app.log {
+        lines.push(Line::from(msg.clone()));
+    }
+    let p = Paragraph::new(lines)
         .block(Block::bordered().title(Line::from(" Operations & Log [o] ").bold()))
         .scroll((app.drawer_scroll, 0));
     f.render_widget(p, area);
@@ -214,32 +305,147 @@ fn render_input(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(line), area);
 }
 
-fn render_hints(f: &mut Frame, area: Rect) {
-    let line = Line::from(
-        " [:] cmd  [/] filter  [t] tree  [Space] select  [Enter] inspect  [m] mode  [o] log  [R] refresh  [?] help  [q] quit",
-    )
-    .dim();
-    f.render_widget(Paragraph::new(line), area);
+fn render_hints(f: &mut Frame, area: Rect, app: &App) {
+    let text = if app.view.service().is_some() {
+        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+    } else {
+        " [:] cmd  [/] filter  [t] tree  [Space] select  [Enter] inspect  [m] mode  [o] log  [R] refresh  [?] help  [q] quit"
+    };
+    f.render_widget(Paragraph::new(Line::from(text).dim()), area);
 }
 
-fn render_help(f: &mut Frame, area: Rect) {
+fn popup(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
     let v = Layout::vertical([
-        Constraint::Percentage(12),
-        Constraint::Percentage(76),
-        Constraint::Percentage(12),
+        Constraint::Percentage((100 - height_pct) / 2),
+        Constraint::Percentage(height_pct),
+        Constraint::Percentage((100 - height_pct) / 2),
     ])
     .split(area);
     let h = Layout::horizontal([
-        Constraint::Percentage(15),
-        Constraint::Percentage(70),
-        Constraint::Percentage(15),
+        Constraint::Percentage((100 - width_pct) / 2),
+        Constraint::Percentage(width_pct),
+        Constraint::Percentage((100 - width_pct) / 2),
     ])
     .split(v[1]);
-    let popup = h[1];
-    f.render_widget(Clear, popup);
-    let text = "Views\n  1 CAI resources   2 Cloud Run (M3)   3 Cloud SQL (M2)\n  4 Redis (M2)   5 AlloyDB (M2)   :cai / :run / :sql ...\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nOperations\n  o toggle operations & log drawer\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
+    h[1]
+}
+
+fn render_form(f: &mut Frame, area: Rect, kind: FormKind, value: &str, hint: &str) {
+    let title = match kind {
+        FormKind::Window => " Set maintenance window ",
+        FormKind::Reschedule => " Reschedule maintenance ",
+        FormKind::Deny => " Deny maintenance period ",
+    };
+    let rect = popup(area, 70, 22);
+    f.render_widget(Clear, rect);
+    let lines = vec![
+        Line::from(hint.to_string()).dim(),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "> ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(value.to_string()),
+            Span::styled("█", Style::default().fg(Color::DarkGray)),
+        ]),
+        Line::from(""),
+        Line::from("Enter: preview dry-run diff   Esc: cancel").dim(),
+    ];
+    let p = Paragraph::new(lines).block(
+        Block::bordered()
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(Line::from(title).bold()),
+    );
+    f.render_widget(p, rect);
+}
+
+fn render_diff(
+    f: &mut Frame,
+    area: Rect,
+    plan: &[kctl_resources::PlannedChange],
+    need_typed_confirm: bool,
+    confirm_value: &str,
+    target_count: usize,
+) {
+    let rect = popup(area, 86, 72);
+    f.render_widget(Clear, rect);
+    let will_change = plan
+        .iter()
+        .filter(|p| matches!(p.disposition, ChangeDisposition::WillChange))
+        .count();
+    let unchanged = plan
+        .iter()
+        .filter(|p| matches!(p.disposition, ChangeDisposition::Unchanged))
+        .count();
+    let skipped = plan.len().saturating_sub(will_change + unchanged);
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!(
+            " {target_count} targets — {will_change} will change | {unchanged} unchanged | {skipped} skipped"
+        ))
+        .bold(),
+        Line::from(""),
+    ];
+    for p in plan.iter().take(18) {
+        let (label, color) = match &p.disposition {
+            ChangeDisposition::WillChange => ("CHANGE", Color::Green),
+            ChangeDisposition::Unchanged => ("SAME  ", Color::DarkGray),
+            ChangeDisposition::NotApplicable { .. } => ("SKIP  ", Color::Yellow),
+        };
+        if p.fields.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {label} "), Style::default().fg(color)),
+                Span::raw(p.resource_id.display_key()),
+            ]));
+        }
+        for fld in &p.fields {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {label} "), Style::default().fg(color)),
+                Span::raw(format!(
+                    "{}  {}: {} -> {}",
+                    p.resource_id.display_key(),
+                    fld.field,
+                    fld.before,
+                    fld.after
+                )),
+            ]));
+        }
+    }
+    if plan.len() > 18 {
+        lines.push(Line::from(format!(" … {} more", plan.len() - 18)).dim());
+    }
+    lines.push(Line::from(""));
+    if need_typed_confirm {
+        lines.push(Line::from(Span::styled(
+            " ⚠ multi-project pro-mode mutation — type apply to confirm:",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(vec![
+            Span::raw(" > "),
+            Span::raw(confirm_value.to_string()),
+            Span::styled("█", Style::default().fg(Color::DarkGray)),
+        ]));
+    } else {
+        lines.push(Line::from(" Enter: APPLY   Esc: cancel").bold());
+    }
+    let p = Paragraph::new(lines)
+        .block(
+            Block::bordered()
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(Line::from(" Dry-run diff preview ").bold()),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, rect);
+}
+
+fn render_help(f: &mut Frame, area: Rect) {
+    let rect = popup(area, 70, 76);
+    f.render_widget(Clear, rect);
+    let text = "Views\n  1 CAI resources   2 Cloud Run (M3)   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB   :cai / :sql / :redis / :alloydb\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
     let p = Paragraph::new(text)
         .block(Block::bordered().title(Line::from(" Keybindings — Esc to close ").bold()))
         .wrap(Wrap { trim: true });
-    f.render_widget(p, popup);
+    f.render_widget(p, rect);
 }

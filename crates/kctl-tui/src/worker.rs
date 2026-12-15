@@ -1,7 +1,8 @@
-//! Background load workers: async tasks on the single event loop (no threads).
+//! Background load/apply workers: async tasks on the single event loop (no threads).
 //!
-//! Each load resolves the CRM scope then streams CAI discovery, forwarding
-//! progress as generation-tagged AppEvents. CancellationToken drops stale loads.
+//! Loads resolve the CRM scope then stream discovery for the active view,
+//! forwarding progress as gen-tagged AppEvents. Applies run planned mutations
+//! with live LRO OperationEvent forwarding. CancellationToken drops stale work.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,15 +12,20 @@ use tokio_util::sync::CancellationToken;
 
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::{GcpClient, ScopeResolver};
-use kctl_resources::{CaiAdapter, CaiFilter, DiscoveryEvent, ResourceAdapter};
+use kctl_resources::maintenance::MaMutation;
+use kctl_resources::{
+    ApplyOptions, CaiAdapter, CaiFilter, DiscoveryEvent, MaResource, MaintenanceAdapter,
+    ResourceAdapter, ServiceKind,
+};
 
-use crate::app::AppEvent;
+use crate::app::{AppEvent, Row, ViewKind};
 
-/// Spawn a scope+discovery load. Results carry generation; the App ignores stale ones.
+/// Spawn a scope+discovery load for the active view.
 pub fn spawn_load(
     client: Arc<GcpClient>,
     spec: ScopeSpec,
     mode_map: BTreeMap<String, String>,
+    view: ViewKind,
     generation: u64,
     tx: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
@@ -73,22 +79,39 @@ pub fn spawn_load(
             }
         });
 
-        let adapter = CaiAdapter::default();
-        let result = adapter
-            .discover(&client, &tree, &CaiFilter::default(), Some(&disc_tx))
-            .await;
+        let result: Result<(Vec<Row>, Vec<String>), kctl_gcp::GcpApiError> = match view.service() {
+            None => {
+                let adapter = CaiAdapter::default();
+                adapter
+                    .discover(&client, &tree, &CaiFilter::default(), Some(&disc_tx))
+                    .await
+                    .map(|b| (b.items.into_iter().map(Row::Cai).collect(), b.warnings))
+            }
+            Some(service) => {
+                let adapter = MaintenanceAdapter::new(service);
+                adapter
+                    .discover(
+                        &client,
+                        &tree,
+                        &kctl_resources::MaFilter::default(),
+                        Some(&disc_tx),
+                    )
+                    .await
+                    .map(|b| (b.items.into_iter().map(Row::Ma).collect(), b.warnings))
+            }
+        };
         drop(disc_tx);
         let _ = forwarder.await;
         if cancel.is_cancelled() {
             return;
         }
         match result {
-            Ok(batch) => {
+            Ok((rows, warnings)) => {
                 let _ = tx
                     .send(AppEvent::DiscoveryDone {
                         generation,
-                        items: batch.items,
-                        warnings: batch.warnings,
+                        rows,
+                        warnings,
                     })
                     .await;
             }
@@ -97,6 +120,54 @@ pub fn spawn_load(
                     .send(AppEvent::Error {
                         generation,
                         message: format!("discovery: {e}"),
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+/// Spawn a confirmed mutation apply with live LRO event forwarding.
+pub fn spawn_apply(
+    client: Arc<GcpClient>,
+    service: ServiceKind,
+    targets: Vec<MaResource>,
+    mutation: MaMutation,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let (ops_tx, mut ops_rx) = mpsc::channel(64);
+        let fwd_tx = tx.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(op) = ops_rx.recv().await {
+                let _ = fwd_tx.send(AppEvent::Operation(op)).await;
+            }
+        });
+        let adapter = MaintenanceAdapter::new(service);
+        let result = adapter
+            .apply_mutation(
+                &client,
+                &targets,
+                &mutation,
+                ApplyOptions::default(),
+                ops_tx,
+            )
+            .await;
+        let _ = forwarder.await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        match result {
+            Ok(report) => {
+                let _ = tx.send(AppEvent::ApplyDone { generation, report }).await;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(AppEvent::Error {
+                        generation,
+                        message: format!("apply: {e}"),
                     })
                     .await;
             }

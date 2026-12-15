@@ -21,16 +21,16 @@
 - **Acceptance Gate (measured):** **66 tests** green workspace-wide, incl. 3 `insta` `TestBackend` snapshots (main layout, filter+inspector, help overlay), non-TTY refusal, command parsing, stale-generation rejection, tree->scope mapping, and wiremock CAI streaming/limit/dedup gates; `clippy -D warnings` clean.
 - *Notes:* `throbber-widgets-tui` replaced by a built-in braille spinner (fewer deps); `indicatif`/`jiff` deferred to M2; service action keys (`w/u/r/s/l`) land with M2/M3 adapters.
 
-### Milestone 2 — Cloud SQL, Memorystore Redis & AlloyDB Adapters
-- [ ] Implement two-stage CAI pre-filter + live service hydration for `CloudSqlAdapter`, `RedisAdapter`, and `AlloyDbAdapter` across `org | folder | project` scopes.
-- [ ] Implement dry-run `plan_mutation()` and concurrent `apply_mutation()` for:
+### Milestone 2 — Cloud SQL, Memorystore Redis & AlloyDB Adapters — DONE
+- [x] Two-stage CAI pre-filter + live service hydration via one unified `MaintenanceAdapter { service: ServiceKind }` (Sql / Redis / AlloyDb) across `org | folder | project` scopes — CAI pinpoints hosting projects, live APIs hydrate real-time maintenance state only there; full CAI denial falls back to CRM project fan-out; API-disabled projects silently empty; denied projects become warnings. Endpoint bases injectable via `MaEndpoints` (tests) / `KCTL_*_ENDPOINT` env.
+- [x] Dry-run `plan_mutation()` (WillChange / Unchanged / NotApplicable field diffs) + concurrent `apply_mutation()` (bounded semaphore, unified LRO polling, per-resource + fleet `min/avg/max` timing) for:
   - `set-window` (SQL day/hour/track, Redis `weeklyMaintenanceWindow`, AlloyDB `maintenanceWindows`)
-  - `apply-ma` (in-place maintenance upgrades + per-instance and fleet `min/avg/max` timing)
-  - `reschedule-ma` (SQL & Redis `IMMEDIATE` / `NEXT_AVAILABLE_WINDOW` / `SPECIFIC_TIME`)
-  - `deny-period` (AlloyDB `denyMaintenancePeriods` set & `--clear`)
-- [ ] Wire TUI views (`:sql`, `:redis`, `:alloydb`) + action modals (`w`, `u`, `r`, `D`) + Dry-Run Diff confirmation modal + live background LRO drawer.
-- [ ] Expose CLI commands (`kctl gcp sql|redis|alloydb ...` + `ma` compat aliases).
-- **Acceptance Gate:** `wiremock` tests pin exact HTTP methods, URLs, `updateMask` query params, request bodies, and LRO polling state transitions across all 3 database/cache engines.
+  - `apply-ma` (SQL/Redis `maintenanceVersion`, AlloyDB `MAINTENANCE_VERSION_SELECTION_POLICY_LATEST` + post-LRO instance version re-read)
+  - `reschedule-ma` (SQL & Redis `IMMEDIATE` / `NEXT_AVAILABLE_WINDOW` / `SPECIFIC_TIME`, RFC3339 validated via jiff)
+  - `deny-period` (AlloyDB `denyMaintenancePeriods` set & `--clear`, date/time validation)
+- [x] TUI views `:sql` / `:redis` / `:alloydb` (keys 3/4/5) live; action modals `w` (window form), `u` (apply), `r` (reschedule), `D` (deny) -> dry-run diff preview modal -> explicit Enter confirm (multi-project pro-mode mutations require typing `apply`); live LRO ops drawer (`o`) fed by `OperationEvent`; auto re-discovery after apply.
+- [x] CLI `kctl gcp sql|redis|alloydb list|set-window|apply-ma|reschedule-ma|deny-period` (+ `memorystore` alias, + `ma check|set-window|apply|reschedule|deny-period` compat subgroup). Dry-run default; `--apply` executes with stderr LRO progress; `--json` everywhere; `--instance/--region/--only-updates/--only-unset/--no-wait/--concurrency/--poll-interval/--timeout`.
+- **Acceptance Gate (measured):** wiremock pins exact methods/URLs/`updateMask`/bodies/LRO transitions for all 3 engines (22 engine tests) + 6 CLI e2e gates (dry-run-never-writes, payload pins, compat aliases); **100 tests** green workspace-wide, `clippy -D warnings` clean; 5 TUI snapshots incl. SQL view + diff modal.
 
 ### Milestone 3 — Cloud Run Multi-Scope Explorer, Scaling & NAT Audit
 - [ ] Implement `CloudRunAdapter` (`run.googleapis.com/v2` Services & Jobs across org/folders/projects with CAI pre-discovery).

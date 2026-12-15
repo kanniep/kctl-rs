@@ -193,6 +193,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
             },
+            GcpCommand::Sql { cmd } => {
+                commands::ma::run(
+                    kctl_resources::ServiceKind::Sql,
+                    cmd,
+                    cli.quota_project.as_deref(),
+                )
+                .await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCommand::Redis { cmd } => {
+                commands::ma::run(
+                    kctl_resources::ServiceKind::Redis,
+                    cmd,
+                    cli.quota_project.as_deref(),
+                )
+                .await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCommand::AlloyDb { cmd } => {
+                commands::ma::run(
+                    kctl_resources::ServiceKind::AlloyDb,
+                    cmd,
+                    cli.quota_project.as_deref(),
+                )
+                .await?;
+                Ok(ExitCode::SUCCESS)
+            }
         },
         Some(Command::Config { cmd }) => commands::config_cmd::dispatch(cmd).await,
         Some(Command::Update { .. }) => {

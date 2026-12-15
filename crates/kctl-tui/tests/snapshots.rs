@@ -3,7 +3,8 @@
 use kctl_core::config::default_mode_map;
 use kctl_core::scope::{CaiScope, HierarchyNode, NodeKind, ProjectNode, ScopeSpec, ScopeTree};
 use kctl_resources::CaiAdapter;
-use kctl_tui::app::{App, AppEvent, ViewKind};
+use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
+use kctl_tui::app::{App, AppEvent, Row, ViewKind};
 use serde_json::json;
 
 fn fixture_tree() -> ScopeTree {
@@ -39,6 +40,17 @@ fn fixture_tree() -> ScopeTree {
     }
 }
 
+fn cai_rows() -> Vec<Row> {
+    [
+        json!({"name": "//run.googleapis.com/projects/app-pro/locations/asia-southeast1/services/api", "assetType": "run.googleapis.com/Service", "state": "ACTIVE"}),
+        json!({"name": "//sqladmin.googleapis.com/projects/app-pro/instances/ledger", "assetType": "sqladmin.googleapis.com/Instance", "state": "RUNNABLE"}),
+        json!({"name": "//redis.googleapis.com/projects/dev-alpha/locations/asia-southeast1/instances/cache", "assetType": "redis.googleapis.com/Instance", "state": "READY"}),
+    ]
+    .iter()
+    .map(|v| Row::Cai(CaiAdapter::normalize(v)))
+    .collect()
+}
+
 fn loaded_app() -> App {
     let mut app = App::new(
         "acme".into(),
@@ -56,17 +68,52 @@ fn loaded_app() -> App {
         generation,
         tree: fixture_tree(),
     });
-    let items = [
-        json!({"name": "//run.googleapis.com/projects/app-pro/locations/asia-southeast1/services/api", "assetType": "run.googleapis.com/Service", "state": "ACTIVE"}),
-        json!({"name": "//sqladmin.googleapis.com/projects/app-pro/instances/ledger", "assetType": "sqladmin.googleapis.com/Instance", "state": "RUNNABLE"}),
-        json!({"name": "//redis.googleapis.com/projects/dev-alpha/locations/asia-southeast1/instances/cache", "assetType": "redis.googleapis.com/Instance", "state": "READY"}),
-    ]
-    .iter()
-    .map(CaiAdapter::normalize)
-    .collect();
     app.apply(AppEvent::DiscoveryDone {
         generation,
-        items,
+        rows: cai_rows(),
+        warnings: vec![],
+    });
+    app.table_state.select(Some(0));
+    app
+}
+
+fn ma_rows() -> Vec<Row> {
+    ["app-pro", "app-pro"]
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let raw = json!({
+                "name": format!("db{i}"), "region": "asia-southeast1", "state": "RUNNABLE",
+                "maintenanceVersion": "PG_16_1",
+                "availableMaintenanceVersions": ["PG_16_1", "PG_16_2"],
+                "scheduledMaintenance": {"startTime": "2026-12-20T02:00:00Z"},
+                "settings": {"maintenanceWindow": {"day": 1, "hour": 1, "updateTrack": "canary"}}
+            });
+            Row::Ma(parse_sql_instance(p, &raw))
+        })
+        .collect()
+}
+
+fn sql_app() -> App {
+    let mut app = App::new(
+        "acme".into(),
+        "ops-alpha".into(),
+        default_mode_map(),
+        ViewKind::Sql,
+    );
+    app.set_scope(ScopeSpec {
+        org: Some("1".into()),
+        recursive: true,
+        ..Default::default()
+    });
+    let generation = app.generation;
+    app.apply(AppEvent::ScopeResolved {
+        generation,
+        tree: fixture_tree(),
+    });
+    app.apply(AppEvent::DiscoveryDone {
+        generation,
+        rows: ma_rows(),
         warnings: vec![],
     });
     app.table_state.select(Some(0));
@@ -99,6 +146,19 @@ fn filter_and_inspector_snapshot() {
 fn help_overlay_snapshot() {
     let mut app = loaded_app();
     app.help_open = true;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn sql_view_snapshot() {
+    let mut app = sql_app();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn diff_modal_snapshot() {
+    let mut app = sql_app();
+    app.open_diff(MaMutation::ApplyLatest);
     insta::assert_snapshot!(draw(&mut app));
 }
 

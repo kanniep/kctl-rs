@@ -28,7 +28,7 @@ This directory defines the architecture, crate selection, multi-scope GCP engine
 
 ## Verified Crate Manifest (2026 Ecosystem Baseline)
 
-> **Activation note:** the manifest below is the full Phase-1 target. The repo `Cargo.toml` activates entries milestone-by-milestone (cargo 1.100 warns on unused workspace dependencies): M0 ships clap/tokio/reqwest(+hickory-dns)/webpki-root-certs/serde/toml/sha2/wiremock/assert_cmd; M1 landed ratatui/crossterm/tui-input/tui-tree-widget/tui-scrollview/comfy-table/owo-colors/insta/tokio-util (throbber-widgets-tui replaced by a built-in braille spinner; indicatif/jiff deferred to M2); M2+ adds csv/urlencoding; M4 adds flate2/tar. The CLI runs one `current_thread` event loop with `max_blocking_threads(2)` (tokio::fs only) — no worker thread pools (docs/plan/02 section 5).
+> **Activation note:** the manifest below is the full Phase-1 target. The repo `Cargo.toml` activates entries milestone-by-milestone (cargo 1.100 warns on unused workspace dependencies): M0 ships clap/tokio/reqwest(+hickory-dns)/webpki-root-certs/serde/toml/sha2/wiremock/assert_cmd; M1 landed ratatui/crossterm/tui-input/tui-tree-widget/tui-scrollview/comfy-table/owo-colors/insta/tokio-util (throbber-widgets-tui replaced by a built-in braille spinner; indicatif deferred; jiff landed in M2); M3+ adds csv/urlencoding; M4 adds flate2/tar. The CLI runs one `current_thread` event loop with `max_blocking_threads(2)` (tokio::fs only) — no worker thread pools (docs/plan/02 section 5).
 
 ```toml
 [workspace]

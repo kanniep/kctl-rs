@@ -22,6 +22,23 @@ pub enum GcpCommand {
         #[command(subcommand)]
         cmd: ResourcesCommand,
     },
+    /// Cloud SQL fleet maintenance across org/folder/project scopes.
+    Sql {
+        #[command(subcommand)]
+        cmd: crate::commands::ma::MaCommand,
+    },
+    /// Memorystore Redis fleet maintenance across org/folder/project scopes.
+    #[command(alias = "memorystore")]
+    Redis {
+        #[command(subcommand)]
+        cmd: crate::commands::ma::MaCommand,
+    },
+    /// AlloyDB fleet maintenance across org/folder/project scopes.
+    #[command(name = "alloydb")]
+    AlloyDb {
+        #[command(subcommand)]
+        cmd: crate::commands::ma::MaCommand,
+    },
 }
 
 #[derive(Subcommand)]

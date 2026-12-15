@@ -1,5 +1,7 @@
 # 04 — `k9s`-Style TUI & Scriptable CLI UX Specification
 
+> **Status:** M1 shipped the CAI explorer shell; M2 shipped live `:sql`/`:redis`/`:alloydb` views, `w`/`u`/`r`/`D` action modals with dry-run diff confirmation (typed `apply` for multi-project pro mutations), and the live LRO ops drawer. `:run` + `s`/`n` keys land in M3; `l` labels editing lands with M3.
+
 ## 1. Entrypoint Dispatch Rules (`kctl-cli`)
 
 `kctl` is **TUI-first on interactive terminals** and **strictly non-interactive in automation**:

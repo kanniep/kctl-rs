@@ -6,10 +6,14 @@
 
 pub mod adapter;
 pub mod cai;
+pub mod maintenance;
 pub mod plan;
 
 pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
 pub use cai::{CaiAdapter, CaiAsset, CaiFilter};
+pub use maintenance::{
+    MaEndpoints, MaFilter, MaMutation, MaResource, MaintenanceAdapter, RescheduleKind, ServiceKind,
+};
 pub use plan::{
     ApplyOptions, BatchMutationReport, ChangeDisposition, FieldDiff, PlannedChange, ResourceId,
 };

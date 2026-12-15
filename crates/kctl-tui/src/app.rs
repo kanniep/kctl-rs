@@ -2,6 +2,8 @@
 //!
 //! Background workers deliver AppEvent over mpsc; stale generations are
 //! ignored so rapid rescoping never interleaves old discovery results.
+//! M2: unified rows (CAI + maintenance), action modals with dry-run diff
+//! confirmation, and live LRO operation tracking.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -12,12 +14,17 @@ use tui_tree_widget::{TreeItem, TreeState};
 
 use kctl_core::config::infer_mode;
 use kctl_core::scope::{HierarchyNode, NodeKind, ScopeSpec, ScopeTree};
-use kctl_resources::CaiAsset;
+use kctl_gcp::lro::OperationEvent;
+use kctl_resources::maintenance::{self, MaMutation};
+use kctl_resources::{
+    BatchMutationReport, CaiAsset, ChangeDisposition, MaResource, MaintenanceAdapter,
+    PlannedChange, ResourceAdapter, ResourceId, ServiceKind,
+};
 
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LOG_CAP: usize = 500;
 
-/// Resource views. M1 ships CAI; service views land in M2/M3.
+/// Resource views. CAI + maintenance live in M2; Cloud Run lands in M3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewKind {
     #[default]
@@ -49,6 +56,15 @@ impl ViewKind {
             Self::AlloyDb => "AlloyDB",
         }
     }
+
+    pub fn service(self) -> Option<ServiceKind> {
+        match self {
+            Self::Sql => Some(ServiceKind::Sql),
+            Self::Redis => Some(ServiceKind::Redis),
+            Self::AlloyDb => Some(ServiceKind::AlloyDb),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +81,104 @@ pub enum InputMode {
     Filter,
 }
 
-/// Events delivered by background workers (generation-tagged against stale loads).
+/// One table row: a CAI asset or a maintenance resource.
+#[derive(Debug, Clone)]
+pub enum Row {
+    Cai(CaiAsset),
+    Ma(MaResource),
+}
+
+impl Row {
+    pub fn project(&self) -> &str {
+        match self {
+            Self::Cai(a) => &a.project,
+            Self::Ma(r) => &r.project,
+        }
+    }
+    pub fn location(&self) -> &str {
+        match self {
+            Self::Cai(a) => &a.location,
+            Self::Ma(r) => &r.location,
+        }
+    }
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Cai(a) => &a.name,
+            Self::Ma(r) => &r.name,
+        }
+    }
+    pub fn raw(&self) -> &Value {
+        match self {
+            Self::Cai(a) => &a.raw,
+            Self::Ma(r) => &r.raw,
+        }
+    }
+    pub fn full_name(&self) -> String {
+        match self {
+            Self::Cai(a) => a.full_name.clone(),
+            Self::Ma(r) => r.full_name.clone(),
+        }
+    }
+    pub fn resource_id(&self) -> ResourceId {
+        match self {
+            Self::Cai(a) => kctl_resources::ResourceSummary::resource_id(a),
+            Self::Ma(r) => kctl_resources::ResourceSummary::resource_id(r),
+        }
+    }
+    pub fn type_label(&self) -> String {
+        match self {
+            Self::Cai(a) => short_type(&a.asset_type),
+            Self::Ma(r) => r.service.label().to_string(),
+        }
+    }
+    pub fn state(&self) -> String {
+        match self {
+            Self::Cai(a) => a.state.clone(),
+            Self::Ma(r) => r.status.clone(),
+        }
+    }
+    pub fn ma(&self) -> Option<&MaResource> {
+        match self {
+            Self::Ma(r) => Some(r),
+            _ => None,
+        }
+    }
+    pub fn mode(&self, map: &BTreeMap<String, String>) -> Option<String> {
+        infer_mode(self.project(), map)
+    }
+    fn haystack(&self) -> String {
+        match self {
+            Self::Cai(a) => format!(
+                "{} {} {} {} {} {} {}",
+                a.name,
+                a.display_name,
+                a.full_name,
+                a.asset_type,
+                a.project,
+                a.location,
+                a.labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+            .to_lowercase(),
+            Self::Ma(r) => format!(
+                "{} {} {} {} {} {} {}",
+                r.name,
+                r.full_name,
+                r.project,
+                r.location,
+                r.status,
+                r.current_version.clone().unwrap_or_default(),
+                r.window_display()
+            )
+            .to_lowercase(),
+        }
+    }
+}
+
+/// Events delivered by background workers (gen-tagged against stale loads).
 #[derive(Debug)]
 pub enum AppEvent {
     ScopeResolved {
@@ -79,8 +192,13 @@ pub enum AppEvent {
     },
     DiscoveryDone {
         generation: u64,
-        items: Vec<CaiAsset>,
+        rows: Vec<Row>,
         warnings: Vec<String>,
+    },
+    Operation(OperationEvent),
+    ApplyDone {
+        generation: u64,
+        report: BatchMutationReport,
     },
     Error {
         generation: u64,
@@ -103,14 +221,54 @@ pub enum Command {
 pub enum Action {
     Nothing,
     Reload(ScopeSpec),
+    SwitchView(ViewKind),
     LoadProfile(String),
+    ApplyMa {
+        mutation: MaMutation,
+        targets: Vec<MaResource>,
+    },
+}
+
+/// Live LRO state for the operations drawer.
+#[derive(Debug, Clone)]
+pub struct OpState {
+    pub op_key: String,
+    pub phase: String,
+    pub status: Option<String>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Action modal: input form -> dry-run diff preview -> explicit confirm.
+#[derive(Debug)]
+pub enum Modal {
+    None,
+    Form {
+        kind: FormKind,
+        input: Input,
+        hint: String,
+    },
+    Diff {
+        plan: Vec<PlannedChange>,
+        mutation: MaMutation,
+        targets: Vec<MaResource>,
+        need_typed_confirm: bool,
+        confirm: Input,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    Window,
+    Reschedule,
+    Deny,
 }
 
 /// Parse a command-palette line (pure, unit-testable).
 pub fn parse_command(raw: &str) -> Result<Command, String> {
     let raw = raw.trim();
     if raw.is_empty() {
-        return Err("empty command — try cai, scope org/<id>, profile <name>, q".into());
+        return Err("empty command — try cai, sql, scope org/<id>, profile <name>, q".into());
     }
     let (head, rest) = raw.split_once(' ').unwrap_or((raw, ""));
     let rest = rest.trim();
@@ -129,7 +287,7 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
             }
         }
         other => Err(format!(
-            "unknown command {other:?} — try cai, scope org/<id>, profile <name>, q"
+            "unknown command {other:?} — try cai, sql, scope org/<id>, profile <name>, q"
         )),
     }
 }
@@ -229,7 +387,7 @@ pub struct App {
     pub tree_state: TreeState<String>,
     pub tree_visible: bool,
     pub focus: Focus,
-    pub assets: Vec<CaiAsset>,
+    pub rows: Vec<Row>,
     pub filter_text: String,
     pub mode_filter: Option<String>,
     pub mode_map: BTreeMap<String, String>,
@@ -238,11 +396,13 @@ pub struct App {
     pub table_state: TableState,
     pub input: Input,
     pub input_mode: InputMode,
+    pub modal: Modal,
     pub inspector: Option<Value>,
     pub inspector_title: String,
     pub inspector_scroll: tui_scrollview::ScrollViewState,
     pub drawer_open: bool,
     pub drawer_scroll: u16,
+    pub ops: Vec<OpState>,
     pub log: VecDeque<String>,
     pub loading: bool,
     pub spinner: usize,
@@ -270,7 +430,7 @@ impl App {
             tree_state: TreeState::default(),
             tree_visible: true,
             focus: Focus::Table,
-            assets: vec![],
+            rows: vec![],
             filter_text: String::new(),
             mode_filter: None,
             mode_map,
@@ -279,11 +439,13 @@ impl App {
             table_state: TableState::default(),
             input: Input::default(),
             input_mode: InputMode::Normal,
+            modal: Modal::None,
             inspector: None,
             inspector_title: String::new(),
             inspector_scroll: tui_scrollview::ScrollViewState::default(),
             drawer_open: false,
             drawer_scroll: 0,
+            ops: vec![],
             log: VecDeque::new(),
             loading: false,
             spinner: 0,
@@ -301,10 +463,11 @@ impl App {
         self.scope_label = spec.label();
         self.spec = Some(spec);
         self.loading = true;
-        self.assets.clear();
+        self.rows.clear();
         self.filtered.clear();
         self.selected.clear();
         self.inspector = None;
+        self.modal = Modal::None;
         if self.focus == Focus::Inspector {
             self.focus = Focus::Table;
         }
@@ -315,6 +478,7 @@ impl App {
     pub fn apply(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Log(msg) => self.push_log(msg),
+            AppEvent::Operation(op) => self.track_op(op),
             AppEvent::ScopeResolved { generation, tree } => {
                 if generation != self.generation {
                     return;
@@ -341,13 +505,13 @@ impl App {
             }
             AppEvent::DiscoveryDone {
                 generation,
-                items,
+                rows,
                 warnings,
             } => {
                 if generation != self.generation {
                     return;
                 }
-                self.assets = items;
+                self.rows = rows;
                 self.loading = false;
                 self.selected.clear();
                 for w in warnings {
@@ -355,6 +519,28 @@ impl App {
                 }
                 self.recompute_filtered();
                 self.status = format!("{} resources", self.filtered.len());
+            }
+            AppEvent::ApplyDone { generation, report } => {
+                if generation != self.generation {
+                    return;
+                }
+                let counts: Vec<String> = report
+                    .counts
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect();
+                self.status = format!("apply done — {}", counts.join(" "));
+                self.push_log(format!("[apply] {} {}", report.service, counts.join(" ")));
+                for r in &report.results {
+                    if r["status"].as_str() == Some("ERROR") {
+                        self.push_log(format!(
+                            "[error] {}/{}: {}",
+                            r["project"].as_str().unwrap_or("-"),
+                            r["name"].as_str().unwrap_or("-"),
+                            r["error"].as_str().unwrap_or("unknown")
+                        ));
+                    }
+                }
             }
             AppEvent::Error {
                 generation,
@@ -370,23 +556,76 @@ impl App {
         }
     }
 
-    /// Client-side incremental filter + env-mode filter over loaded assets.
+    fn track_op(&mut self, op: OperationEvent) {
+        let (key, phase, status, elapsed_ms, error) = match &op {
+            OperationEvent::Started { op_key, .. } => {
+                (op_key.clone(), "starting".to_string(), None, 0, None)
+            }
+            OperationEvent::Polled {
+                op_key,
+                phase,
+                elapsed_ms,
+            } => (op_key.clone(), phase.clone(), None, *elapsed_ms, None),
+            OperationEvent::Completed {
+                op_key,
+                outcome,
+                elapsed_ms,
+            } => (
+                op_key.clone(),
+                "done".into(),
+                Some(outcome.clone()),
+                *elapsed_ms,
+                None,
+            ),
+            OperationEvent::Failed {
+                op_key,
+                error,
+                elapsed_ms,
+            } => (
+                op_key.clone(),
+                "failed".into(),
+                Some("ERROR".into()),
+                *elapsed_ms,
+                Some(error.clone()),
+            ),
+        };
+        if let Some(existing) = self.ops.iter_mut().find(|o| o.op_key == key) {
+            existing.phase = phase;
+            existing.elapsed_ms = elapsed_ms;
+            if status.is_some() {
+                existing.status = status;
+            }
+            if error.is_some() {
+                existing.error = error;
+            }
+        } else {
+            self.ops.push(OpState {
+                op_key: key,
+                phase,
+                status,
+                elapsed_ms,
+                error,
+            });
+        }
+    }
+
+    /// Client-side incremental filter + env-mode filter over loaded rows.
     pub fn recompute_filtered(&mut self) {
         let text = self.filter_text.trim().to_lowercase();
         self.filtered = self
-            .assets
+            .rows
             .iter()
             .enumerate()
-            .filter(|(_, a)| {
+            .filter(|(_, row)| {
                 if let Some(mode) = &self.mode_filter {
-                    if infer_mode(&a.project, &self.mode_map).as_deref() != Some(mode.as_str()) {
+                    if row.mode(&self.mode_map).as_deref() != Some(mode.as_str()) {
                         return false;
                     }
                 }
                 if text.is_empty() {
                     return true;
                 }
-                asset_haystack(a).contains(&text)
+                row.haystack().contains(&text)
             })
             .map(|(i, _)| i)
             .collect();
@@ -414,10 +653,10 @@ impl App {
         );
     }
 
-    pub fn current_asset(&self) -> Option<&CaiAsset> {
+    pub fn current_row(&self) -> Option<&Row> {
         let pos = self.table_state.selected()?;
         let idx = *self.filtered.get(pos)?;
-        self.assets.get(idx)
+        self.rows.get(idx)
     }
 
     pub fn toggle_selection(&mut self) {
@@ -435,11 +674,11 @@ impl App {
     }
 
     pub fn open_inspector(&mut self) {
-        let Some(a) = self.current_asset() else {
+        let Some(row) = self.current_row() else {
             return;
         };
-        let title = a.full_name.clone();
-        let raw = a.raw.clone();
+        let title = row.full_name();
+        let raw = row.raw().clone();
         self.inspector_title = title;
         self.inspector = Some(raw);
         self.inspector_scroll = tui_scrollview::ScrollViewState::default();
@@ -472,26 +711,159 @@ impl App {
         Some(spec)
     }
 
+    /// Maintenance targets: selected MA rows, else the current row.
+    pub fn ma_targets(&self) -> Vec<MaResource> {
+        let mut targets: Vec<MaResource> = if self.selected.is_empty() {
+            self.current_row()
+                .and_then(|r| r.ma())
+                .cloned()
+                .into_iter()
+                .collect()
+        } else {
+            self.selected
+                .iter()
+                .filter_map(|&i| self.rows.get(i))
+                .filter_map(|r| r.ma())
+                .cloned()
+                .collect()
+        };
+        targets.sort_by(|a, b| {
+            (&a.project, &a.location, &a.name).cmp(&(&b.project, &b.location, &b.name))
+        });
+        targets
+    }
+
+    /// Open an action form (w/r/D) or go straight to the diff preview (u).
+    pub fn open_action(&mut self, kind: FormKind) {
+        let Some(service) = self.view.service() else {
+            self.status = "maintenance actions require the sql/redis/alloydb view".into();
+            return;
+        };
+        if self.ma_targets().is_empty() {
+            self.status = "no maintenance resource selected".into();
+            return;
+        }
+        if kind == FormKind::Deny && service != ServiceKind::AlloyDb {
+            self.status = "deny-period is AlloyDB-only".into();
+            return;
+        }
+        if kind == FormKind::Reschedule && service == ServiceKind::AlloyDb {
+            self.status = "reschedule is SQL/Redis-only; use D (deny-period) for AlloyDB".into();
+            return;
+        }
+        let hint = match kind {
+            FormKind::Window => "DAY HOUR [TRACK]   e.g. SUN 2 stable   (Esc cancel)".to_string(),
+            FormKind::Reschedule => {
+                "immediate | next-window | specific-time [RFC3339]   (Esc cancel)".to_string()
+            }
+            FormKind::Deny => "YYYY-MM-DD YYYY-MM-DD [HH:MM]  or  clear   (Esc cancel)".to_string(),
+        };
+        self.modal = Modal::Form {
+            kind,
+            input: Input::default(),
+            hint,
+        };
+    }
+
+    /// Build the mutation from a form line and open the dry-run diff preview.
+    pub fn commit_form(&mut self, kind: FormKind, raw: &str) {
+        let Some(service) = self.view.service() else {
+            return;
+        };
+        let parsed = match kind {
+            FormKind::Window => parse_window_form(service, raw),
+            FormKind::Reschedule => parse_reschedule_form(raw),
+            FormKind::Deny => parse_deny_form(raw),
+        };
+        let mutation = match parsed {
+            Ok(m) => m,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        self.open_diff(mutation);
+    }
+
+    /// Plan against targets and open the confirmation modal (never writes yet).
+    pub fn open_diff(&mut self, mutation: MaMutation) {
+        let Some(service) = self.view.service() else {
+            return;
+        };
+        let targets = self.ma_targets();
+        if targets.is_empty() {
+            self.status = "no maintenance resource selected".into();
+            return;
+        }
+        let adapter = MaintenanceAdapter::new(service);
+        let plan = match adapter.plan_mutation(&targets, &mutation) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("plan error: {e}");
+                return;
+            }
+        };
+        let projects: HashSet<&str> = targets.iter().map(|t| t.project.as_str()).collect();
+        let need_typed_confirm = projects.len() > 1
+            && targets
+                .iter()
+                .any(|t| infer_mode(&t.project, &self.mode_map).as_deref() == Some("pro"));
+        self.modal = Modal::Diff {
+            plan,
+            mutation,
+            targets,
+            need_typed_confirm,
+            confirm: Input::default(),
+        };
+    }
+
+    /// Confirm the diff modal: returns the apply action when allowed.
+    pub fn confirm_diff(&mut self) -> Action {
+        let (mutation, targets, need_typed, confirm_value, will_change) = match &self.modal {
+            Modal::Diff {
+                plan,
+                mutation,
+                targets,
+                need_typed_confirm,
+                confirm,
+            } => (
+                mutation.clone(),
+                targets.clone(),
+                *need_typed_confirm,
+                confirm.value().to_string(),
+                plan.iter()
+                    .filter(|p| matches!(p.disposition, ChangeDisposition::WillChange))
+                    .count(),
+            ),
+            _ => return Action::Nothing,
+        };
+        if need_typed && confirm_value.trim() != "apply" {
+            self.status = "multi-project pro mutation — type apply to confirm".into();
+            return Action::Nothing;
+        }
+        if will_change == 0 {
+            self.status = "nothing to change (all unchanged/skipped)".into();
+            self.modal = Modal::None;
+            return Action::Nothing;
+        }
+        self.modal = Modal::None;
+        self.drawer_open = true;
+        self.status = format!("applying to {} resources…", targets.len());
+        Action::ApplyMa { mutation, targets }
+    }
+
     pub fn execute_command(&mut self, cmd: Command) -> Action {
         match cmd {
             Command::Quit => {
                 self.should_quit = true;
                 Action::Nothing
             }
-            Command::View(ViewKind::Cai) => {
-                self.view = ViewKind::Cai;
-                match self.spec.clone() {
-                    Some(spec) => Action::Reload(spec),
-                    None => {
-                        self.status = "set a scope first: :scope org/<id>".into();
-                        Action::Nothing
-                    }
-                }
-            }
-            Command::View(other) => {
-                self.status = format!("{} view lands in M2/M3 — staying on CAI", other.label());
+            Command::View(ViewKind::Cai) => Action::SwitchView(ViewKind::Cai),
+            Command::View(ViewKind::Run) => {
+                self.status = "Cloud Run view lands in M3 — staying on current view".into();
                 Action::Nothing
             }
+            Command::View(v) => Action::SwitchView(v),
             Command::Scope(spec) => Action::Reload(spec),
             Command::Profile(name) => Action::LoadProfile(name),
         }
@@ -505,22 +877,39 @@ impl App {
     }
 }
 
-fn asset_haystack(a: &CaiAsset) -> String {
-    format!(
-        "{} {} {} {} {} {} {}",
-        a.name,
-        a.display_name,
-        a.full_name,
-        a.asset_type,
-        a.project,
-        a.location,
-        a.labels
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(" ")
+fn parse_window_form(service: ServiceKind, raw: &str) -> Result<MaMutation, String> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return Err("usage: DAY HOUR [TRACK]  e.g. SUN 2 stable".into());
+    }
+    let hour: i64 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid hour {:?}", parts[1]))?;
+    maintenance::set_window_mutation(service, parts[0], hour, parts.get(2).copied())
+}
+
+fn parse_reschedule_form(raw: &str) -> Result<MaMutation, String> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err("usage: immediate | next-window | specific-time [RFC3339]".into());
+    }
+    maintenance::reschedule_mutation(parts[0], parts.get(1).copied())
+}
+
+fn parse_deny_form(raw: &str) -> Result<MaMutation, String> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() == 1 && parts[0].eq_ignore_ascii_case("clear") {
+        return maintenance::deny_period_mutation(None, None, "00:00", true);
+    }
+    if parts.len() < 2 || parts.len() > 3 {
+        return Err("usage: YYYY-MM-DD YYYY-MM-DD [HH:MM]  or  clear".into());
+    }
+    maintenance::deny_period_mutation(
+        Some(parts[0]),
+        Some(parts[1]),
+        parts.get(2).copied().unwrap_or("00:00"),
+        false,
     )
-    .to_lowercase()
 }
 
 #[cfg(test)]
@@ -529,6 +918,7 @@ mod tests {
     use kctl_core::config::default_mode_map;
     use kctl_core::scope::{CaiScope, ProjectNode};
     use kctl_resources::CaiAdapter;
+    use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
     use serde_json::json;
 
     fn fixture_tree() -> ScopeTree {
@@ -564,14 +954,14 @@ mod tests {
         }
     }
 
-    fn fixture_assets() -> Vec<CaiAsset> {
+    fn cai_rows() -> Vec<Row> {
         [
             json!({"name": "//run.googleapis.com/projects/app-pro/locations/l/services/api", "assetType": "run.googleapis.com/Service"}),
             json!({"name": "//sqladmin.googleapis.com/projects/app-pro/instances/ledger", "assetType": "sqladmin.googleapis.com/Instance"}),
             json!({"name": "//redis.googleapis.com/projects/dev-alpha/locations/l/instances/cache", "assetType": "redis.googleapis.com/Instance"}),
         ]
         .iter()
-        .map(CaiAdapter::normalize)
+        .map(|v| Row::Cai(CaiAdapter::normalize(v)))
         .collect()
     }
 
@@ -594,9 +984,44 @@ mod tests {
         });
         app.apply(AppEvent::DiscoveryDone {
             generation,
-            items: fixture_assets(),
+            rows: cai_rows(),
             warnings: vec![],
         });
+        app
+    }
+
+    fn ma_app(projects: &[&str]) -> App {
+        let mut app = App::new(
+            "acme".into(),
+            "ops-alpha".into(),
+            default_mode_map(),
+            ViewKind::Sql,
+        );
+        app.set_scope(ScopeSpec {
+            org: Some("1".into()),
+            recursive: true,
+            ..Default::default()
+        });
+        let generation = app.generation;
+        let rows: Vec<Row> = projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let raw = json!({
+                    "name": format!("db{i}"), "region": "asia-southeast1", "state": "RUNNABLE",
+                    "maintenanceVersion": "PG_16_1",
+                    "availableMaintenanceVersions": ["PG_16_1", "PG_16_2"],
+                    "settings": {"maintenanceWindow": {"day": 1, "hour": 1, "updateTrack": "canary"}}
+                });
+                Row::Ma(parse_sql_instance(p, &raw))
+            })
+            .collect();
+        app.apply(AppEvent::DiscoveryDone {
+            generation,
+            rows,
+            warnings: vec![],
+        });
+        app.table_state.select(Some(0));
         app
     }
 
@@ -604,7 +1029,11 @@ mod tests {
     fn command_parsing() {
         assert_eq!(parse_command("q").unwrap(), Command::Quit);
         assert_eq!(parse_command("cai").unwrap(), Command::View(ViewKind::Cai));
-        assert_eq!(parse_command("run").unwrap(), Command::View(ViewKind::Run));
+        assert_eq!(parse_command("sql").unwrap(), Command::View(ViewKind::Sql));
+        assert_eq!(
+            parse_command("redis").unwrap(),
+            Command::View(ViewKind::Redis)
+        );
         let Command::Scope(spec) = parse_command("scope org/123").unwrap() else {
             panic!()
         };
@@ -656,10 +1085,10 @@ mod tests {
         let stale = app.generation - 1;
         app.apply(AppEvent::DiscoveryDone {
             generation: stale,
-            items: vec![],
+            rows: vec![],
             warnings: vec![],
         });
-        assert_eq!(app.assets.len(), 3);
+        assert_eq!(app.rows.len(), 3);
         app.apply(AppEvent::Error {
             generation: stale,
             message: "old".into(),
@@ -704,5 +1133,123 @@ mod tests {
         assert_eq!(app.mode_filter.as_deref(), Some("pro"));
         app.cycle_mode();
         assert_eq!(app.mode_filter, None);
+    }
+
+    #[test]
+    fn form_parsing() {
+        let m = parse_window_form(ServiceKind::Sql, "SUN 2 stable").unwrap();
+        assert!(
+            matches!(m, MaMutation::SetWindow { day: 7, hour: 2, track: Some(t), .. } if t == "stable")
+        );
+        assert!(parse_window_form(ServiceKind::Sql, "SUN").is_err());
+        assert!(parse_window_form(ServiceKind::Sql, "SUN 25").is_err());
+        assert!(parse_window_form(ServiceKind::Redis, "SUN 2 stable").is_err());
+        assert!(parse_reschedule_form("immediate").is_ok());
+        assert!(parse_reschedule_form("specific-time 2026-12-20T02:00:00Z").is_ok());
+        assert!(parse_reschedule_form("specific-time").is_err());
+        assert!(parse_deny_form("clear").is_ok());
+        assert!(parse_deny_form("2026-12-20 2026-12-25 02:30").is_ok());
+        assert!(parse_deny_form("2026-12-20").is_err());
+    }
+
+    #[test]
+    fn diff_confirm_single_project() {
+        let mut app = ma_app(&["app-pro"]);
+        app.open_diff(MaMutation::ApplyLatest);
+        assert!(matches!(
+            app.modal,
+            Modal::Diff {
+                need_typed_confirm: false,
+                ..
+            }
+        ));
+        let action = app.confirm_diff();
+        assert!(matches!(action, Action::ApplyMa { .. }));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.drawer_open);
+    }
+
+    #[test]
+    fn diff_confirm_multi_project_pro_requires_typed_apply() {
+        let mut app = ma_app(&["app-pro", "other-pro"]);
+        app.select_all_filtered();
+        app.open_diff(MaMutation::ApplyLatest);
+        assert!(matches!(
+            app.modal,
+            Modal::Diff {
+                need_typed_confirm: true,
+                ..
+            }
+        ));
+        assert!(matches!(app.confirm_diff(), Action::Nothing));
+        assert!(app.status.contains("type apply"));
+        if let Modal::Diff { confirm, .. } = &mut app.modal {
+            use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+            use tui_input::backend::crossterm::EventHandler;
+            confirm.reset();
+            for c in "apply".chars() {
+                confirm.handle_event(&Event::Key(KeyEvent::new(
+                    KeyCode::Char(c),
+                    KeyModifiers::NONE,
+                )));
+            }
+        }
+        assert!(matches!(app.confirm_diff(), Action::ApplyMa { .. }));
+    }
+
+    #[test]
+    fn diff_nothing_to_change() {
+        let mut app = ma_app(&["app-pro"]);
+        // window already MON 1 canary -> Unchanged only
+        let m =
+            maintenance::set_window_mutation(ServiceKind::Sql, "MON", 1, Some("canary")).unwrap();
+        app.open_diff(m);
+        assert!(matches!(app.confirm_diff(), Action::Nothing));
+        assert!(app.status.contains("nothing to change"));
+    }
+
+    #[test]
+    fn ma_targets_selection_vs_current() {
+        let mut app = ma_app(&["app-pro", "other-pro"]);
+        assert_eq!(app.ma_targets().len(), 1); // current row only
+        app.select_all_filtered();
+        assert_eq!(app.ma_targets().len(), 2);
+    }
+
+    #[test]
+    fn action_guards() {
+        let mut app = loaded_app(); // CAI view
+        app.open_action(FormKind::Window);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains("sql/redis/alloydb"));
+        let mut app = ma_app(&["app-pro"]);
+        app.view = ViewKind::AlloyDb;
+        app.open_action(FormKind::Reschedule);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains("AlloyDB"));
+    }
+
+    #[test]
+    fn ops_tracking() {
+        let mut app = loaded_app();
+        app.apply(AppEvent::Operation(OperationEvent::Started {
+            op_key: "p/i".into(),
+            lro_name: "op1".into(),
+        }));
+        app.apply(AppEvent::Operation(OperationEvent::Polled {
+            op_key: "p/i".into(),
+            phase: "RUNNING".into(),
+            elapsed_ms: 1500,
+        }));
+        assert_eq!(app.ops.len(), 1);
+        assert_eq!(app.ops[0].phase, "RUNNING");
+        app.apply(AppEvent::Operation(OperationEvent::Completed {
+            op_key: "p/i".into(),
+            outcome: "DONE".into(),
+            elapsed_ms: 3000,
+        }));
+        assert_eq!(app.ops.len(), 1);
+        assert_eq!(app.ops[0].status.as_deref(), Some("DONE"));
+        assert_eq!(app.ops[0].elapsed_ms, 3000);
     }
 }
