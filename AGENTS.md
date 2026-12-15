@@ -27,9 +27,13 @@ Read `docs/plan/00-README.md` through `05-roadmap-and-distribution.md` before im
 5. **Explicit Exclusions**
    - **No Parquet / Arrow** (`arrow`/`parquet` crates are permanently excluded; tabular exports use streaming NDJSON + CSV only).
    - **No PDF rendering** (PDF report generation crates are permanently excluded; reports emit JSON / Markdown).
+6. **Fully async — no resource-consuming thread pools**
+   - One `current_thread` tokio event loop; `max_blocking_threads(2)` hard-caps the incidental `tokio::fs` pool. No worker pools, no `spawn_blocking` fan-out, no rayon, no manual threads.
+   - All disk I/O via `tokio::fs`; DNS via reqwest `hickory-dns` (async — not the `getaddrinfo` threadpool); TLS roots bundled (`webpki-root-certs`) with optional async-loaded `KCTL_CA_BUNDLE`/`SSL_CERT_FILE`; `gcloud` via `tokio::process`.
+   - Pagination is a lazy async Stream (`iter_pages`); progress/LRO events flow over `tokio::sync::mpsc`. GCP REST exposes no SSE/WebSocket for these APIs — never fake server-push; a future `kctl serve` daemon may expose SSE/WS (post-Phase-1).
 
 ## Key Crate Rules (2026 Ecosystem)
-- **`reqwest 0.13`**: `rustls` is default (feature is `rustls`, not `rustls-tls`). Explicitly enable `["rustls", "http2", "json", "query", "stream", "gzip"]` (`query` is opt-in in 0.13). If switching to `rustls-no-provider` + `ring` for pure-Rust `musl` builds, install the `ring` crypto provider once at startup before building any client.
+- **`reqwest 0.13`**: `rustls` is default (feature is `rustls`, not `rustls-tls`). Explicitly enable `["rustls", "http2", "json", "query", "stream", "gzip", "hickory-dns"]` (`query` is opt-in in 0.13; `hickory-dns` replaces the getaddrinfo blocking threadpool). TLS roots: `tls_certs_only(webpki-root-certs)` — no blocking OS cert-store reads. If switching to `rustls-no-provider` + `ring` for pure-Rust `musl` builds, install the `ring` crypto provider once at startup before building any client.
 - **`ratatui 0.30` + `crossterm 0.29` (`event-stream`)**: Use `ratatui::run()` + panic restoration hook; use `Line` for `Block::title()` (`widgets::block::Title` was removed in 0.30); pair with `tui-input 0.15`, `ratatui-textarea 0.9`, `tui-tree-widget 0.24`, and `tui-scrollview 0.6` (do not use unmaintained `tui-textarea 0.7`).
 
 ## Quality Gates

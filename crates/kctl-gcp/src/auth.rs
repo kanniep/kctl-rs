@@ -1,0 +1,347 @@
+//! OAuth token bootstrap + principal-keyed memory/disk cache.
+//!
+//! Chain: CLOUDSDK_AUTH_ACCESS_TOKEN[_FILE] -> memory cache (55 min) ->
+//! disk cache (~/.cache/kctl/tokens, 50 min, 0600) -> gcloud auth print-access-token.
+//! The disk cache key includes account + impersonation + credential override so
+//! switching gcloud principals never reuses another principal's token.
+//!
+//! Fully async: disk via tokio::fs, gcloud via tokio::process — no blocking
+//! calls and no thread pools on the event loop.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+
+const MEM_TTL: Duration = Duration::from_secs(55 * 60);
+const DISK_TTL: Duration = Duration::from_secs(50 * 60);
+/// Concurrent forced refreshes within this window reuse the fresh token (stampede guard).
+const FORCE_REUSE_WINDOW: Duration = Duration::from_secs(5);
+const GCLOUD_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Authentication bootstrap failures.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthError {
+    #[error("gcloud not found on PATH — required for auth (or set CLOUDSDK_AUTH_ACCESS_TOKEN)")]
+    GcloudNotFound,
+    #[error("gcloud auth print-access-token failed: {0}")]
+    GcloudFailed(String),
+    #[error("gcloud auth print-access-token timed out")]
+    Timeout,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+struct MemToken {
+    token: String,
+    fetched: tokio::time::Instant,
+}
+
+/// Provides bearer tokens with caching and single-flight refresh.
+pub struct TokenProvider {
+    static_token: Option<String>,
+    mem: Mutex<Option<MemToken>>,
+    refresh: Mutex<()>,
+    tokens_dir: PathBuf,
+    no_disk_cache: bool,
+}
+
+impl TokenProvider {
+    /// Standard provider honoring KCTL_NO_TOKEN_CACHE and KCTL_CACHE_DIR.
+    pub fn new() -> Self {
+        Self {
+            static_token: None,
+            mem: Mutex::new(None),
+            refresh: Mutex::new(()),
+            tokens_dir: kctl_core::paths::tokens_dir(),
+            no_disk_cache: std::env::var("KCTL_NO_TOKEN_CACHE").as_deref() == Ok("1"),
+        }
+    }
+
+    /// Fixed token (tests / embedded callers). Bypasses all caching and gcloud.
+    pub fn static_token(token: impl Into<String>) -> Self {
+        Self {
+            static_token: Some(token.into()),
+            mem: Mutex::new(None),
+            refresh: Mutex::new(()),
+            tokens_dir: PathBuf::new(),
+            no_disk_cache: true,
+        }
+    }
+
+    /// Fetch a bearer token; force=true bypasses caches (401 re-fetch path).
+    pub async fn token(&self, force: bool) -> Result<String, AuthError> {
+        if let Some(t) = &self.static_token {
+            return Ok(t.clone());
+        }
+        if let Ok(t) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN") {
+            if !t.trim().is_empty() {
+                return Ok(t.trim().to_string());
+            }
+        }
+        if let Ok(path) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") {
+            if !path.trim().is_empty() {
+                return Ok(tokio::fs::read_to_string(path.trim())
+                    .await?
+                    .trim()
+                    .to_string());
+            }
+        }
+
+        // Single-flight: concurrent callers share one refresh.
+        let _guard = self.refresh.lock().await;
+        {
+            let mem = self.mem.lock().await;
+            if let Some(m) = mem.as_ref() {
+                let age = m.fetched.elapsed();
+                if (!force && age < MEM_TTL) || (force && age < FORCE_REUSE_WINDOW) {
+                    return Ok(m.token.clone());
+                }
+            }
+        }
+
+        let key = principal_key().await;
+        if !force && !self.no_disk_cache {
+            if let Some(key) = &key {
+                if let Some(token) = read_disk_cache(&self.tokens_dir, key).await {
+                    *self.mem.lock().await = Some(MemToken {
+                        token: token.clone(),
+                        fetched: tokio::time::Instant::now(),
+                    });
+                    return Ok(token);
+                }
+            }
+        }
+
+        let token = fetch_gcloud_token().await?;
+        *self.mem.lock().await = Some(MemToken {
+            token: token.clone(),
+            fetched: tokio::time::Instant::now(),
+        });
+        if !self.no_disk_cache {
+            if let Some(key) = &key {
+                let _ = write_disk_cache(&self.tokens_dir, key, &token).await;
+            }
+        }
+        Ok(token)
+    }
+}
+
+impl Default for TokenProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn fetch_gcloud_token() -> Result<String, AuthError> {
+    let fut = tokio::process::Command::new("gcloud")
+        .args(["auth", "print-access-token"])
+        .output();
+    let out = match tokio::time::timeout(GCLOUD_TIMEOUT, fut).await {
+        Err(_) => return Err(AuthError::Timeout),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AuthError::GcloudNotFound);
+        }
+        Ok(Err(e)) => return Err(AuthError::Io(e)),
+        Ok(Ok(out)) => out,
+    };
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || token.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AuthError::GcloudFailed(if err.is_empty() {
+            "no token".into()
+        } else {
+            err
+        }));
+    }
+    Ok(token)
+}
+
+fn gcloud_config_dir() -> PathBuf {
+    match std::env::var("CLOUDSDK_CONFIG") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+            .join("gcloud"),
+    }
+}
+
+/// Parse the active gcloud configuration INI without a subprocess (async reads).
+async fn read_active_gcloud_config() -> BTreeMap<String, BTreeMap<String, String>> {
+    let cfg_dir = gcloud_config_dir();
+    let active = match std::env::var("CLOUDSDK_ACTIVE_CONFIG_NAME") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => tokio::fs::read_to_string(cfg_dir.join("active_config"))
+            .await
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+    };
+    let active = if active.is_empty() {
+        "default".to_string()
+    } else {
+        active
+    };
+    let Ok(text) = tokio::fs::read_to_string(
+        cfg_dir
+            .join("configurations")
+            .join(format!("config_{active}")),
+    )
+    .await
+    else {
+        return BTreeMap::new();
+    };
+    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut current = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current = line[1..line.len() - 1].trim().to_string();
+            sections.entry(current.clone()).or_default();
+        } else if let Some((k, v)) = line.split_once('=') {
+            sections
+                .entry(current.clone())
+                .or_default()
+                .insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    sections
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Principal-specific cache key (account + impersonation + credential override).
+/// None when an explicit env token is set or no account can be determined.
+pub async fn principal_key() -> Option<String> {
+    if env_nonempty("CLOUDSDK_AUTH_ACCESS_TOKEN").is_some()
+        || env_nonempty("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE").is_some()
+    {
+        return None;
+    }
+    let sections = read_active_gcloud_config().await;
+    let account = env_nonempty("CLOUDSDK_CORE_ACCOUNT")
+        .or_else(|| sections.get("core").and_then(|s| s.get("account")).cloned())
+        .or_else(|| sections.get("").and_then(|s| s.get("account")).cloned())?;
+    let impersonate = env_nonempty("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT")
+        .or_else(|| {
+            sections
+                .get("auth")
+                .and_then(|s| s.get("impersonate_service_account"))
+                .cloned()
+        })
+        .unwrap_or_default();
+    let cred_override = env_nonempty("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE").unwrap_or_default();
+    if impersonate.is_empty() && cred_override.is_empty() {
+        Some(account)
+    } else {
+        Some(format!("{account}|imp={impersonate}|cred={cred_override}"))
+    }
+}
+
+fn cache_file(dir: &Path, key: &str) -> PathBuf {
+    let hash = hex(&Sha256::digest(key.as_bytes()));
+    dir.join(format!("{hash}.json"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiskToken {
+    token: String,
+    fetched_at: u64,
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn read_disk_cache(dir: &Path, key: &str) -> Option<String> {
+    let raw = tokio::fs::read_to_string(cache_file(dir, key)).await.ok()?;
+    let disk: DiskToken = serde_json::from_str(&raw).ok()?;
+    let age = now_epoch().saturating_sub(disk.fetched_at);
+    if age < DISK_TTL.as_secs() && !disk.token.is_empty() {
+        Some(disk.token)
+    } else {
+        None
+    }
+}
+
+async fn write_disk_cache(dir: &Path, key: &str, token: &str) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(dir).await?;
+    let path = cache_file(dir, key);
+    let body = serde_json::to_string(&DiskToken {
+        token: token.to_string(),
+        fetched_at: now_epoch(),
+    })
+    .unwrap_or_default();
+    tokio::fs::write(&path, body).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn static_token_bypasses_everything() {
+        let p = TokenProvider::static_token("test-token");
+        assert_eq!(p.token(false).await.unwrap(), "test-token");
+        assert_eq!(p.token(true).await.unwrap(), "test-token");
+    }
+
+    #[tokio::test]
+    async fn disk_cache_roundtrip_and_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_disk_cache(&dir, "user@example.com", "tok")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_disk_cache(&dir, "user@example.com").await.as_deref(),
+            Some("tok")
+        );
+        assert_eq!(read_disk_cache(&dir, "other@example.com").await, None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(cache_file(&dir, "user@example.com"))
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Expired entry is rejected.
+        let stale = DiskToken {
+            token: "old".into(),
+            fetched_at: now_epoch() - DISK_TTL.as_secs() - 10,
+        };
+        tokio::fs::write(
+            cache_file(&dir, "stale"),
+            serde_json::to_string(&stale).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_disk_cache(&dir, "stale").await, None);
+    }
+}

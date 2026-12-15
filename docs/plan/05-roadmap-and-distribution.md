@@ -2,14 +2,14 @@
 
 ## 1. Vertical-Slice Milestones (Phase 1: Multi-Scope Resource Exploration & Updates)
 
-### Milestone 0 — Toolchain, Workspace & Core GCP Engine (`kctl-core`, `kctl-gcp`)
-- [ ] Scaffold Cargo workspace (`kctl-core`, `kctl-gcp`, `kctl-resources`, `kctl-tui`, `kctl-cli`) with Edition 2024 and release profile (`lto = "thin"`, `strip = true`, `codegen-units = 1`).
-- [ ] Port `Config` & `Profile` loader/writer (`~/.config/kctl/config.toml` + `profiles/<name>.toml`) with 100% schema compatibility.
-- [ ] Implement `TokenProvider` (`CLOUDSDK_AUTH_ACCESS_TOKEN*` -> principal-keyed `0600` disk/memory cache -> async `gcloud auth print-access-token` -> ADC metadata fallback).
-- [ ] Implement `GcpClient` (`reqwest 0.13` HTTP/2, `x-goog-user-project`, 429/5xx + `RetryInfo` + per-minute quota backoff, single-flight 401 refresh, `list_all`, `iter_pages`, `list_aggregated`).
-- [ ] Implement `ScopeResolver` (`--org`, `--folder`, `-p/--project`, `-f/--projects-file`, `--env-mode`): CRM v3 recursive folder/project tree + CAI covering-scope calculator + non-fatal warning collection.
-- [ ] Implement unified `LroPoller` (`SqlOperationPoller`, `Aip151OperationPoller`, `CloudRunV2OperationPoller`) and `OperationManager`.
-- **Acceptance Gate:** `kctl --version` / `kctl --help` `< 5 ms`; `kctl gcp resources tree` resolves mocked multi-level org/folder hierarchies under `wiremock` (including 403 subfolder resilience, 429 RetryInfo backoff, and 401 token refresh).
+### Milestone 0 — Toolchain, Workspace & Core GCP Engine (`kctl-core`, `kctl-gcp`) — DONE
+- [x] Scaffold Cargo workspace (`kctl-core`, `kctl-gcp`, `kctl-resources`, `kctl-tui`, `kctl-cli`) with Edition 2024 and release profile (`opt-level = "z"`, `lto = "thin"`, `strip = true`, `codegen-units = 1`).
+- [x] Port `Config` & `Profile` loader/writer (`~/.config/kctl/config.toml` + `profiles/<name>.toml`) with schema compatibility (unknown keys tolerated).
+- [x] Implement `TokenProvider` (`CLOUDSDK_AUTH_ACCESS_TOKEN*` -> principal-keyed `0600` disk/memory cache -> async `gcloud auth print-access-token`). *ADC metadata-server fallback deferred to M2.*
+- [x] Implement `GcpClient` (`reqwest 0.13` HTTP/2 + `hickory-dns` async DNS, bundled `webpki-root-certs` TLS roots, `x-goog-user-project`, 429/5xx + `RetryInfo` + per-minute quota backoff, single-flight 401 refresh, lazy streaming `iter_pages`, `list_all`). *`list_aggregated` lands with Compute adapters in M2.*
+- [x] Implement `ScopeResolver` (`--org`, `--folder`, `-p/--project`, `-f/--projects-file`, `--env-mode`): CRM v3 recursive folder/project tree + CAI covering-root calculation + non-fatal warning collection + env-mode tree pruning.
+- [x] Implement unified LRO pollers (`poll_sql_operation` Cloud SQL Admin v1; `poll_aip_operation` AIP-151 for Redis/AlloyDB/Cloud Run v2) emitting `OperationEvent` over mpsc. *Background `OperationManager` registry lands with the TUI drawer in M1/M2.*
+- **Acceptance Gate (measured):** release binary **7.8 MB**; `kctl --version` median **4.8 ms** / `--help` **5.0 ms** including ~1.7 ms Python spawn-harness overhead (`/bin/true` baseline) → net process startup **~3 ms**; `--version`/`--help`/completions never build a runtime. One `current_thread` event loop, `max_blocking_threads(2)` (tokio::fs only), hickory async DNS (no getaddrinfo threadpool), bundled Mozilla TLS roots (no blocking OS cert-store reads) — see 02 section 5. **43 tests** green (`cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`), incl. wiremock gates for 403 subfolder resilience, 429 RetryInfo backoff, single 401 replay, lazy streaming pagination (`take(1)` = 1 request), quota header, and end-to-end `gcp resources tree` org/folder resolution.
 
 ### Milestone 1 — Universal CAI Explorer & `k9s`-Style TUI Shell (`kctl-tui`, `kctl-resources::cai`)
 - [ ] Implement `CaiResourceAdapter` (`{org|folder|project}:searchAllResources` streaming pagination, type/query/location/mode filters, raw resource JSON inspector).

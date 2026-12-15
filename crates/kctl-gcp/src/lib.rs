@@ -1,0 +1,15 @@
+//! kctl-gcp: native GCP transport, auth, multi-scope resolution and LRO polling.
+//!
+//! Spec: docs/plan/02-transport-auth-and-lro.md and 01 (section 3).
+//! No TUI/terminal dependencies; progress flows over typed async channels.
+
+pub mod auth;
+pub mod client;
+pub mod error;
+pub mod lro;
+pub mod scope;
+
+pub use auth::TokenProvider;
+pub use client::{GcpClient, RequestOpts};
+pub use error::{GcpApiError, OperationError};
+pub use scope::ScopeResolver;

@@ -28,6 +28,8 @@ This directory defines the architecture, crate selection, multi-scope GCP engine
 
 ## Verified Crate Manifest (2026 Ecosystem Baseline)
 
+> **Activation note:** the manifest below is the full Phase-1 target. The repo `Cargo.toml` activates entries milestone-by-milestone (cargo 1.100 warns on unused workspace dependencies): M0 ships clap/tokio/reqwest(+hickory-dns)/webpki-root-certs/serde/toml/sha2/wiremock/assert_cmd; M1 adds the ratatui/crossterm/tui-* stack + comfy-table/owo-colors/indicatif/insta/jiff; M2+ adds csv/urlencoding; M4 adds flate2/tar/tokio-util. The CLI runs one `current_thread` event loop with `max_blocking_threads(2)` (tokio::fs only) — no worker thread pools (docs/plan/02 section 5).
+
 ```toml
 [workspace]
 resolver = "3"
@@ -54,8 +56,11 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 futures = "0.3"
 
-# HTTP/2 GCP transport (reqwest 0.13: rustls is default; query is opt-in)
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "query", "stream", "gzip"] }
+# HTTP/2 GCP transport (reqwest 0.13: rustls default; query opt-in;
+# hickory-dns = fully async DNS instead of the getaddrinfo blocking threadpool)
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "query", "stream", "gzip", "hickory-dns"] }
+# Bundled Mozilla X.509 roots: no blocking OS cert-store reads, static-binary friendly
+webpki-root-certs = "1.0.12"
 urlencoding = "2.1.3"
 
 # Serialization & configuration

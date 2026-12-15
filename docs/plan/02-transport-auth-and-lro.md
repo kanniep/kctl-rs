@@ -8,7 +8,7 @@ All GCP reads and mutations flow through a single pooled HTTP/2 `GcpClient` buil
 
 | Concern | Specification |
 |---|---|
-| **TLS & HTTP/2** | `reqwest::Client::builder().tls_backend_rustls()` with multiplexed HTTP/2 keep-alive pooling (`pool_max_idle_per_host = 40`, override via `KCTL_HTTP_MAX_CONNECTIONS`). |
+| **TLS & HTTP/2** | rustls with bundled Mozilla roots (`tls_certs_only(webpki-root-certs)`; optional async-loaded `KCTL_CA_BUNDLE`/`SSL_CERT_FILE`), multiplexed HTTP/2 keep-alive pooling (`pool_max_idle_per_host = 40`, override via `KCTL_HTTP_MAX_CONNECTIONS`), hickory async DNS (section 5). |
 | **Quota Project** | Injects `x-goog-user-project: <quota_project>` when `RequestOpts::quota == true` (always enabled for CAI calls) or when configured via `--quota-project` / `config.toml` / active profile. |
 | **Concurrency** | Global client request semaphore + per-operation concurrency bounds prevent multi-folder fan-out from starving sockets or tripping per-minute CRM/SQL rate limits. |
 | **Retry & Backoff** | Retries `429`, `500`, `503`, `529` up to 4 attempts: honors `google.rpc.RetryInfo` (`retryDelay`) when present; uses `15s / 25s / 35s / 45s` on per-minute quota exhaustion (`RATE_LIMIT_EXCEEDED` / `Quota exceeded for quota metric`); otherwise `1s / 2s / 4s / 8s` ±25% jitter. Never retries `4xx` except `429`. |
@@ -95,3 +95,30 @@ All pollers emit `OperationEvent` messages over an `mpsc::Sender<OperationEvent>
 - `Failed { op_key, lro_name, error, elapsed_ms }`
 
 In **TUI mode**, `OperationManager` runs on background Tokio tasks: users can kick off 20 Cloud SQL or Redis maintenance upgrades across 8 folders, close the modal, keep browsing Cloud Run services, and press `o` at any time to inspect live LRO timers, phases, and aggregate `min / avg / max` completion durations.
+
+---
+
+## 5. Fully-Async I/O & Streaming Policy (no thread pools)
+
+**Hard rule: one event-loop thread, zero resource-consuming thread pools.** All concurrency is async tasks multiplexed over HTTP/2 — never worker threads.
+
+| Concern | Implementation |
+|---|---|
+| **Runtime** | Single `current_thread` tokio runtime, built only after arg parsing (`--version` / `--help` / completions never start a runtime). `max_blocking_threads(2)` hard-caps the incidental pool `tokio::fs` uses for small file I/O. No `spawn_blocking` fan-out, no rayon, no manual threads, no multi-thread worker pool. |
+| **Disk I/O** | Everything via `tokio::fs`: config/profiles, projects file, token cache, gcloud INI reads, CA bundle. No `std::fs` calls on runtime paths. |
+| **DNS** | reqwest `hickory-dns` feature: fully async resolver **instead of the default `getaddrinfo` blocking threadpool**. |
+| **TLS roots** | Bundled Mozilla X.509 roots (`webpki-root-certs`) via `tls_certs_only` — no blocking OS cert-store reads, works in static musl binaries/minimal containers. Optional corporate CAs: `KCTL_CA_BUNDLE` / `SSL_CERT_FILE`, read async and appended. |
+| **Subprocess** | `gcloud auth print-access-token` via `tokio::process` (async, 15s timeout). |
+| **Streaming pagination** | `iter_pages()` is a lazy async `Stream` (one page per poll; `take`/`filter` stop early without fetching remaining pages). `list_all()` = `try_collect` over it. Adapters/ETL consume streams with bounded channels — constant memory per page. |
+| **Real-time events** | LRO + discovery progress flow over `tokio::sync::mpsc` (`OperationEvent`, `DiscoveryEvent`); the TUI renders from channel snapshots. `std::sync::Mutex` appears only in short `WalkCtx` critical sections never held across an await. |
+
+### SSE / WebSocket reality check
+
+The GCP APIs used here (CRM v3, CAI v1, SQL Admin v1, Redis v1, AlloyDB v1, Run v2) **expose no SSE or WebSocket endpoints** — there is no server-push channel for these services; long-running work is tracked via LRO polling. The truly-async equivalents we use instead:
+
+1. **HTTP/2 multiplexed streams** — dozens of concurrent requests over pooled connections, no per-request threads.
+2. **Lazy page streaming** (`iter_pages`) — the SSE-like incremental consumption pattern over plain REST.
+3. **Async event channels** (mpsc/watch) — live LRO/discovery telemetry into the TUI without blocking.
+
+If a future `kctl serve` daemon mode exposes remote UIs, SSE/WebSocket can be added **there** (post-Phase-1). Never fake server-push against REST endpoints that do not offer it.
+

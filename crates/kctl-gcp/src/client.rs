@@ -1,0 +1,393 @@
+//! Pooled HTTP/2 GcpClient: retry/backoff, quota header, streaming pagination, 401 refresh.
+//!
+//! Spec: docs/plan/02-transport-auth-and-lro.md (sections 1 and 5).
+//!
+//! Fully async, zero thread pools:
+//! - hickory-dns async resolver (reqwest feature) instead of the getaddrinfo
+//!   blocking threadpool;
+//! - bundled Mozilla X.509 roots via tls_certs_only (no blocking OS cert-store
+//!   reads; works in static musl binaries and minimal containers);
+//! - optional custom CA bundle (KCTL_CA_BUNDLE / SSL_CERT_FILE) read via tokio::fs;
+//! - iter_pages is a lazy async Stream: one page per poll, backpressure-friendly.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures::TryStreamExt;
+use reqwest::Method;
+use serde_json::Value;
+use tokio::sync::Semaphore;
+
+use crate::auth::TokenProvider;
+use crate::error::GcpApiError;
+
+const RETRYABLE_STATUSES: [u16; 4] = [429, 500, 503, 529];
+const DEFAULT_MAX_CONNECTIONS: usize = 40;
+const DEFAULT_RETRIES: usize = 4;
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PAGES: usize = 10_000;
+
+fn default_backoff() -> Vec<Duration> {
+    [1.0, 2.0, 4.0, 8.0]
+        .into_iter()
+        .map(Duration::from_secs_f64)
+        .collect()
+}
+
+fn quota_minute_backoff() -> Vec<Duration> {
+    [15.0, 25.0, 35.0, 45.0]
+        .into_iter()
+        .map(Duration::from_secs_f64)
+        .collect()
+}
+
+/// Per-request options (query params, JSON body, quota header, timeout).
+#[derive(Debug, Clone, Default)]
+pub struct RequestOpts {
+    pub params: Vec<(String, String)>,
+    pub body: Option<Value>,
+    /// Mark the call as quota-bearing (CAI). The header is sent whenever a
+    /// quota project is configured, matching Python kctl semantics.
+    pub quota: bool,
+    pub timeout: Option<Duration>,
+}
+
+impl RequestOpts {
+    pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.params.push((key.into(), value.into()));
+        self
+    }
+    pub fn with_body(mut self, body: Value) -> Self {
+        self.body = Some(body);
+        self
+    }
+    pub fn with_quota(mut self) -> Self {
+        self.quota = true;
+        self
+    }
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+/// Native GCP REST client (HTTP/2 + rustls). All reads and mutations go through it.
+pub struct GcpClient {
+    http: reqwest::Client,
+    tokens: Arc<TokenProvider>,
+    quota_project: Option<String>,
+    max_retries: usize,
+    retry_delays: Vec<Duration>,
+    quota_delays: Vec<Duration>,
+    request_sem: Arc<Semaphore>,
+}
+
+impl GcpClient {
+    /// Build the pooled client. Async because an optional custom CA bundle is
+    /// read with tokio::fs; everything else is non-blocking initialization.
+    pub async fn new(
+        tokens: Arc<TokenProvider>,
+        quota_project: Option<String>,
+    ) -> Result<Self, GcpApiError> {
+        let max_conn = std::env::var("KCTL_HTTP_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+
+        // Bundled Mozilla roots: no OS cert-store I/O, static-binary friendly.
+        let mut roots: Vec<reqwest::tls::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|c| reqwest::tls::Certificate::from_der(c.as_ref()).ok())
+            .collect();
+        let ca_bundle = std::env::var("KCTL_CA_BUNDLE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("SSL_CERT_FILE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(path) = ca_bundle {
+            let pem = tokio::fs::read(path.trim()).await.map_err(|e| {
+                GcpApiError::transport(format!("cannot read CA bundle {path}: {e}"))
+            })?;
+            let extra = reqwest::tls::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| GcpApiError::transport(format!("invalid CA bundle {path}: {e}")))?;
+            roots.extend(extra);
+        }
+
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .pool_max_idle_per_host(max_conn)
+            .user_agent(concat!("kctl-rs/", env!("CARGO_PKG_VERSION")))
+            .tls_certs_only(roots)
+            .build()
+            .map_err(|e| GcpApiError::transport(format!("cannot build HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            tokens,
+            quota_project,
+            max_retries: DEFAULT_RETRIES,
+            retry_delays: default_backoff(),
+            quota_delays: quota_minute_backoff(),
+            request_sem: Arc::new(Semaphore::new(max_conn)),
+        })
+    }
+
+    /// Override retry backoff schedule (tests use millisecond delays).
+    pub fn with_retry_delays(mut self, delays: Vec<Duration>) -> Self {
+        self.retry_delays = delays;
+        self
+    }
+
+    /// Override per-minute-quota backoff schedule (tests).
+    pub fn with_quota_delays(mut self, delays: Vec<Duration>) -> Self {
+        self.quota_delays = delays;
+        self
+    }
+
+    pub fn quota_project(&self) -> Option<&str> {
+        self.quota_project.as_deref()
+    }
+
+    /// One REST call with retry/backoff, quota header and single 401 re-fetch.
+    pub async fn request(
+        &self,
+        method: Method,
+        url: &str,
+        opts: RequestOpts,
+    ) -> Result<Value, GcpApiError> {
+        let mut force_refresh = false;
+        let mut refreshed = false;
+        for attempt in 0..=self.max_retries {
+            let token = self
+                .tokens
+                .token(force_refresh)
+                .await
+                .map_err(|e| GcpApiError::transport(format!("auth: {e}")))?;
+            force_refresh = false;
+
+            let permit = self
+                .request_sem
+                .acquire()
+                .await
+                .expect("client semaphore closed");
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(token)
+                .timeout(opts.timeout.unwrap_or(DEFAULT_READ_TIMEOUT));
+            if !opts.params.is_empty() {
+                req = req.query(&opts.params);
+            }
+            if let Some(body) = &opts.body {
+                req = req.json(body);
+            }
+            if let Some(qp) = &self.quota_project {
+                req = req.header("x-goog-user-project", qp);
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => return Err(GcpApiError::transport(format!("{method} {url}: {e}"))),
+            };
+            let status = resp.status().as_u16();
+            if (200..300).contains(&status) {
+                let text = resp.text().await.unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Ok(Value::Null);
+                }
+                return serde_json::from_str(&text).map_err(|e| GcpApiError {
+                    status,
+                    reason: None,
+                    message: format!("invalid JSON response from {url}: {e}"),
+                    details: vec![],
+                    quota_project: self.quota_project.clone(),
+                });
+            }
+
+            let text = resp.text().await.unwrap_or_default();
+            if status == 401 && !refreshed {
+                refreshed = true;
+                force_refresh = true;
+                tracing::debug!(url, "401 — refreshing token and replaying once");
+                continue;
+            }
+            if RETRYABLE_STATUSES.contains(&status) && attempt < self.max_retries {
+                let err = GcpApiError::from_body(status, &text, self.quota_project.clone());
+                let delay = self.retry_delay(attempt, &err);
+                tracing::debug!(
+                    url,
+                    status,
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "retrying"
+                );
+                drop(permit);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(GcpApiError::from_body(
+                status,
+                &text,
+                self.quota_project.clone(),
+            ));
+        }
+        unreachable!("retry loop always returns")
+    }
+
+    fn retry_delay(&self, attempt: usize, err: &GcpApiError) -> Duration {
+        if let Some(d) = retry_info_delay(&err.details) {
+            return d;
+        }
+        let schedule = if err.is_minute_quota() {
+            &self.quota_delays
+        } else {
+            &self.retry_delays
+        };
+        let base = schedule[attempt.min(schedule.len() - 1)];
+        jitter(base)
+    }
+
+    /// Lazy async stream of pages: each poll fetches exactly one page and yields
+    /// its body[list_key] array. Consumers can stop early (take/filter) without
+    /// paying for remaining pages — the streaming backbone for CAI/ETL flows.
+    pub fn iter_pages(
+        &self,
+        url: &str,
+        list_key: &str,
+        params: Vec<(String, String)>,
+        page_size: u32,
+        quota: bool,
+    ) -> impl futures::Stream<Item = Result<Vec<Value>, GcpApiError>> + '_ {
+        // Arc-cloned per poll: unfold's closure is FnMut, so the async block
+        // must own its captures instead of moving them out on first call.
+        let url = Arc::new(url.to_string());
+        let list_key = Arc::new(list_key.to_string());
+        let mut base_params: Vec<(String, String)> = params
+            .into_iter()
+            .filter(|(k, _)| k != "pageSize" && k != "pageToken")
+            .collect();
+        base_params.push(("pageSize".into(), page_size.to_string()));
+        let base_params = Arc::new(base_params);
+        futures::stream::unfold((None::<String>, 0usize), move |(token, pages)| {
+            let url = Arc::clone(&url);
+            let list_key = Arc::clone(&list_key);
+            let base_params = Arc::clone(&base_params);
+            async move {
+                if pages >= MAX_PAGES {
+                    return None;
+                }
+                let mut params = (*base_params).clone();
+                if let Some(t) = &token {
+                    params.push(("pageToken".into(), t.clone()));
+                }
+                let opts = RequestOpts {
+                    params,
+                    quota,
+                    ..Default::default()
+                };
+                match self.request(Method::GET, &url, opts).await {
+                    Err(e) => Some((Err(e), (None, MAX_PAGES))),
+                    Ok(body) => {
+                        let items = body
+                            .get(list_key.as_str())
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let next = body
+                            .get("nextPageToken")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_string);
+                        match next {
+                            Some(t) => Some((Ok(items), (Some(t), pages + 1))),
+                            None => Some((Ok(items), (None, MAX_PAGES))),
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Collect all pages (streaming internally; bounded memory per page).
+    pub async fn list_all(
+        &self,
+        url: &str,
+        list_key: &str,
+        params: Vec<(String, String)>,
+        page_size: u32,
+        quota: bool,
+    ) -> Result<Vec<Value>, GcpApiError> {
+        let pages: Vec<Vec<Value>> = self
+            .iter_pages(url, list_key, params, page_size, quota)
+            .try_collect()
+            .await?;
+        Ok(pages.into_iter().flatten().collect())
+    }
+}
+
+/// ±25% jitter without pulling a RNG dependency (nanosecond-seeded).
+fn jitter(base: Duration) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let factor = 0.75 + f64::from(nanos % 501) / 1000.0;
+    base.mul_f64(factor)
+}
+
+/// Honor google.rpc.RetryInfo retryDelay when present (e.g. "1.5s", "250ms").
+fn retry_info_delay(details: &[Value]) -> Option<Duration> {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^(\d+(?:\.\d+)?)(s|ms)$").unwrap());
+    for d in details {
+        let ty = d.get("@type").and_then(Value::as_str).unwrap_or("");
+        if !ty.ends_with("google.rpc.RetryInfo") {
+            continue;
+        }
+        let raw = d.get("retryDelay").and_then(Value::as_str)?;
+        let caps = RE.captures(raw)?;
+        let n: f64 = caps.get(1)?.as_str().parse().ok()?;
+        let secs = if caps.get(2)?.as_str() == "ms" {
+            n / 1000.0
+        } else {
+            n
+        };
+        return Some(Duration::from_secs_f64(secs));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retry_info_parsing() {
+        let details = vec![
+            json!({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "2.5s"}),
+        ];
+        assert_eq!(
+            retry_info_delay(&details),
+            Some(Duration::from_secs_f64(2.5))
+        );
+        let details = vec![
+            json!({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "250ms"}),
+        ];
+        assert_eq!(retry_info_delay(&details), Some(Duration::from_millis(250)));
+        assert_eq!(retry_info_delay(&[json!({"@type": "other"})]), None);
+    }
+
+    #[test]
+    fn jitter_stays_within_25_percent() {
+        let base = Duration::from_secs(4);
+        for _ in 0..50 {
+            let d = jitter(base);
+            assert!(d >= Duration::from_secs(3) && d <= Duration::from_secs(5));
+        }
+    }
+}

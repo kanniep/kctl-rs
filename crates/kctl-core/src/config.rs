@@ -1,0 +1,407 @@
+//! Config & org profiles: ~/.config/kctl/config.toml + profiles/<name>.toml.
+//!
+//! Schema-compatible with Python kctl (pydantic models): unknown keys are
+//! tolerated so both binaries can share the same config directory during
+//! migration. Zero org branding lives here (invariant #1) — all org
+//! conventions come from user-local profile files.
+//!
+//! All file I/O is async (tokio::fs) — never blocks the event loop.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tokio::fs;
+
+use crate::error::CoreError;
+use crate::paths;
+
+/// Default project-suffix -> deployment-mode map (profile-overridable).
+pub fn default_mode_map() -> BTreeMap<String, String> {
+    [
+        ("alpha", "alpha"),
+        ("beta", "beta"),
+        ("pro", "pro"),
+        ("prod", "pro"),
+        ("prd", "pro"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+fn default_report_dir() -> String {
+    "./reports".to_string()
+}
+
+/// [defaults] section of config.toml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Defaults {
+    pub quota_project: Option<String>,
+    pub region: Option<String>,
+    pub report_dir: String,
+    pub update_check: bool,
+    pub profile: Option<String>,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            quota_project: None,
+            region: None,
+            report_dir: default_report_dir(),
+            update_check: true,
+            profile: None,
+        }
+    }
+}
+
+/// [artifact_registry] section of config.toml.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactRegistry {
+    pub index_url: Option<String>,
+    pub binary_project: Option<String>,
+    pub binary_location: Option<String>,
+    pub binary_repo: Option<String>,
+}
+
+/// Root config.toml model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub defaults: Defaults,
+    pub artifact_registry: ArtifactRegistry,
+}
+
+/// [cmek] profile section.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CmekProfile {
+    pub kms_project_template: String,
+    pub keyring_template: String,
+    pub key_template: String,
+}
+
+impl Default for CmekProfile {
+    fn default() -> Self {
+        Self {
+            kms_project_template: "kms-{mode}".into(),
+            keyring_template: "{mode}-shared-cmek-keyring".into(),
+            key_template: "{mode}-{service}-cmek-key".into(),
+        }
+    }
+}
+
+/// [logging] profile section.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingProfile {
+    pub log_project_template: String,
+    pub log_bucket_template: String,
+    pub log_sink_template: String,
+}
+
+impl Default for LoggingProfile {
+    fn default() -> Self {
+        Self {
+            log_project_template: "log-{mode}".into(),
+            log_bucket_template: "log-{mode}-bucket".into(),
+            log_sink_template: "log-{mode}-logsink".into(),
+        }
+    }
+}
+
+/// [harden] profile section (Phase 4 consumer; parsed now for compatibility).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardenProfile {
+    pub exceptions_file: Option<String>,
+    pub projects_file: Option<String>,
+    pub rule_subset_file: Option<String>,
+    pub report_bucket: Option<String>,
+    pub report_prefix: String,
+    pub slug_aliases: BTreeMap<String, String>,
+    pub governance_checklist: Vec<serde_json::Value>,
+    pub cmek_auto_bucket_prefixes: Vec<String>,
+}
+
+/// [distribution] profile section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DistributionProfile {
+    pub python_index_url: Option<String>,
+    pub binary_ar_project: Option<String>,
+    pub binary_ar_location: Option<String>,
+    pub binary_ar_repo: Option<String>,
+}
+
+/// A switchable org profile (profiles/<name>.toml).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub org_id: Option<String>,
+    pub default_region: Option<String>,
+    pub quota_project: Option<String>,
+    pub alert_email: Option<String>,
+    pub alert_channel_name: Option<String>,
+    pub alert_emails: BTreeMap<String, String>,
+    pub billing_accounts: BTreeMap<String, String>,
+    pub spoke_project_template: String,
+    pub app_project_template: String,
+    pub aws_sa_template: String,
+    pub project_mode_map: BTreeMap<String, String>,
+    pub cmek: CmekProfile,
+    pub logging: LoggingProfile,
+    pub harden: HardenProfile,
+    /// [iam] is consumed in Phase 2; kept as opaque TOML/JSON for forward compat.
+    pub iam: serde_json::Value,
+    pub distribution: DistributionProfile,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            org_id: None,
+            default_region: None,
+            quota_project: None,
+            alert_email: None,
+            alert_channel_name: None,
+            alert_emails: BTreeMap::new(),
+            billing_accounts: BTreeMap::new(),
+            spoke_project_template: "spoke-{mode}".into(),
+            app_project_template: "app-{mode}".into(),
+            aws_sa_template: "ra-host-aws-sa@{app_project}.iam.gserviceaccount.com".into(),
+            project_mode_map: default_mode_map(),
+            cmek: CmekProfile::default(),
+            logging: LoggingProfile::default(),
+            harden: HardenProfile::default(),
+            iam: serde_json::Value::Null,
+            distribution: DistributionProfile::default(),
+        }
+    }
+}
+
+impl Profile {
+    /// Effective suffix -> mode map (falls back to the portable default).
+    pub fn mode_map(&self) -> BTreeMap<String, String> {
+        if self.project_mode_map.is_empty() {
+            default_mode_map()
+        } else {
+            self.project_mode_map.clone()
+        }
+    }
+}
+
+/// Load config.toml from an explicit directory (test-friendly). Async I/O.
+pub async fn load_config_from(dir: &Path) -> Result<Config, CoreError> {
+    let path = dir.join("config.toml");
+    let raw = match fs::read_to_string(&path).await {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let cfg: Config = toml::from_str(&raw)
+        .map_err(|e| CoreError::Config(format!("Invalid TOML in {}: {e}", path.display())))?;
+    Ok(cfg)
+}
+
+/// Load config.toml from the standard (env-overridable) location.
+pub async fn load_config() -> Result<Config, CoreError> {
+    load_config_from(&paths::config_dir()).await
+}
+
+/// Serialize and write config.toml into an explicit directory. Async I/O.
+pub async fn write_config_to(dir: &Path, cfg: &Config) -> Result<PathBuf, CoreError> {
+    let path = dir.join("config.toml");
+    fs::create_dir_all(dir).await?;
+    let raw = toml::to_string_pretty(cfg)
+        .map_err(|e| CoreError::Config(format!("cannot serialize config: {e}")))?;
+    fs::write(&path, raw).await?;
+    Ok(path)
+}
+
+/// Write config.toml to the standard location.
+pub async fn write_config(cfg: &Config) -> Result<PathBuf, CoreError> {
+    write_config_to(&paths::config_dir(), cfg).await
+}
+
+/// Load a named profile from an explicit config directory. Async I/O.
+pub async fn load_profile_from(dir: &Path, name: &str) -> Result<Profile, CoreError> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(CoreError::Config(format!("invalid profile name {name:?}")));
+    }
+    let path = dir.join("profiles").join(format!("{name}.toml"));
+    let raw = match fs::read_to_string(&path).await {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::Config(format!(
+                "profile '{name}' not found at {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let profile: Profile = toml::from_str(&raw)
+        .map_err(|e| CoreError::Config(format!("Invalid TOML in {}: {e}", path.display())))?;
+    if profile.name.trim().is_empty() {
+        return Err(CoreError::Config(format!(
+            "profile at {} is missing required 'name' key",
+            path.display()
+        )));
+    }
+    Ok(profile)
+}
+
+/// Load a named profile from the standard profiles directory.
+pub async fn load_profile(name: &str) -> Result<Profile, CoreError> {
+    load_profile_from(&paths::config_dir(), name).await
+}
+
+/// Resolve the active profile referenced by config.defaults.profile (if any).
+pub async fn active_profile(cfg: &Config) -> Result<Option<Profile>, CoreError> {
+    match cfg.defaults.profile.as_deref() {
+        Some(name) if !name.trim().is_empty() => Ok(Some(load_profile(name.trim()).await?)),
+        _ => Ok(None),
+    }
+}
+
+/// List available profile names (sorted stems of profiles/*.toml). Async I/O.
+pub async fn list_profiles() -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(mut entries) = fs::read_dir(paths::profiles_dir()).await else {
+        return names;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let p = entry.path();
+        if p.extension().and_then(|x| x.to_str()) == Some("toml") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                names.push(stem.to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Effective quota project: explicit flag > config defaults > active profile.
+pub fn resolve_quota_project(
+    flag: Option<&str>,
+    cfg: &Config,
+    profile: Option<&Profile>,
+) -> Option<String> {
+    flag.filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| cfg.defaults.quota_project.clone())
+        .or_else(|| profile.and_then(|p| p.quota_project.clone()))
+}
+
+/// Infer deployment mode from the project-ID suffix using the profile mode map.
+/// Returns None for unknown suffixes (callers decide whether that is fatal).
+pub fn infer_mode(project_id: &str, mode_map: &BTreeMap<String, String>) -> Option<String> {
+    if !project_id.contains('-') {
+        return None;
+    }
+    let suffix = project_id.rsplit('-').next().unwrap_or("").to_lowercase();
+    mode_map.get(&suffix).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_config_yields_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config_from(tmp.path()).await.unwrap();
+        assert!(cfg.defaults.update_check);
+        assert_eq!(cfg.defaults.report_dir, "./reports");
+        assert!(cfg.defaults.quota_project.is_none());
+    }
+
+    #[tokio::test]
+    async fn config_roundtrip_and_unknown_keys_tolerated() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("config.toml"),
+            "[defaults]\nquota_project = \"ops-alpha\"\nprofile = \"acme\"\nfuture_key = 1\n",
+        )
+        .await
+        .unwrap();
+        let cfg = load_config_from(tmp.path()).await.unwrap();
+        assert_eq!(cfg.defaults.quota_project.as_deref(), Some("ops-alpha"));
+        assert_eq!(cfg.defaults.profile.as_deref(), Some("acme"));
+        let path = write_config_to(tmp.path(), &cfg).await.unwrap();
+        let cfg2 = load_config_from(tmp.path()).await.unwrap();
+        assert_eq!(cfg2.defaults.quota_project, cfg.defaults.quota_project);
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn invalid_toml_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("config.toml"), "[defaults\n")
+            .await
+            .unwrap();
+        assert!(load_config_from(tmp.path()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn profile_load_defaults_and_mode_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        fs::create_dir_all(&profiles).await.unwrap();
+        fs::write(
+            profiles.join("acme.toml"),
+            "name = \"acme\"\norg_id = \"123456789012\"\nquota_project = \"ops-alpha\"\n[harden]\nreport_prefix = \"x\"\n[iam]\npresets = { admin = [\"roles/viewer\"] }\n",
+        )
+        .await
+        .unwrap();
+        let p = load_profile_from(tmp.path(), "acme").await.unwrap();
+        assert_eq!(p.org_id.as_deref(), Some("123456789012"));
+        assert_eq!(p.mode_map().get("prod").map(String::as_str), Some("pro"));
+        assert_eq!(p.harden.report_prefix, "x");
+        assert!(p.iam.get("presets").is_some());
+        assert!(load_profile_from(tmp.path(), "nope").await.is_err());
+        assert!(load_profile_from(tmp.path(), "../evil").await.is_err());
+    }
+
+    #[test]
+    fn quota_resolution_precedence() {
+        let mut cfg = Config::default();
+        let mut profile = Profile {
+            name: "acme".into(),
+            quota_project: Some("profile-quota".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_quota_project(Some("flag-quota"), &cfg, Some(&profile)).as_deref(),
+            Some("flag-quota")
+        );
+        cfg.defaults.quota_project = Some("cfg-quota".into());
+        assert_eq!(
+            resolve_quota_project(None, &cfg, Some(&profile)).as_deref(),
+            Some("cfg-quota")
+        );
+        cfg.defaults.quota_project = None;
+        assert_eq!(
+            resolve_quota_project(None, &cfg, Some(&profile)).as_deref(),
+            Some("profile-quota")
+        );
+        profile.quota_project = None;
+        assert_eq!(resolve_quota_project(None, &cfg, Some(&profile)), None);
+    }
+
+    #[test]
+    fn mode_inference() {
+        let map = default_mode_map();
+        assert_eq!(infer_mode("app-alpha", &map).as_deref(), Some("alpha"));
+        assert_eq!(infer_mode("app-prod", &map).as_deref(), Some("pro"));
+        assert_eq!(infer_mode("app-pro", &map).as_deref(), Some("pro"));
+        assert_eq!(infer_mode("app-dev", &map), None);
+        assert_eq!(infer_mode("nodash", &map), None);
+    }
+}

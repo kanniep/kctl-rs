@@ -1,0 +1,13 @@
+//! kctl-resources: ResourceAdapter contract, mutation planning and GCP adapters.
+//!
+//! Milestone 0 ships the shared contract + planning types; concrete adapters
+//! (CAI, Cloud Run, Cloud SQL, Redis, AlloyDB) land in Milestones 1-3.
+//! See docs/plan/03-resource-adapters.md.
+
+pub mod adapter;
+pub mod plan;
+
+pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
+pub use plan::{
+    ApplyOptions, BatchMutationReport, ChangeDisposition, FieldDiff, PlannedChange, ResourceId,
+};
