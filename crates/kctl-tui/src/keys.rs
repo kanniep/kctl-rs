@@ -19,6 +19,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if matches!(app.modal, Modal::Monitor(_)) {
         return handle_monitor_key(app, key);
     }
+    if matches!(app.modal, Modal::Investigate(_)) {
+        return handle_investigate_key(app, key);
+    }
     // Action modals capture keys first (form input / diff confirmation).
     match &mut app.modal {
         Modal::Form { kind, input, .. } => {
@@ -61,6 +64,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             return Action::Nothing;
         }
         Modal::Monitor(_) => {}
+        Modal::Investigate(_) => {}
         Modal::None => {}
     }
 
@@ -152,6 +156,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('s') => app.open_action(FormKind::Scale),
         KeyCode::Char('n') => app.open_nat(),
         KeyCode::Char('M') => return app.open_monitor(),
+        KeyCode::Char('I') => return app.open_investigate(),
         KeyCode::Char('1') => return Action::SwitchView(ViewKind::Cai),
         KeyCode::Char('2') => return Action::SwitchView(ViewKind::Run),
         KeyCode::Char('3') => return Action::SwitchView(ViewKind::Sql),
@@ -198,6 +203,40 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         _ => {}
     }
     Action::Nothing
+}
+
+fn handle_investigate_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.investigate_back();
+            Action::Nothing
+        }
+        KeyCode::Tab => {
+            app.investigate_tab_cycle();
+            Action::Nothing
+        }
+        KeyCode::Char(']') => app.investigate_range(true),
+        KeyCode::Char('[') => app.investigate_range(false),
+        KeyCode::Char('r') => app.investigate_refresh(),
+        KeyCode::Enter => app.investigate_enter(),
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.investigate_nav(1);
+            Action::Nothing
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.investigate_nav(-1);
+            Action::Nothing
+        }
+        KeyCode::PageDown => {
+            app.investigate_nav(10);
+            Action::Nothing
+        }
+        KeyCode::PageUp => {
+            app.investigate_nav(-10);
+            Action::Nothing
+        }
+        _ => Action::Nothing,
+    }
 }
 
 fn handle_monitor_key(app: &mut App, key: KeyEvent) -> Action {

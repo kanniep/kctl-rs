@@ -17,7 +17,9 @@ use kctl_core::config::infer_mode;
 use kctl_core::scope::{HierarchyNode, NodeKind, ScopeSpec, ScopeTree};
 use kctl_gcp::logging::LogEntry;
 use kctl_gcp::lro::OperationEvent;
+use kctl_gcp::trace::TraceDetail;
 use kctl_resources::cloudrun::{self, CloudRunAdapter, NatSummary, RunMutation, RunResource};
+use kctl_resources::investigate::Investigation;
 use kctl_resources::maintenance::{self, MaMutation};
 use kctl_resources::observability::{
     MetricSeries, ObsTarget, Range, target_from_ma, target_from_run,
@@ -223,6 +225,14 @@ pub enum AppEvent {
         metrics: Vec<MetricSeries>,
         logs: Vec<LogEntry>,
     },
+    InvestigateData {
+        generation: u64,
+        data: Investigation,
+    },
+    InvestigateDrillData {
+        generation: u64,
+        drill: InvestigateDrill,
+    },
     ApplyDone {
         generation: u64,
         report: BatchMutationReport,
@@ -256,6 +266,15 @@ pub enum Action {
     },
     OpenMonitor(ObsTarget),
     RefreshMonitor,
+    OpenInvestigate(ObsTarget),
+    RefreshInvestigate,
+    DrillTrace {
+        project: String,
+        trace_id: String,
+    },
+    DrillGroupLogs {
+        name: String,
+    },
 }
 
 /// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.
@@ -329,6 +348,7 @@ pub enum Modal {
         summary: NatSummary,
     },
     Monitor(Box<MonitorState>),
+    Investigate(Box<InvestigateState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +398,67 @@ impl MonitorState {
             generation,
             next_refresh: Instant::now(),
             error: None,
+        }
+    }
+}
+
+/// Which board of the investigation pane is focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvestigateTab {
+    Errors,
+    Alerts,
+    Traces,
+}
+
+/// A drill-down from the investigation board (trace waterfall or group logs).
+#[derive(Debug, Clone)]
+pub enum InvestigateDrill {
+    Trace {
+        detail: TraceDetail,
+        logs: Vec<LogEntry>,
+    },
+    GroupLogs {
+        name: String,
+        logs: Vec<LogEntry>,
+    },
+}
+
+/// Root-cause investigation drill-down for one resource (error-group board centerpiece).
+#[derive(Debug)]
+pub struct InvestigateState {
+    pub target: ObsTarget,
+    pub range: Range,
+    pub tab: InvestigateTab,
+    pub data: Option<Investigation>,
+    pub sel: usize,
+    pub drill: Option<InvestigateDrill>,
+    pub drill_scroll: u16,
+    pub loading: bool,
+    pub generation: u64,
+    pub next_refresh: Instant,
+}
+
+impl InvestigateState {
+    pub fn new(target: ObsTarget, generation: u64) -> Self {
+        Self {
+            target,
+            range: Range::H1,
+            tab: InvestigateTab::Errors,
+            data: None,
+            sel: 0,
+            drill: None,
+            drill_scroll: 0,
+            loading: true,
+            generation,
+            next_refresh: Instant::now(),
+        }
+    }
+    fn list_len(&self) -> usize {
+        match (&self.data, self.tab) {
+            (Some(d), InvestigateTab::Errors) => d.error_groups.len(),
+            (Some(d), InvestigateTab::Alerts) => d.alerts.len(),
+            (Some(d), InvestigateTab::Traces) => d.traces.len(),
+            _ => 0,
         }
     }
 }
@@ -689,6 +770,28 @@ impl App {
                         if state.metric_sel >= state.metrics.len() {
                             state.metric_sel = state.metrics.len().saturating_sub(1);
                         }
+                    }
+                }
+            }
+            AppEvent::InvestigateData { generation, data } => {
+                if let Modal::Investigate(state) = &mut self.modal {
+                    if state.generation == generation {
+                        state.data = Some(data);
+                        state.loading = false;
+                        state.next_refresh = Instant::now() + Duration::from_secs(30);
+                        let n = state.list_len();
+                        if state.sel >= n {
+                            state.sel = n.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            AppEvent::InvestigateDrillData { generation, drill } => {
+                if let Modal::Investigate(state) = &mut self.modal {
+                    if state.generation == generation {
+                        state.drill = Some(drill);
+                        state.drill_scroll = 0;
+                        state.loading = false;
                     }
                 }
             }
@@ -1183,6 +1286,113 @@ impl App {
             return Action::RefreshMonitor;
         }
         Action::Nothing
+    }
+
+    /// Open the investigation cockpit for the current resource (I key).
+    pub fn open_investigate(&mut self) -> Action {
+        let target = match self.current_row() {
+            Some(Row::Run(r)) => target_from_run(r),
+            Some(Row::Ma(r)) => target_from_ma(r),
+            _ => {
+                self.status = "investigation requires a run/sql/redis/alloydb resource".into();
+                return Action::Nothing;
+            }
+        };
+        let generation = self.generation;
+        self.modal =
+            Modal::Investigate(Box::new(InvestigateState::new(target.clone(), generation)));
+        Action::OpenInvestigate(target)
+    }
+
+    pub fn investigate_tab_cycle(&mut self) {
+        if let Modal::Investigate(s) = &mut self.modal {
+            s.tab = match s.tab {
+                InvestigateTab::Errors => InvestigateTab::Alerts,
+                InvestigateTab::Alerts => InvestigateTab::Traces,
+                InvestigateTab::Traces => InvestigateTab::Errors,
+            };
+            s.sel = 0;
+        }
+    }
+
+    pub fn investigate_range(&mut self, next: bool) -> Action {
+        if let Modal::Investigate(s) = &mut self.modal {
+            s.range = if next { s.range.next() } else { s.range.prev() };
+            s.loading = true;
+            return Action::RefreshInvestigate;
+        }
+        Action::Nothing
+    }
+
+    pub fn investigate_refresh(&mut self) -> Action {
+        if let Modal::Investigate(s) = &mut self.modal {
+            s.loading = true;
+            return Action::RefreshInvestigate;
+        }
+        Action::Nothing
+    }
+
+    pub fn investigate_nav(&mut self, delta: i32) {
+        if let Modal::Investigate(s) = &mut self.modal {
+            if s.drill.is_some() {
+                if delta > 0 {
+                    s.drill_scroll = s.drill_scroll.saturating_add(delta as u16);
+                } else {
+                    s.drill_scroll = s.drill_scroll.saturating_sub((-delta) as u16);
+                }
+                return;
+            }
+            let n = s.list_len();
+            if n > 0 {
+                let cur = s.sel as i32;
+                s.sel = (cur + delta).clamp(0, n as i32 - 1) as usize;
+            }
+        }
+    }
+
+    /// Enter drills into the selected trace (waterfall + logs) or error group (logs).
+    pub fn investigate_enter(&mut self) -> Action {
+        if let Modal::Investigate(s) = &mut self.modal {
+            if s.drill.is_some() {
+                return Action::Nothing;
+            }
+            let Some(data) = &s.data else {
+                return Action::Nothing;
+            };
+            match s.tab {
+                InvestigateTab::Traces => {
+                    if let Some(tr) = data.traces.get(s.sel) {
+                        s.loading = true;
+                        return Action::DrillTrace {
+                            project: s.target.project.clone(),
+                            trace_id: tr.trace_id.clone(),
+                        };
+                    }
+                }
+                InvestigateTab::Errors => {
+                    if let Some(g) = data.error_groups.get(s.sel) {
+                        s.loading = true;
+                        return Action::DrillGroupLogs {
+                            name: g.name.clone(),
+                        };
+                    }
+                }
+                InvestigateTab::Alerts => {}
+            }
+        }
+        Action::Nothing
+    }
+
+    /// Esc closes a drill first, then the whole investigation pane.
+    pub fn investigate_back(&mut self) {
+        if let Modal::Investigate(s) = &mut self.modal {
+            if s.drill.is_some() {
+                s.drill = None;
+                s.drill_scroll = 0;
+            } else {
+                self.modal = Modal::None;
+            }
+        }
     }
 
     pub fn execute_command(&mut self, cmd: Command) -> Action {
@@ -1844,6 +2054,89 @@ mod tests {
             }
             _ => panic!("expected monitor modal"),
         }
+    }
+
+    fn investigation_fixture() -> Investigation {
+        use kctl_gcp::trace::TraceSummary;
+        use kctl_resources::investigate::{GroupSource, TriageGroup};
+        Investigation {
+            target_display: "app-pro/api".into(),
+            project: "app-pro".into(),
+            window_label: "1h".into(),
+            alerts: vec![],
+            error_groups: vec![TriageGroup {
+                name: "db connection failed".into(),
+                count: 5,
+                services: vec!["api".into()],
+                first_seen: "a".into(),
+                last_seen: "b".into(),
+                source: GroupSource::Logs,
+                trend: vec![1, 4],
+            }],
+            traces: vec![TraceSummary {
+                trace_id: "abc".into(),
+                root_name: "/api".into(),
+                latency_ms: 2000.0,
+                start: "s".into(),
+                span_count: 2,
+            }],
+            tracing_available: true,
+            error_reporting_available: false,
+        }
+    }
+
+    #[test]
+    fn open_investigate_run_row() {
+        let mut app = run_app(&["app-pro"]);
+        assert!(matches!(app.open_investigate(), Action::OpenInvestigate(_)));
+        assert!(matches!(app.modal, Modal::Investigate(_)));
+    }
+
+    #[test]
+    fn open_investigate_cai_noop() {
+        let mut app = loaded_app();
+        assert!(matches!(app.open_investigate(), Action::Nothing));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn investigate_interactions() {
+        let mut app = run_app(&["app-pro"]);
+        app.open_investigate();
+        app.investigate_tab_cycle();
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.tab == InvestigateTab::Alerts));
+        assert!(matches!(
+            app.investigate_range(true),
+            Action::RefreshInvestigate
+        ));
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.range == Range::H6));
+    }
+
+    #[test]
+    fn investigate_data_and_drill() {
+        let mut app = run_app(&["app-pro"]);
+        app.open_investigate();
+        let generation = app.generation;
+        app.apply(AppEvent::InvestigateData {
+            generation,
+            data: investigation_fixture(),
+        });
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.data.is_some() && !s.loading));
+        // switch to traces tab and drill into the trace
+        app.investigate_tab_cycle(); // Alerts
+        app.investigate_tab_cycle(); // Traces
+        assert!(matches!(app.investigate_enter(), Action::DrillTrace { .. }));
+        // apply a trace drill, then Esc backs out of drill, then closes modal
+        let drill = InvestigateDrill::GroupLogs {
+            name: "x".into(),
+            logs: vec![],
+        };
+        app.apply(AppEvent::InvestigateDrillData { generation, drill });
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.drill.is_some()));
+        app.investigate_back();
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.drill.is_none()));
+        app.investigate_back();
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]

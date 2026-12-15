@@ -267,3 +267,111 @@ pub fn spawn_monitor(
             .await;
     });
 }
+
+/// Spawn an investigation gather (alerts + error groups + traces) for a resource.
+pub fn spawn_investigate(
+    client: Arc<GcpClient>,
+    target: kctl_resources::observability::ObsTarget,
+    range: kctl_resources::observability::Range,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let bases = kctl_resources::investigate::InvestigateBases::default();
+        let now = jiff::Timestamp::now();
+        let svc = target.labels.get("service_name").cloned();
+        let res = kctl_resources::investigate::investigate(
+            &client,
+            &bases,
+            &target,
+            range,
+            now,
+            svc.as_deref(),
+            None,
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Ok(data) = res {
+            let _ = tx
+                .send(AppEvent::InvestigateData { generation, data })
+                .await;
+        }
+    });
+}
+
+/// Spawn a trace drill: span waterfall + logs correlated by trace id.
+pub fn spawn_drill_trace(
+    client: Arc<GcpClient>,
+    project: String,
+    trace_id: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let detail = kctl_gcp::trace::get_trace(
+            &client,
+            &kctl_gcp::trace::trace_api_base(),
+            &project,
+            &trace_id,
+        )
+        .await;
+        let filter = format!("trace=\"projects/{project}/traces/{trace_id}\"");
+        let logs = kctl_gcp::logging::list_entries(
+            &client,
+            &kctl_gcp::logging::logging_api_base(),
+            &project,
+            &filter,
+            "timestamp asc",
+            200,
+        )
+        .await
+        .unwrap_or_default();
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Ok(detail) = detail {
+            let _ = tx
+                .send(AppEvent::InvestigateDrillData {
+                    generation,
+                    drill: crate::app::InvestigateDrill::Trace { detail, logs },
+                })
+                .await;
+        }
+    });
+}
+
+/// Spawn an error-group drill: ERROR logs matching the group's message text.
+pub fn spawn_drill_group_logs(
+    client: Arc<GcpClient>,
+    target: kctl_resources::observability::ObsTarget,
+    name: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let logs = kctl_resources::observability::fetch_logs(
+            &client,
+            &kctl_gcp::logging::logging_api_base(),
+            &target,
+            Some("ERROR"),
+            Some(&name),
+            200,
+        )
+        .await
+        .unwrap_or_default();
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::InvestigateDrillData {
+                generation,
+                drill: crate::app::InvestigateDrill::GroupLogs { name, logs },
+            })
+            .await;
+    });
+}

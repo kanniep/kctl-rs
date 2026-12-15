@@ -3,10 +3,14 @@
 use kctl_core::config::default_mode_map;
 use kctl_core::scope::{CaiScope, HierarchyNode, NodeKind, ProjectNode, ScopeSpec, ScopeTree};
 use kctl_gcp::logging::LogEntry;
+use kctl_gcp::monitoring::Alert;
+use kctl_gcp::trace::{TraceDetail, TraceSpan, TraceSummary};
 use kctl_resources::CaiAdapter;
 use kctl_resources::cloudrun::{RunMutation, parse_run_job, parse_run_service};
+use kctl_resources::investigate::{GroupSource, Investigation, TriageGroup};
 use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
 use kctl_resources::observability::{MetricPoint, MetricSeries};
+use kctl_tui::app::InvestigateDrill;
 use kctl_tui::app::{App, AppEvent, Row, ViewKind};
 use serde_json::json;
 
@@ -317,6 +321,110 @@ fn monitor_metrics_snapshot() {
 #[test]
 fn monitor_logs_snapshot() {
     let mut app = monitor_app(true);
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+fn investigate_app(drill: bool) -> App {
+    let mut app = run_app();
+    app.open_investigate();
+    let generation = app.generation;
+    let data = Investigation {
+        target_display: "app-pro/api".into(),
+        project: "app-pro".into(),
+        window_label: "1h".into(),
+        alerts: vec![Alert {
+            name: "alerts/1".into(),
+            state: "OPEN".into(),
+            policy_name: "policies/high-latency".into(),
+            condition_name: "latency > 1s".into(),
+            start_time: "2023-11-14T22:00:00Z".into(),
+            end_time: "".into(),
+            resource_type: "cloud_run_revision".into(),
+            resource_labels: Default::default(),
+            summary: "latency > 1s".into(),
+        }],
+        error_groups: vec![
+            TriageGroup {
+                name: "db connection failed".into(),
+                count: 42,
+                services: vec!["api".into()],
+                first_seen: "a".into(),
+                last_seen: "b".into(),
+                source: GroupSource::ErrorReporting,
+                trend: vec![2, 8, 32],
+            },
+            TriageGroup {
+                name: "null pointer exception".into(),
+                count: 7,
+                services: vec!["api".into(), "worker".into()],
+                first_seen: "a".into(),
+                last_seen: "b".into(),
+                source: GroupSource::Logs,
+                trend: vec![],
+            },
+        ],
+        traces: vec![TraceSummary {
+            trace_id: "abc123".into(),
+            root_name: "/api".into(),
+            latency_ms: 2000.0,
+            start: "2023-11-14T22:13:20Z".into(),
+            span_count: 2,
+        }],
+        tracing_available: true,
+        error_reporting_available: true,
+    };
+    app.apply(AppEvent::InvestigateData { generation, data });
+    if drill {
+        let detail = TraceDetail {
+            trace_id: "abc123".into(),
+            spans: vec![
+                TraceSpan {
+                    span_id: "1".into(),
+                    parent_span_id: "".into(),
+                    name: "/api".into(),
+                    start: 0.0,
+                    end: 2.0,
+                    kind: "SERVER".into(),
+                    status_code: None,
+                    labels: Default::default(),
+                },
+                TraceSpan {
+                    span_id: "2".into(),
+                    parent_span_id: "1".into(),
+                    name: "db.query".into(),
+                    start: 0.5,
+                    end: 1.8,
+                    kind: "CLIENT".into(),
+                    status_code: Some("500".into()),
+                    labels: Default::default(),
+                },
+            ],
+        };
+        let logs = vec![LogEntry {
+            timestamp: "2023-11-14T22:13:21Z".into(),
+            severity: "ERROR".into(),
+            message: "db connection failed".into(),
+            log_name: "l".into(),
+            resource_type: "cloud_run_revision".into(),
+            resource_labels: Default::default(),
+        }];
+        app.apply(AppEvent::InvestigateDrillData {
+            generation,
+            drill: InvestigateDrill::Trace { detail, logs },
+        });
+    }
+    app
+}
+
+#[test]
+fn investigate_board_snapshot() {
+    let mut app = investigate_app(false);
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn investigate_drill_snapshot() {
+    let mut app = investigate_app(true);
     insta::assert_snapshot!(draw(&mut app));
 }
 

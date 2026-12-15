@@ -195,6 +195,17 @@ async fn event_loop(
                         );
                     }
                 }
+                // Auto-refresh the investigation board (not while a drill is open).
+                if let Modal::Investigate(s) = &mut app.modal {
+                    if !s.loading && s.drill.is_none() && Instant::now() >= s.next_refresh {
+                        s.loading = true;
+                        s.next_refresh = Instant::now() + Duration::from_secs(30);
+                        worker::spawn_investigate(
+                            client.clone(), s.target.clone(), s.range,
+                            s.generation, tx.clone(), cancel.child_token(),
+                        );
+                    }
+                }
                 Action::Nothing
             }
         };
@@ -256,6 +267,58 @@ async fn event_loop(
                         s.target.clone(),
                         s.range,
                         s.severity.clone(),
+                        s.generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
+                }
+            }
+            Action::OpenInvestigate(target) => {
+                let range = match &app.modal {
+                    Modal::Investigate(s) => s.range,
+                    _ => Range::H1,
+                };
+                worker::spawn_investigate(
+                    client.clone(),
+                    target,
+                    range,
+                    app.generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::RefreshInvestigate => {
+                if let Modal::Investigate(s) = &app.modal {
+                    worker::spawn_investigate(
+                        client.clone(),
+                        s.target.clone(),
+                        s.range,
+                        s.generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
+                }
+            }
+            Action::DrillTrace { project, trace_id } => {
+                let generation = match &app.modal {
+                    Modal::Investigate(s) => s.generation,
+                    _ => app.generation,
+                };
+                worker::spawn_drill_trace(
+                    client.clone(),
+                    project,
+                    trace_id,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::DrillGroupLogs { name } => {
+                if let Modal::Investigate(s) = &app.modal {
+                    worker::spawn_drill_group_logs(
+                        client.clone(),
+                        s.target.clone(),
+                        name,
                         s.generation,
                         tx.clone(),
                         cancel.child_token(),

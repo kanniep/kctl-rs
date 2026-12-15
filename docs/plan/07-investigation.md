@@ -1,7 +1,7 @@
 # 07 — Investigation Cockpit (M6): Root-Cause When Something Is Wrong
 
-> Status: M6a (transport + engine) landed; M6b (CLI) and M6c (TUI error-group
-> triage board + trace slice) in progress. 170 tests green.
+> Status: M6a (transport + engine), M6b (CLI), and M6c (TUI error-group triage
+> board + alerts/traces tabs + trace waterfall/trace->logs drill) landed. 179 tests green.
 
 ## Goal
 Move from observing (M5 metrics/logs) to **investigating**: when something is

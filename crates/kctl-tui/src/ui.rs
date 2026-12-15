@@ -72,6 +72,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         }
         Modal::NatAudit { summary } => render_nat(f, area, summary),
         Modal::Monitor(state) => render_monitor(f, area, state),
+        Modal::Investigate(state) => render_investigate(f, area, state),
     }
     if app.help_open {
         render_help(f, area);
@@ -367,9 +368,9 @@ fn render_input(f: &mut Frame, area: Rect, app: &App) {
 
 fn render_hints(f: &mut Frame, area: Rect, app: &App) {
     let text = if app.view == ViewKind::Run {
-        " [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
     } else if app.view.service().is_some() {
-        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [I] invest  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
     } else {
         " [:] cmd  [/] filter  [t] tree  [Space] select  [Enter] inspect  [m] mode  [o] log  [R] refresh  [?] help  [q] quit"
     };
@@ -506,7 +507,7 @@ fn render_diff(
 fn render_help(f: &mut Frame, area: Rect) {
     let rect = popup(area, 70, 76);
     f.render_widget(Clear, rect);
-    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
+    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nInvestigation (run/sql/redis/alloydb views)\n  I root-cause cockpit: error groups + alerts + slow traces\n  Tab errors/alerts/traces; Enter drill (trace waterfall + logs)\n  [ ] range; r refresh; Esc back/close. Works without tracing.\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
     let p = Paragraph::new(text)
         .block(Block::bordered().title(Line::from(" Keybindings — Esc to close ").bold()))
         .wrap(Wrap { trim: true });
@@ -717,4 +718,263 @@ fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState) {
             f.render_widget(p, body);
         }
     }
+}
+
+fn inv_trend_spark(trend: &[i64]) -> String {
+    const B: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if trend.is_empty() {
+        return "-".into();
+    }
+    let max = *trend.iter().max().unwrap_or(&1).max(&1);
+    trend
+        .iter()
+        .map(|v| B[(((*v as f64 / max as f64) * 7.0).round() as usize).min(7)])
+        .collect()
+}
+
+fn inv_log_line(e: &kctl_gcp::logging::LogEntry) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("{} ", e.timestamp),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            format!("{:9} ", e.severity),
+            Style::default().fg(sev_color(&e.severity)),
+        ),
+        Span::raw(e.message.chars().take(160).collect::<String>()),
+    ])
+}
+
+fn span_depth(detail: &kctl_gcp::trace::TraceDetail, span: &kctl_gcp::trace::TraceSpan) -> usize {
+    let mut d = 0;
+    let mut pid = span.parent_span_id.clone();
+    while !pid.is_empty() && d < 32 {
+        d += 1;
+        match detail.spans.iter().find(|s| s.span_id == pid) {
+            Some(p) => pid = p.parent_span_id.clone(),
+            None => break,
+        }
+    }
+    d
+}
+
+fn render_investigate_drill(
+    f: &mut Frame,
+    area: Rect,
+    drill: &crate::app::InvestigateDrill,
+    scroll: u16,
+) {
+    let lines: Vec<Line> = match drill {
+        crate::app::InvestigateDrill::Trace { detail, logs } => {
+            let mut lines = vec![
+                Line::from(format!(
+                    " Trace {} — {} spans",
+                    detail.trace_id,
+                    detail.spans.len()
+                ))
+                .bold(),
+                Line::from(""),
+            ];
+            for s in &detail.spans {
+                let dur = (s.end - s.start) * 1000.0;
+                let status = s.status_code.as_deref().unwrap_or("");
+                let bad = status.starts_with('5') || status.starts_with('4');
+                let color = if bad { Color::Red } else { Color::Gray };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}{}  {:.0}ms {}",
+                        "  ".repeat(span_depth(detail, s)),
+                        s.name,
+                        dur,
+                        status
+                    ),
+                    Style::default().fg(color),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(
+                Line::from(format!(
+                    " {} correlated logs (by trace id, across services):",
+                    logs.len()
+                ))
+                .bold(),
+            );
+            for e in logs {
+                lines.push(inv_log_line(e));
+            }
+            lines
+        }
+        crate::app::InvestigateDrill::GroupLogs { name, logs } => {
+            let mut lines = vec![
+                Line::from(format!(" ERROR logs matching: {}", name)).bold(),
+                Line::from(""),
+            ];
+            for e in logs {
+                lines.push(inv_log_line(e));
+            }
+            lines
+        }
+    };
+    let p = Paragraph::new(lines)
+        .block(Block::bordered().title(Line::from(" Drill-down — Esc back ").bold()))
+        .scroll((scroll, 0))
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_investigate(f: &mut Frame, area: Rect, state: &crate::app::InvestigateState) {
+    let rect = popup(area, 94, 90);
+    f.render_widget(Clear, rect);
+    let title = format!(
+        " Investigate: {} — {}  [Tab] errors/alerts/traces  [Enter] drill  [/] range  [r] refresh  [Esc] back ",
+        state.target.display,
+        state.range.label()
+    );
+    let block = Block::bordered()
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Line::from(title).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if let Some(drill) = &state.drill {
+        render_investigate_drill(f, inner, drill, state.drill_scroll);
+        return;
+    }
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+    ])
+    .split(inner);
+    let status = match &state.data {
+        Some(d) => format!(
+            " {} error groups ({}) • {} open alerts • {} traces{}",
+            d.error_groups.len(),
+            if d.error_reporting_available {
+                "Error Reporting"
+            } else {
+                "log fallback"
+            },
+            d.alerts.len(),
+            d.traces.len(),
+            if d.tracing_available {
+                ""
+            } else {
+                " • tracing not enabled"
+            }
+        ),
+        None => " loading…".to_string(),
+    };
+    f.render_widget(Paragraph::new(Line::from(status).dim()), parts[0]);
+    let mark = |t: crate::app::InvestigateTab| if state.tab == t { "*" } else { " " };
+    let tabs = format!(
+        " [{}] Errors   [{}] Alerts   [{}] Traces ",
+        mark(crate::app::InvestigateTab::Errors),
+        mark(crate::app::InvestigateTab::Alerts),
+        mark(crate::app::InvestigateTab::Traces)
+    );
+    f.render_widget(Paragraph::new(Line::from(tabs).bold()), parts[1]);
+    let body = parts[2];
+    let Some(d) = &state.data else {
+        f.render_widget(Paragraph::new("gathering signals…"), body);
+        return;
+    };
+    let mut local = ratatui::widgets::TableState::default().with_selected(Some(state.sel));
+    let table = match state.tab {
+        crate::app::InvestigateTab::Errors => {
+            let rows: Vec<Row> = d
+                .error_groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let src = match g.source {
+                        kctl_resources::investigate::GroupSource::ErrorReporting => "ER",
+                        kctl_resources::investigate::GroupSource::Logs => "logs",
+                    };
+                    Row::new([
+                        Cell::from((i + 1).to_string()),
+                        Cell::from(g.count.to_string()).fg(Color::Red),
+                        Cell::from(inv_trend_spark(&g.trend)),
+                        Cell::from(g.services.join(",")),
+                        Cell::from(src),
+                        Cell::from(g.name.chars().take(80).collect::<String>()),
+                    ])
+                })
+                .collect();
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(4),
+                    Constraint::Length(8),
+                    Constraint::Length(12),
+                    Constraint::Length(18),
+                    Constraint::Length(6),
+                    Constraint::Min(20),
+                ],
+            )
+            .header(
+                Row::new(["#", "Count", "Trend", "Services", "Src", "Error"])
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+            )
+        }
+        crate::app::InvestigateTab::Alerts => {
+            let rows: Vec<Row> = d
+                .alerts
+                .iter()
+                .map(|a| {
+                    Row::new([
+                        Cell::from(a.state.clone()).fg(Color::Red),
+                        Cell::from(a.policy_name.clone()),
+                        Cell::from(a.condition_name.clone()),
+                        Cell::from(a.start_time.clone()),
+                    ])
+                })
+                .collect();
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(8),
+                    Constraint::Length(28),
+                    Constraint::Min(24),
+                    Constraint::Length(24),
+                ],
+            )
+            .header(
+                Row::new(["State", "Policy", "Condition", "Start"])
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+            )
+        }
+        crate::app::InvestigateTab::Traces => {
+            let rows: Vec<Row> = d
+                .traces
+                .iter()
+                .map(|tr| {
+                    Row::new([
+                        Cell::from(format!("{:.0}", tr.latency_ms)).fg(Color::Yellow),
+                        Cell::from(tr.root_name.clone()),
+                        Cell::from(tr.span_count.to_string()),
+                        Cell::from(tr.trace_id.clone()),
+                    ])
+                })
+                .collect();
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(12),
+                    Constraint::Min(24),
+                    Constraint::Length(7),
+                    Constraint::Length(34),
+                ],
+            )
+            .header(
+                Row::new(["Latency(ms)", "Root span", "Spans", "Trace id"])
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+            )
+        }
+    };
+    let table = table
+        .block(Block::bordered())
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("▶ ");
+    f.render_stateful_widget(table, body, &mut local);
 }
