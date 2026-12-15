@@ -3,6 +3,7 @@
 use kctl_core::config::default_mode_map;
 use kctl_core::scope::{CaiScope, HierarchyNode, NodeKind, ProjectNode, ScopeSpec, ScopeTree};
 use kctl_resources::CaiAdapter;
+use kctl_resources::cloudrun::{RunMutation, parse_run_job, parse_run_service};
 use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
 use kctl_tui::app::{App, AppEvent, Row, ViewKind};
 use serde_json::json;
@@ -120,6 +121,54 @@ fn sql_app() -> App {
     app
 }
 
+fn run_rows() -> Vec<Row> {
+    let svc = |name: &str, min: i64| {
+        json!({
+            "name": format!("projects/app-pro/locations/asia-southeast1/services/{name}"),
+            "uri": "https://x.a.run.app", "ingress": "INGRESS_TRAFFIC_ALL", "etag": "e1",
+            "labels": {"env": "pro"},
+            "template": {"scaling": {"minInstanceCount": min, "maxInstanceCount": 10}}
+        })
+    };
+    vec![
+        Row::Run(parse_run_service("app-pro", &svc("api", 2))),
+        Row::Run(parse_run_service("app-pro", &svc("web", 5))),
+        Row::Run(parse_run_job(
+            "app-pro",
+            &json!({
+                "name": "projects/app-pro/locations/asia-southeast1/jobs/nightly",
+                "etag": "e2", "labels": {"env": "pro"}
+            }),
+        )),
+    ]
+}
+
+fn run_app() -> App {
+    let mut app = App::new(
+        "acme".into(),
+        "ops-alpha".into(),
+        default_mode_map(),
+        ViewKind::Run,
+    );
+    app.set_scope(ScopeSpec {
+        org: Some("1".into()),
+        recursive: true,
+        ..Default::default()
+    });
+    let generation = app.generation;
+    app.apply(AppEvent::ScopeResolved {
+        generation,
+        tree: fixture_tree(),
+    });
+    app.apply(AppEvent::DiscoveryDone {
+        generation,
+        rows: run_rows(),
+        warnings: vec![],
+    });
+    app.table_state.select(Some(0));
+    app
+}
+
 fn draw(app: &mut App) -> ratatui::backend::TestBackend {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     terminal.draw(|f| kctl_tui::ui::render(f, app)).unwrap();
@@ -159,6 +208,30 @@ fn sql_view_snapshot() {
 fn diff_modal_snapshot() {
     let mut app = sql_app();
     app.open_diff(MaMutation::ApplyLatest);
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn run_view_snapshot() {
+    let mut app = run_app();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn scale_diff_snapshot() {
+    let mut app = run_app();
+    app.open_diff_run(RunMutation::Scale {
+        min: Some(0),
+        max: Some(20),
+    });
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn nat_modal_snapshot() {
+    let mut app = run_app();
+    app.select_all_filtered();
+    app.open_nat();
     insta::assert_snapshot!(draw(&mut app));
 }
 

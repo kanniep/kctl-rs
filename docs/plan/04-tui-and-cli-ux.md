@@ -1,6 +1,6 @@
 # 04 — `k9s`-Style TUI & Scriptable CLI UX Specification
 
-> **Status:** M1 shipped the CAI explorer shell; M2 shipped live `:sql`/`:redis`/`:alloydb` views, `w`/`u`/`r`/`D` action modals with dry-run diff confirmation (typed `apply` for multi-project pro mutations), and the live LRO ops drawer. `:run` + `s`/`n` keys land in M3; `l` labels editing lands with M3.
+> **Status:** M1 shipped the CAI explorer shell; M2 shipped live `:sql`/`:redis`/`:alloydb` views, `w`/`u`/`r`/`D` action modals with dry-run diff confirmation (typed `apply` for multi-project pro mutations), and the live LRO ops drawer. M3 shipped the live `:run` view (key 2), `s` scaling diff modal, `n` NAT capacity audit modal, and `kctl gcp run` CLI (scale/ingress/egress/labels/nat-audit). Labels editing in the TUI is CLI-driven (`set-labels`); a dedicated `l` modal remains optional polish.
 
 ## 1. Entrypoint Dispatch Rules (`kctl-cli`)
 

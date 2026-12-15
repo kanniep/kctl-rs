@@ -18,7 +18,7 @@ repository = "https://github.com/kanniep/kctl-rs"
 # NOTE: docs/plan/00-README.md pins the full Phase-1 crate manifest. Entries are
 # activated here as milestones land (cargo warns on unused workspace deps).
 # M1 landed: ratatui/crossterm/tui-*/comfy-table/owo-colors/insta/tokio-util.
-# M2 landed: jiff. M3+ adds: csv/urlencoding (indicatif optional). M4 adds: flate2/tar.
+# M2 landed: jiff. M3 added no new crates. M4 adds: flate2/tar (csv/urlencoding/indicatif deferred).
 [workspace.dependencies]
 kctl-core = { path = "crates/kctl-core" }
 kctl-gcp = { path = "crates/kctl-gcp" }

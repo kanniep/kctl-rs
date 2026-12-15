@@ -25,7 +25,7 @@ use kctl_core::config::{
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::{GcpClient, TokenProvider};
 
-use app::{Action, SPINNER};
+use app::{Action, AnyMutation, AnyTargets, SPINNER};
 
 /// Launch options (CLI parses flags; None scope = profile org / gcloud project).
 #[derive(Debug, Clone, Default)]
@@ -196,19 +196,32 @@ async fn event_loop(
                     app.status = "set a scope first: :scope org/<id>".into();
                 }
             }
-            Action::ApplyMa { mutation, targets } => {
-                if let Some(service) = app.view.service() {
-                    worker::spawn_apply(
+            Action::Apply { mutation, targets } => match (mutation, targets) {
+                (AnyMutation::Ma(m), AnyTargets::Ma(t)) => {
+                    if let Some(service) = app.view.service() {
+                        worker::spawn_apply(
+                            client.clone(),
+                            service,
+                            t,
+                            m,
+                            app.generation,
+                            tx.clone(),
+                            cancel.child_token(),
+                        );
+                    }
+                }
+                (AnyMutation::Run(m), AnyTargets::Run(t)) => {
+                    worker::spawn_apply_run(
                         client.clone(),
-                        service,
-                        targets,
-                        mutation,
+                        t,
+                        m,
                         app.generation,
                         tx.clone(),
                         cancel.child_token(),
                     );
                 }
-            }
+                _ => {}
+            },
             Action::LoadProfile(name) => match kctl_core::config::load_profile(&name).await {
                 Ok(p) => {
                     *mode_map = p.mode_map();

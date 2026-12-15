@@ -220,6 +220,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .await?;
                 Ok(ExitCode::SUCCESS)
             }
+            GcpCommand::Run { cmd } => {
+                commands::run::run(cmd, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
         },
         Some(Command::Config { cmd }) => commands::config_cmd::dispatch(cmd).await,
         Some(Command::Update { .. }) => {

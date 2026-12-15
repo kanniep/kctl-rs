@@ -9,8 +9,11 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Wrap};
 use tui_scrollview::ScrollView;
 use tui_tree_widget::Tree;
 
-use crate::app::{App, Focus, FormKind, InputMode, Modal, Row as DataRow, SPINNER, short_type};
+use crate::app::{
+    App, Focus, FormKind, InputMode, Modal, Row as DataRow, SPINNER, ViewKind, short_type,
+};
 use kctl_resources::ChangeDisposition;
+use kctl_resources::NatSummary;
 
 /// Draw one frame.
 pub fn render(f: &mut Frame, app: &mut App) {
@@ -67,6 +70,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 targets.len(),
             );
         }
+        Modal::NatAudit { summary } => render_nat(f, area, summary),
     }
     if app.help_open {
         render_help(f, area);
@@ -151,8 +155,27 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
         app.filter_text.clone()
     };
     let title = format!(" {} — /: {} ", app.view.label(), filter);
+    let run_view = app.view == ViewKind::Run;
     let ma_view = app.view.service().is_some();
-    let (header, widths): (Row, Vec<Constraint>) = if ma_view {
+    let (header, widths): (Row, Vec<Constraint>) = if run_view {
+        (
+            Row::new([
+                "SEL", "PROJECT", "LOCATION", "KIND", "NAME", "MIN", "MAX", "INGRESS", "STATUS",
+            ])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+            vec![
+                Constraint::Length(4),
+                Constraint::Length(18),
+                Constraint::Length(17),
+                Constraint::Length(8),
+                Constraint::Min(12),
+                Constraint::Length(7),
+                Constraint::Length(7),
+                Constraint::Length(30),
+                Constraint::Length(12),
+            ],
+        )
+    } else if ma_view {
         (
             Row::new([
                 "SEL", "PROJECT", "LOCATION", "NAME", "VERSION", "WINDOW", "STATUS",
@@ -192,7 +215,25 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 "[ ]"
             };
-            if let Some(ma) = row.ma() {
+            if let Some(run) = row.run() {
+                let status = run.status_display();
+                let color = if status == "RECONCILING" {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                };
+                Row::new([
+                    Cell::from(marker),
+                    Cell::from(run.project.clone()),
+                    Cell::from(run.location.clone()),
+                    Cell::from(run.kind.label()),
+                    Cell::from(run.name.clone()),
+                    Cell::from(run.min_display()),
+                    Cell::from(run.max_display()),
+                    Cell::from(run.ingress.clone().unwrap_or_else(|| "-".into())),
+                    Cell::from(status).fg(color),
+                ])
+            } else if let Some(ma) = row.ma() {
                 let color = match ma.status.as_str() {
                     "UPDATE_AVAILABLE" => Color::Yellow,
                     "NO_WINDOW" => Color::Red,
@@ -306,7 +347,9 @@ fn render_input(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_hints(f: &mut Frame, area: Rect, app: &App) {
-    let text = if app.view.service().is_some() {
+    let text = if app.view == ViewKind::Run {
+        " [:] cmd  [/] filter  [s] scale  [n] nat-audit  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+    } else if app.view.service().is_some() {
         " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
     } else {
         " [:] cmd  [/] filter  [t] tree  [Space] select  [Enter] inspect  [m] mode  [o] log  [R] refresh  [?] help  [q] quit"
@@ -335,6 +378,7 @@ fn render_form(f: &mut Frame, area: Rect, kind: FormKind, value: &str, hint: &st
         FormKind::Window => " Set maintenance window ",
         FormKind::Reschedule => " Reschedule maintenance ",
         FormKind::Deny => " Deny maintenance period ",
+        FormKind::Scale => " Scale instances ",
     };
     let rect = popup(area, 70, 22);
     f.render_widget(Clear, rect);
@@ -443,9 +487,56 @@ fn render_diff(
 fn render_help(f: &mut Frame, area: Rect) {
     let rect = popup(area, 70, 76);
     f.render_widget(Clear, rect);
-    let text = "Views\n  1 CAI resources   2 Cloud Run (M3)   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB   :cai / :sql / :redis / :alloydb\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
+    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  q quit   ? this help";
     let p = Paragraph::new(text)
         .block(Block::bordered().title(Line::from(" Keybindings — Esc to close ").bold()))
         .wrap(Wrap { trim: true });
+    f.render_widget(p, rect);
+}
+
+fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary) {
+    let rect = popup(area, 82, 66);
+    f.render_widget(Clear, rect);
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!(
+            " {} — {} services/jobs | {} total instances (production)",
+            s.scope, s.services_and_jobs, s.total_instances
+        ))
+        .bold(),
+        Line::from(""),
+        Line::from(format!(
+            " AS-IS  ({} ports/inst): {} ports — {}% of 1 NAT IP, {} instances remaining",
+            s.as_is.ports_per_instance,
+            s.as_is.total_ports,
+            s.as_is.nat_ip_capacity_pct,
+            s.as_is.remaining_instances_per_nat_ip
+        )),
+        Line::from(format!(
+            " TO-BE  ({} ports/inst): {} ports — {}% of 1 NAT IP, {} instances remaining",
+            s.to_be.ports_per_instance,
+            s.to_be.total_ports,
+            s.to_be.nat_ip_capacity_pct,
+            s.to_be.remaining_instances_per_nat_ip
+        )),
+        Line::from(""),
+    ];
+    for i in s.items.iter().take(12) {
+        lines.push(Line::from(format!(
+            " {:<20} {:<8} {:<26} {}",
+            i.project, i.kind, i.name, i.instances
+        )));
+    }
+    if s.items.len() > 12 {
+        lines.push(Line::from(format!(" … {} more", s.items.len() - 12)).dim());
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(" Esc / n: close").dim());
+    let p = Paragraph::new(lines)
+        .block(
+            Block::bordered()
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(Line::from(" NAT port capacity audit ").bold()),
+        )
+        .wrap(Wrap { trim: false });
     f.render_widget(p, rect);
 }

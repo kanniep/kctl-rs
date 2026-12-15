@@ -12,10 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::{GcpClient, ScopeResolver};
+use kctl_resources::cloudrun::{RunMutation, RunResource};
 use kctl_resources::maintenance::MaMutation;
 use kctl_resources::{
-    ApplyOptions, CaiAdapter, CaiFilter, DiscoveryEvent, MaResource, MaintenanceAdapter,
-    ResourceAdapter, ServiceKind,
+    ApplyOptions, CaiAdapter, CaiFilter, CloudRunAdapter, DiscoveryEvent, MaResource,
+    MaintenanceAdapter, ResourceAdapter, RunFilter, ServiceKind,
 };
 
 use crate::app::{AppEvent, Row, ViewKind};
@@ -79,15 +80,23 @@ pub fn spawn_load(
             }
         });
 
-        let result: Result<(Vec<Row>, Vec<String>), kctl_gcp::GcpApiError> = match view.service() {
-            None => {
+        let result: Result<(Vec<Row>, Vec<String>), kctl_gcp::GcpApiError> = match view {
+            ViewKind::Run => {
+                let adapter = CloudRunAdapter::new();
+                adapter
+                    .discover(&client, &tree, &RunFilter::default(), Some(&disc_tx))
+                    .await
+                    .map(|b| (b.items.into_iter().map(Row::Run).collect(), b.warnings))
+            }
+            ViewKind::Cai => {
                 let adapter = CaiAdapter::default();
                 adapter
                     .discover(&client, &tree, &CaiFilter::default(), Some(&disc_tx))
                     .await
                     .map(|b| (b.items.into_iter().map(Row::Cai).collect(), b.warnings))
             }
-            Some(service) => {
+            _ => {
+                let service = view.service().expect("sql/redis/alloydb view");
                 let adapter = MaintenanceAdapter::new(service);
                 adapter
                     .discover(
@@ -146,6 +155,53 @@ pub fn spawn_apply(
             }
         });
         let adapter = MaintenanceAdapter::new(service);
+        let result = adapter
+            .apply_mutation(
+                &client,
+                &targets,
+                &mutation,
+                ApplyOptions::default(),
+                ops_tx,
+            )
+            .await;
+        let _ = forwarder.await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        match result {
+            Ok(report) => {
+                let _ = tx.send(AppEvent::ApplyDone { generation, report }).await;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(AppEvent::Error {
+                        generation,
+                        message: format!("apply: {e}"),
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+/// Spawn a confirmed Cloud Run mutation apply with live LRO event forwarding.
+pub fn spawn_apply_run(
+    client: Arc<GcpClient>,
+    targets: Vec<RunResource>,
+    mutation: RunMutation,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let (ops_tx, mut ops_rx) = mpsc::channel(64);
+        let fwd_tx = tx.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(op) = ops_rx.recv().await {
+                let _ = fwd_tx.send(AppEvent::Operation(op)).await;
+            }
+        });
+        let adapter = CloudRunAdapter::new();
         let result = adapter
             .apply_mutation(
                 &client,

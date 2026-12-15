@@ -2,7 +2,7 @@
 
 use assert_cmd::Command;
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn kctl() -> Command {
@@ -549,4 +549,234 @@ async fn alloydb_deny_period_dry_run() {
     .success()
     .stdout(predicates::str::contains("DRY-RUN"))
     .stdout(predicates::str::contains("2026-12-20 .. 2026-12-25"));
+}
+
+// ---- M3: Cloud Run ---------------------------------------------------------------------
+
+fn run_env(cmd: &mut Command, server: &MockServer, tmp: &tempfile::TempDir) {
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_CAI_ENDPOINT", server.uri())
+        .env("KCTL_RUN_ENDPOINT", format!("{}/run", server.uri()))
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"));
+}
+
+fn run_fixture() -> Value {
+    json!({
+        "name": "projects/app-pro/locations/asia-southeast1/services/api",
+        "uri": "https://api-xyz.a.run.app",
+        "ingress": "INGRESS_TRAFFIC_ALL",
+        "etag": "etag-1",
+        "labels": {"env": "pro", "team": "platform"},
+        "template": {
+            "scaling": {"minInstanceCount": 2, "maxInstanceCount": 10},
+            "vpcAccess": {"egress": "PRIVATE_RANGES_ONLY"}
+        }
+    })
+}
+
+async fn mount_run_discovery(server: &MockServer) {
+    mount_empty_org(server).await;
+    mount_cai(
+        server,
+        "run.googleapis.com/Service",
+        "//run.googleapis.com/projects/app-pro/locations/asia-southeast1/services/api",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/-/services"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"services": [run_fixture()]})),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/-/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"jobs": []})))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn run_list_json_via_cai_prefilter() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    run_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args(["gcp", "run", "list", "--org", "1", "--json"])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["service"], "run");
+    assert_eq!(v["counts"]["services"], 1);
+    assert_eq!(v["items"][0]["name"], "api");
+    assert_eq!(v["items"][0]["min_instances"], 2);
+    assert_eq!(v["items"][0]["max_instances"], 10);
+}
+
+#[tokio::test]
+async fn run_scale_defaults_to_dry_run_no_writes() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("PATCH"))
+        .and(path(
+            "/run/projects/app-pro/locations/asia-southeast1/services/api",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"name": "projects/app-pro/locations/asia-southeast1/operations/op1"}),
+        ))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    run_env(&mut cmd, &server, &tmp);
+    cmd.args([
+        "gcp", "run", "scale", "--org", "1", "--min", "0", "--max", "20",
+    ])
+    .assert()
+    .success()
+    .stdout(predicates::str::contains("DRY-RUN"))
+    .stdout(predicates::str::contains("WILL CHANGE"))
+    .stdout(predicates::str::contains("min_instances"));
+}
+
+#[tokio::test]
+async fn run_scale_apply_executes_and_polls() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("PATCH"))
+        .and(path(
+            "/run/projects/app-pro/locations/asia-southeast1/services/api",
+        ))
+        .and(query_param(
+            "updateMask",
+            "template.scaling.minInstanceCount,template.scaling.maxInstanceCount",
+        ))
+        .and(body_json(json!({
+            "template": {"scaling": {"minInstanceCount": 0, "maxInstanceCount": 20}},
+            "etag": "etag-1"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"name": "projects/app-pro/locations/asia-southeast1/operations/op1"}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/run/projects/app-pro/locations/asia-southeast1/operations/op1",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    run_env(&mut cmd, &server, &tmp);
+    cmd.args([
+        "gcp",
+        "run",
+        "scale",
+        "--org",
+        "1",
+        "--min",
+        "0",
+        "--max",
+        "20",
+        "--apply",
+        "--poll-interval",
+        "0.01",
+        "--timeout",
+        "5",
+    ])
+    .assert()
+    .success()
+    .stdout(predicates::str::contains("SCALED"));
+}
+
+#[tokio::test]
+async fn run_set_labels_apply_merges_and_removes() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("PATCH"))
+        .and(path(
+            "/run/projects/app-pro/locations/asia-southeast1/services/api",
+        ))
+        .and(query_param("updateMask", "labels"))
+        .and(body_json(
+            json!({"labels": {"env": null, "team": "sre"}, "etag": "etag-1"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"name": "projects/app-pro/locations/asia-southeast1/operations/op1"}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/run/projects/app-pro/locations/asia-southeast1/operations/op1",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    run_env(&mut cmd, &server, &tmp);
+    cmd.args([
+        "gcp",
+        "run",
+        "set-labels",
+        "--org",
+        "1",
+        "--labels",
+        "team=sre",
+        "--remove",
+        "env",
+        "--apply",
+        "--poll-interval",
+        "0.01",
+        "--timeout",
+        "5",
+    ])
+    .assert()
+    .success()
+    .stdout(predicates::str::contains("LABELED"));
+}
+
+#[tokio::test]
+async fn run_nat_audit_json_parity() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/organizations/1:searchAllResources"))
+        .and(query_param("assetTypes", "run.googleapis.com/Service"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+            {"name": "//run.googleapis.com/projects/app-pro/locations/l/services/api", "assetType": "run.googleapis.com/Service", "displayName": "api",
+             "versionedResources": [{"resource": {"spec": {"template": {"metadata": {"annotations": {"autoscaling.knative.dev/minScale": "3"}}}}}}]},
+            {"name": "//run.googleapis.com/projects/app-pro/locations/l/jobs/nightly", "assetType": "run.googleapis.com/Job"},
+            {"name": "//run.googleapis.com/projects/dev-alpha/locations/l/services/web", "assetType": "run.googleapis.com/Service",
+             "versionedResources": [{"resource": {"template": {"scaling": {"minInstanceCount": 9}}}}]}
+        ]})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    run_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args(["gcp", "run", "nat-audit", "--org", "1", "--json"])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["services_and_jobs"], 2);
+    assert_eq!(v["total_instances"], 4);
+    assert_eq!(v["as_is"]["total_ports"], 256);
+    assert_eq!(v["as_is"]["nat_ip_capacity_pct"], 0.4);
+    assert_eq!(v["as_is"]["remaining_instances_per_nat_ip"], 1004);
+    assert_eq!(v["to_be"]["total_ports"], 1024);
+    assert_eq!(v["to_be"]["nat_ip_capacity_pct"], 1.59);
+    assert_eq!(v["to_be"]["remaining_instances_per_nat_ip"], 248);
 }

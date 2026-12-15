@@ -39,6 +39,11 @@ pub enum GcpCommand {
         #[command(subcommand)]
         cmd: crate::commands::ma::MaCommand,
     },
+    /// Cloud Run Services & Jobs: scaling, ingress/egress, labels, NAT audit.
+    Run {
+        #[command(subcommand)]
+        cmd: crate::commands::run::RunCommand,
+    },
 }
 
 #[derive(Subcommand)]

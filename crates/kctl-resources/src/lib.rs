@@ -6,11 +6,13 @@
 
 pub mod adapter;
 pub mod cai;
+pub mod cloudrun;
 pub mod maintenance;
 pub mod plan;
 
 pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
 pub use cai::{CaiAdapter, CaiAsset, CaiFilter};
+pub use cloudrun::{CloudRunAdapter, NatSummary, RunFilter, RunKind, RunMutation, RunResource};
 pub use maintenance::{
     MaEndpoints, MaFilter, MaMutation, MaResource, MaintenanceAdapter, RescheduleKind, ServiceKind,
 };

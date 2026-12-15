@@ -15,6 +15,7 @@ use tui_tree_widget::{TreeItem, TreeState};
 use kctl_core::config::infer_mode;
 use kctl_core::scope::{HierarchyNode, NodeKind, ScopeSpec, ScopeTree};
 use kctl_gcp::lro::OperationEvent;
+use kctl_resources::cloudrun::{self, CloudRunAdapter, NatSummary, RunMutation, RunResource};
 use kctl_resources::maintenance::{self, MaMutation};
 use kctl_resources::{
     BatchMutationReport, CaiAsset, ChangeDisposition, MaResource, MaintenanceAdapter,
@@ -86,6 +87,7 @@ pub enum InputMode {
 pub enum Row {
     Cai(CaiAsset),
     Ma(MaResource),
+    Run(RunResource),
 }
 
 impl Row {
@@ -93,53 +95,67 @@ impl Row {
         match self {
             Self::Cai(a) => &a.project,
             Self::Ma(r) => &r.project,
+            Self::Run(r) => &r.project,
         }
     }
     pub fn location(&self) -> &str {
         match self {
             Self::Cai(a) => &a.location,
             Self::Ma(r) => &r.location,
+            Self::Run(r) => &r.location,
         }
     }
     pub fn name(&self) -> &str {
         match self {
             Self::Cai(a) => &a.name,
             Self::Ma(r) => &r.name,
+            Self::Run(r) => &r.name,
         }
     }
     pub fn raw(&self) -> &Value {
         match self {
             Self::Cai(a) => &a.raw,
             Self::Ma(r) => &r.raw,
+            Self::Run(r) => &r.raw,
         }
     }
     pub fn full_name(&self) -> String {
         match self {
             Self::Cai(a) => a.full_name.clone(),
             Self::Ma(r) => r.full_name.clone(),
+            Self::Run(r) => r.full_name.clone(),
         }
     }
     pub fn resource_id(&self) -> ResourceId {
         match self {
             Self::Cai(a) => kctl_resources::ResourceSummary::resource_id(a),
             Self::Ma(r) => kctl_resources::ResourceSummary::resource_id(r),
+            Self::Run(r) => kctl_resources::ResourceSummary::resource_id(r),
         }
     }
     pub fn type_label(&self) -> String {
         match self {
             Self::Cai(a) => short_type(&a.asset_type),
             Self::Ma(r) => r.service.label().to_string(),
+            Self::Run(r) => format!("run/{}", r.kind.label()),
         }
     }
     pub fn state(&self) -> String {
         match self {
             Self::Cai(a) => a.state.clone(),
             Self::Ma(r) => r.status.clone(),
+            Self::Run(r) => r.status_display(),
         }
     }
     pub fn ma(&self) -> Option<&MaResource> {
         match self {
             Self::Ma(r) => Some(r),
+            _ => None,
+        }
+    }
+    pub fn run(&self) -> Option<&RunResource> {
+        match self {
+            Self::Run(r) => Some(r),
             _ => None,
         }
     }
@@ -174,6 +190,7 @@ impl Row {
                 r.window_display()
             )
             .to_lowercase(),
+            Self::Run(r) => r.haystack(),
         }
     }
 }
@@ -223,10 +240,51 @@ pub enum Action {
     Reload(ScopeSpec),
     SwitchView(ViewKind),
     LoadProfile(String),
-    ApplyMa {
-        mutation: MaMutation,
-        targets: Vec<MaResource>,
+    Apply {
+        mutation: AnyMutation,
+        targets: AnyTargets,
     },
+}
+
+/// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.
+#[derive(Debug, Clone)]
+pub enum AnyMutation {
+    Ma(MaMutation),
+    Run(RunMutation),
+}
+
+/// Mutation targets paired with their mutation family.
+#[derive(Debug, Clone)]
+pub enum AnyTargets {
+    Ma(Vec<MaResource>),
+    Run(Vec<RunResource>),
+}
+
+impl AnyTargets {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Ma(v) => v.len(),
+            Self::Run(v) => v.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn projects(&self) -> Vec<&str> {
+        match self {
+            Self::Ma(v) => v.iter().map(|t| t.project.as_str()).collect(),
+            Self::Run(v) => v.iter().map(|t| t.project.as_str()).collect(),
+        }
+    }
+    /// Multi-project pro-mode mutations require typing "apply" to confirm.
+    fn needs_typed_confirm(&self, mode_map: &BTreeMap<String, String>) -> bool {
+        let projects = self.projects();
+        let distinct: HashSet<&str> = projects.iter().copied().collect();
+        distinct.len() > 1
+            && projects
+                .iter()
+                .any(|p| infer_mode(p, mode_map).as_deref() == Some("pro"))
+    }
 }
 
 /// Live LRO state for the operations drawer.
@@ -250,10 +308,13 @@ pub enum Modal {
     },
     Diff {
         plan: Vec<PlannedChange>,
-        mutation: MaMutation,
-        targets: Vec<MaResource>,
+        mutation: AnyMutation,
+        targets: AnyTargets,
         need_typed_confirm: bool,
         confirm: Input,
+    },
+    NatAudit {
+        summary: NatSummary,
     },
 }
 
@@ -262,6 +323,7 @@ pub enum FormKind {
     Window,
     Reschedule,
     Deny,
+    Scale,
 }
 
 /// Parse a command-palette line (pure, unit-testable).
@@ -733,8 +795,51 @@ impl App {
         targets
     }
 
-    /// Open an action form (w/r/D) or go straight to the diff preview (u).
+    /// Cloud Run targets: selected Run rows, else the current row.
+    pub fn run_targets(&self) -> Vec<RunResource> {
+        let mut targets: Vec<RunResource> = if self.selected.is_empty() {
+            self.current_row()
+                .and_then(|r| r.run())
+                .cloned()
+                .into_iter()
+                .collect()
+        } else {
+            self.selected
+                .iter()
+                .filter_map(|&i| self.rows.get(i))
+                .filter_map(|r| r.run())
+                .cloned()
+                .collect()
+        };
+        targets.sort_by(|a, b| {
+            (&a.project, &a.location, a.kind.label(), &a.name).cmp(&(
+                &b.project,
+                &b.location,
+                b.kind.label(),
+                &b.name,
+            ))
+        });
+        targets
+    }
+
+    /// Open an action form (w/r/D/s) or go straight to the diff preview (u).
     pub fn open_action(&mut self, kind: FormKind) {
+        if kind == FormKind::Scale {
+            if self.view != ViewKind::Run {
+                self.status = "scaling requires the :run view".into();
+                return;
+            }
+            if self.run_targets().is_empty() {
+                self.status = "no Cloud Run resource selected".into();
+                return;
+            }
+            self.modal = Modal::Form {
+                kind,
+                input: Input::default(),
+                hint: "MIN [MAX]   e.g. 0 10   (- skips a field, Esc cancel)".to_string(),
+            };
+            return;
+        }
         let Some(service) = self.view.service() else {
             self.status = "maintenance actions require the sql/redis/alloydb view".into();
             return;
@@ -757,6 +862,7 @@ impl App {
                 "immediate | next-window | specific-time [RFC3339]   (Esc cancel)".to_string()
             }
             FormKind::Deny => "YYYY-MM-DD YYYY-MM-DD [HH:MM]  or  clear   (Esc cancel)".to_string(),
+            FormKind::Scale => unreachable!("scale handled above"),
         };
         self.modal = Modal::Form {
             kind,
@@ -767,6 +873,13 @@ impl App {
 
     /// Build the mutation from a form line and open the dry-run diff preview.
     pub fn commit_form(&mut self, kind: FormKind, raw: &str) {
+        if kind == FormKind::Scale {
+            match parse_scale_form(raw) {
+                Ok(m) => self.open_diff_run(m),
+                Err(e) => self.status = e,
+            }
+            return;
+        }
         let Some(service) = self.view.service() else {
             return;
         };
@@ -774,18 +887,31 @@ impl App {
             FormKind::Window => parse_window_form(service, raw),
             FormKind::Reschedule => parse_reschedule_form(raw),
             FormKind::Deny => parse_deny_form(raw),
+            FormKind::Scale => unreachable!("scale handled above"),
         };
-        let mutation = match parsed {
-            Ok(m) => m,
-            Err(e) => {
-                self.status = e;
-                return;
-            }
-        };
-        self.open_diff(mutation);
+        match parsed {
+            Ok(m) => self.open_diff(m),
+            Err(e) => self.status = e,
+        }
     }
 
-    /// Plan against targets and open the confirmation modal (never writes yet).
+    fn open_diff_with(
+        &mut self,
+        plan: Vec<PlannedChange>,
+        mutation: AnyMutation,
+        targets: AnyTargets,
+    ) {
+        let need_typed_confirm = targets.needs_typed_confirm(&self.mode_map);
+        self.modal = Modal::Diff {
+            plan,
+            mutation,
+            targets,
+            need_typed_confirm,
+            confirm: Input::default(),
+        };
+    }
+
+    /// Plan a maintenance mutation and open the confirmation modal (no writes).
     pub fn open_diff(&mut self, mutation: MaMutation) {
         let Some(service) = self.view.service() else {
             return;
@@ -803,18 +929,25 @@ impl App {
                 return;
             }
         };
-        let projects: HashSet<&str> = targets.iter().map(|t| t.project.as_str()).collect();
-        let need_typed_confirm = projects.len() > 1
-            && targets
-                .iter()
-                .any(|t| infer_mode(&t.project, &self.mode_map).as_deref() == Some("pro"));
-        self.modal = Modal::Diff {
-            plan,
-            mutation,
-            targets,
-            need_typed_confirm,
-            confirm: Input::default(),
+        self.open_diff_with(plan, AnyMutation::Ma(mutation), AnyTargets::Ma(targets));
+    }
+
+    /// Plan a Cloud Run mutation and open the confirmation modal (no writes).
+    pub fn open_diff_run(&mut self, mutation: RunMutation) {
+        let targets = self.run_targets();
+        if targets.is_empty() {
+            self.status = "no Cloud Run resource selected".into();
+            return;
+        }
+        let adapter = CloudRunAdapter::new();
+        let plan = match adapter.plan_mutation(&targets, &mutation) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("plan error: {e}");
+                return;
+            }
         };
+        self.open_diff_with(plan, AnyMutation::Run(mutation), AnyTargets::Run(targets));
     }
 
     /// Confirm the diff modal: returns the apply action when allowed.
@@ -849,18 +982,30 @@ impl App {
         self.modal = Modal::None;
         self.drawer_open = true;
         self.status = format!("applying to {} resources…", targets.len());
-        Action::ApplyMa { mutation, targets }
+        Action::Apply { mutation, targets }
+    }
+
+    /// Open the NAT capacity summary modal (production projects, Python parity).
+    pub fn open_nat(&mut self) {
+        if self.view != ViewKind::Run {
+            self.status = "nat-audit requires the :run view".into();
+            return;
+        }
+        let resources: Vec<RunResource> =
+            self.rows.iter().filter_map(|r| r.run()).cloned().collect();
+        if resources.is_empty() {
+            self.status = "no Cloud Run resources loaded".into();
+            return;
+        }
+        let summary =
+            cloudrun::nat_summary_from_run(&self.scope_label, &resources, &self.mode_map, true);
+        self.modal = Modal::NatAudit { summary };
     }
 
     pub fn execute_command(&mut self, cmd: Command) -> Action {
         match cmd {
             Command::Quit => {
                 self.should_quit = true;
-                Action::Nothing
-            }
-            Command::View(ViewKind::Cai) => Action::SwitchView(ViewKind::Cai),
-            Command::View(ViewKind::Run) => {
-                self.status = "Cloud Run view lands in M3 — staying on current view".into();
                 Action::Nothing
             }
             Command::View(v) => Action::SwitchView(v),
@@ -886,6 +1031,31 @@ fn parse_window_form(service: ServiceKind, raw: &str) -> Result<MaMutation, Stri
         .parse()
         .map_err(|_| format!("invalid hour {:?}", parts[1]))?;
     maintenance::set_window_mutation(service, parts[0], hour, parts.get(2).copied())
+}
+
+fn parse_scale_form(raw: &str) -> Result<RunMutation, String> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err("usage: MIN [MAX]  e.g. 0 10  (- skips a field)".into());
+    }
+    let parse = |s: &str| -> Result<Option<i64>, String> {
+        if s == "-" {
+            Ok(None)
+        } else {
+            s.parse::<i64>()
+                .map(Some)
+                .map_err(|_| format!("invalid count {s:?}"))
+        }
+    };
+    let min = parse(parts[0])?;
+    let max = if parts.len() > 1 {
+        parse(parts[1])?
+    } else {
+        None
+    };
+    let m = RunMutation::Scale { min, max };
+    cloudrun::validate_mutation(&m).map_err(|e| e.to_string())?;
+    Ok(m)
 }
 
 fn parse_reschedule_form(raw: &str) -> Result<MaMutation, String> {
@@ -1164,7 +1334,7 @@ mod tests {
             }
         ));
         let action = app.confirm_diff();
-        assert!(matches!(action, Action::ApplyMa { .. }));
+        assert!(matches!(action, Action::Apply { .. }));
         assert!(matches!(app.modal, Modal::None));
         assert!(app.drawer_open);
     }
@@ -1194,7 +1364,7 @@ mod tests {
                 )));
             }
         }
-        assert!(matches!(app.confirm_diff(), Action::ApplyMa { .. }));
+        assert!(matches!(app.confirm_diff(), Action::Apply { .. }));
     }
 
     #[test]
@@ -1227,6 +1397,151 @@ mod tests {
         app.open_action(FormKind::Reschedule);
         assert!(matches!(app.modal, Modal::None));
         assert!(app.status.contains("AlloyDB"));
+    }
+
+    fn run_raw(project: &str, name: &str, min: i64) -> Value {
+        json!({
+            "name": format!("projects/{project}/locations/asia-southeast1/services/{name}"),
+            "uri": "https://x.a.run.app",
+            "ingress": "INGRESS_TRAFFIC_ALL",
+            "etag": "etag-1",
+            "labels": {"env": "pro"},
+            "template": {"scaling": {"minInstanceCount": min, "maxInstanceCount": 10}}
+        })
+    }
+
+    fn run_app(projects: &[&str]) -> App {
+        let mut app = App::new(
+            "acme".into(),
+            "ops-alpha".into(),
+            default_mode_map(),
+            ViewKind::Run,
+        );
+        app.set_scope(ScopeSpec {
+            org: Some("1".into()),
+            recursive: true,
+            ..Default::default()
+        });
+        let generation = app.generation;
+        let rows: Vec<Row> = projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                Row::Run(cloudrun::parse_run_service(
+                    p,
+                    &run_raw(p, &format!("svc{i}"), 2),
+                ))
+            })
+            .collect();
+        app.apply(AppEvent::DiscoveryDone {
+            generation,
+            rows,
+            warnings: vec![],
+        });
+        app.table_state.select(Some(0));
+        app
+    }
+
+    #[test]
+    fn scale_form_parsing() {
+        assert!(matches!(
+            parse_scale_form("0 10").unwrap(),
+            RunMutation::Scale {
+                min: Some(0),
+                max: Some(10)
+            }
+        ));
+        assert!(matches!(
+            parse_scale_form("0").unwrap(),
+            RunMutation::Scale {
+                min: Some(0),
+                max: None
+            }
+        ));
+        assert!(matches!(
+            parse_scale_form("- 10").unwrap(),
+            RunMutation::Scale {
+                min: None,
+                max: Some(10)
+            }
+        ));
+        assert!(parse_scale_form("").is_err());
+        assert!(parse_scale_form("5 2").is_err());
+        assert!(parse_scale_form("abc").is_err());
+    }
+
+    #[test]
+    fn run_diff_confirm_single_project() {
+        let mut app = run_app(&["app-pro"]);
+        app.open_diff_run(RunMutation::Scale {
+            min: Some(0),
+            max: Some(20),
+        });
+        assert!(matches!(
+            app.modal,
+            Modal::Diff {
+                need_typed_confirm: false,
+                ..
+            }
+        ));
+        let action = app.confirm_diff();
+        assert!(matches!(
+            action,
+            Action::Apply {
+                mutation: AnyMutation::Run(_),
+                targets: AnyTargets::Run(_)
+            }
+        ));
+        assert!(app.drawer_open);
+    }
+
+    #[test]
+    fn run_diff_multi_project_pro_requires_typed_apply() {
+        let mut app = run_app(&["app-pro", "other-pro"]);
+        app.select_all_filtered();
+        app.open_diff_run(RunMutation::Scale {
+            min: Some(0),
+            max: None,
+        });
+        assert!(matches!(
+            app.modal,
+            Modal::Diff {
+                need_typed_confirm: true,
+                ..
+            }
+        ));
+        assert!(matches!(app.confirm_diff(), Action::Nothing));
+        assert!(app.status.contains("type apply"));
+    }
+
+    #[test]
+    fn run_targets_and_nat_modal() {
+        let mut app = run_app(&["app-pro", "app-pro"]);
+        assert_eq!(app.run_targets().len(), 1);
+        app.select_all_filtered();
+        assert_eq!(app.run_targets().len(), 2);
+        app.open_nat();
+        match &app.modal {
+            Modal::NatAudit { summary } => {
+                assert_eq!(summary.services_and_jobs, 2);
+                assert_eq!(summary.total_instances, 4);
+                assert_eq!(summary.as_is.total_ports, 256);
+            }
+            _ => panic!("expected nat modal"),
+        }
+    }
+
+    #[test]
+    fn run_action_guards() {
+        let mut app = loaded_app();
+        app.open_action(FormKind::Scale);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains(":run"));
+        app.open_nat();
+        assert!(matches!(app.modal, Modal::None));
+        let mut app = ma_app(&["app-pro"]);
+        app.open_action(FormKind::Scale);
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]

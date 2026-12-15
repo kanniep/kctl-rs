@@ -47,6 +47,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             return Action::Nothing;
         }
+        Modal::NatAudit { .. } => {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('q')
+            ) {
+                app.modal = Modal::None;
+            }
+            return Action::Nothing;
+        }
         Modal::None => {}
     }
 
@@ -134,8 +143,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         }
         KeyCode::Char('r') => app.open_action(FormKind::Reschedule),
         KeyCode::Char('D') => app.open_action(FormKind::Deny),
+        // Cloud Run actions (:run view; guarded in App).
+        KeyCode::Char('s') => app.open_action(FormKind::Scale),
+        KeyCode::Char('n') => app.open_nat(),
         KeyCode::Char('1') => return Action::SwitchView(ViewKind::Cai),
-        KeyCode::Char('2') => app.status = "Cloud Run view lands in M3".into(),
+        KeyCode::Char('2') => return Action::SwitchView(ViewKind::Run),
         KeyCode::Char('3') => return Action::SwitchView(ViewKind::Sql),
         KeyCode::Char('4') => return Action::SwitchView(ViewKind::Redis),
         KeyCode::Char('5') => return Action::SwitchView(ViewKind::AlloyDb),

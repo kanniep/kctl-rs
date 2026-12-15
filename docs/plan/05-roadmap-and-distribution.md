@@ -32,12 +32,12 @@
 - [x] CLI `kctl gcp sql|redis|alloydb list|set-window|apply-ma|reschedule-ma|deny-period` (+ `memorystore` alias, + `ma check|set-window|apply|reschedule|deny-period` compat subgroup). Dry-run default; `--apply` executes with stderr LRO progress; `--json` everywhere; `--instance/--region/--only-updates/--only-unset/--no-wait/--concurrency/--poll-interval/--timeout`.
 - **Acceptance Gate (measured):** wiremock pins exact methods/URLs/`updateMask`/bodies/LRO transitions for all 3 engines (22 engine tests) + 6 CLI e2e gates (dry-run-never-writes, payload pins, compat aliases); **100 tests** green workspace-wide, `clippy -D warnings` clean; 5 TUI snapshots incl. SQL view + diff modal.
 
-### Milestone 3 — Cloud Run Multi-Scope Explorer, Scaling & NAT Audit
-- [ ] Implement `CloudRunAdapter` (`run.googleapis.com/v2` Services & Jobs across org/folders/projects with CAI pre-discovery).
-- [ ] Implement multi-scope `scale` (`minInstanceCount` / `maxInstanceCount`), `set-ingress`, `set-egress`, and `set-labels` with `etag`-safe `PATCH` + Cloud Run v2 LRO polling.
-- [ ] Implement multi-scope `nat-audit` (CLI + TUI `n` summary modal) using profile-driven `project_mode_map`.
-- [ ] Wire `:run` TUI view, `s` scaling diff modal, and `kctl gcp run ...` CLI commands.
-- **Acceptance Gate:** `wiremock` mutation payload pins + NAT port math parity tests against Python `kctl`.
+### Milestone 3 — Cloud Run Multi-Scope Explorer, Scaling & NAT Audit — DONE
+- [x] `CloudRunAdapter` (`run.googleapis.com/v2` Services & Jobs) across org/folder/project scopes: two-stage CAI pre-discovery (`Service`+`Job` asset types) -> live wildcard `locations/-/services|jobs` hydration; full-CAI-denial fallback to CRM fan-out; API-disabled projects silently empty; `RunEndpoints` injectable / `KCTL_RUN_ENDPOINT` env.
+- [x] Multi-scope `scale` (`template.scaling.minInstanceCount`/`maxInstanceCount`), `set-ingress` (`INGRESS_TRAFFIC_*`), `set-egress` (`template.vpcAccess.egress`), `set-labels` (merge + null-removal) — etag-safe fetch-modify-patch with single 409/412 ABORTED conflict re-fetch+retry, field-masked `updateMask`, Cloud Run v2 AIP-151 LRO polling, per-resource + fleet timing. Jobs skip scale/ingress/egress (`NOT_APPLICABLE`).
+- [x] Multi-scope `nat-audit` (CLI `--json` + TUI `n` summary modal): profile-driven `project_mode_map` pro-suffix filter, Job baseline 1, Knative `minScale` annotation -> v2 `minInstanceCount` fallback, 64/256 ports-per-instance vs 64512/IP, half-even pct + floor-div remaining — exact Python `audit.py` math parity.
+- [x] `:run` TUI view (key 2) live with `s` scaling form -> dry-run diff modal -> confirm (typed `apply` for multi-project pro) and `n` NAT modal; generalized `AnyMutation`/`AnyTargets` diff path shared with maintenance; `kctl gcp run list|scale|set-ingress|set-egress|set-labels|nat-audit` (dry-run default, `--apply`, `--json`, `--service/--kind/--location/--text/--min-gt/--limit`).
+- **Acceptance Gate (measured):** 7 wiremock engine gates (discovery prefilter/fallback, scale payload+LRO, etag-conflict retry, ingress/egress/labels pins, job/unchanged no-write skips, NAT CAI parity) + 5 CLI e2e gates + 8 engine unit tests + 3 new TUI snapshots (run view / scale diff / NAT modal); **128 tests** green workspace-wide, `clippy -D warnings` clean.
 
 ### Milestone 4 — Single-Binary Release, `kctl update` & CI Hardening
 - [ ] Implement `kctl update` (atomic single-binary replacement + SHA-256 verification from GitHub Releases or profile-configured Artifact Registry Generic repo; 24h non-blocking version check in `~/.cache/kctl/version.json`).
