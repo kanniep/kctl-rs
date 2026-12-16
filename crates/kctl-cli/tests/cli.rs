@@ -1138,3 +1138,165 @@ async fn trace_renders_waterfall_json() {
     assert_eq!(v["trace"]["spans"].as_array().unwrap().len(), 1);
     assert_eq!(v["correlated_logs"].as_array().unwrap().len(), 0);
 }
+
+// ---- explain + traces discovery e2e (covers commands/explain.rs + run_traces) ----
+
+async fn mount_explain_signals(server: &MockServer) {
+    Mock::given(method("GET")).and(path("/mon/projects/app-pro/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"alerts": [
+            {"name": "alerts/1", "state": "OPEN", "policyName": "High latency", "conditionName": "c", "startTime": "2026-12-20T02:00:00Z"}
+        ]}))).mount(server).await;
+    Mock::given(method("POST")).and(path("/log/entries:list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entries": [
+            {"timestamp": "2023-11-14T22:13:20Z", "severity": "ERROR", "textPayload": "boom", "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api"}}}
+        ]}))).mount(server).await;
+}
+
+#[tokio::test]
+async fn explain_run_json_ranks_findings() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    mount_explain_signals(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "explain",
+            "--org",
+            "1",
+            "--resource",
+            "api",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["service"], "run");
+    let findings = v["resources"][0]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["code"] == "alert-firing"));
+    assert!(findings.iter().any(|f| f["severity"] == "Critical"));
+}
+
+#[tokio::test]
+async fn explain_run_table_renders() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    mount_explain_signals(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    cmd.args(["gcp", "explain", "--org", "1", "--resource", "api"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("CRITICAL"))
+        .stdout(predicates::str::contains("Alert firing"));
+}
+
+#[tokio::test]
+async fn explain_sql_json_flags_version_behind() {
+    let server = MockServer::start().await;
+    mount_empty_org(&server).await;
+    mount_cai(
+        &server,
+        "sqladmin.googleapis.com/Instance",
+        "//sqladmin.googleapis.com/projects/app-pro/instances/ledger",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/sql/projects/app-pro/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [sql_fixture()]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mon/projects/app-pro/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"alerts": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/log/entries:list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entries": []})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    ma_env(&mut cmd, &server, &tmp);
+    cmd.env("KCTL_MONITORING_ENDPOINT", format!("{}/mon", server.uri()))
+        .env("KCTL_LOGGING_ENDPOINT", format!("{}/log", server.uri()));
+    let out = cmd
+        .args(["gcp", "explain", "--org", "1", "--service", "sql", "--json"])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["service"], "sql");
+    assert!(!v["resources"][0]["findings"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn traces_run_json_lists_slow_traces() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("GET")).and(path("/trace/projects/app-pro/traces"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"traces": [
+            {"traceId": "abc", "spans": [{"spanId": "1", "name": "/api", "startTime": "2023-11-14T22:13:20Z", "endTime": "2023-11-14T22:13:22Z"}]}
+        ]}))).mount(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "traces",
+            "run",
+            "--org",
+            "1",
+            "--resource",
+            "api",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["traces"][0]["trace_id"], "abc");
+}
+
+#[tokio::test]
+async fn investigate_run_table_renders() {
+    let server = MockServer::start().await;
+    mount_run_discovery(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/mon/projects/app-pro/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"alerts": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/er/projects/app-pro/groupStats"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"errorGroupStats": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/log/entries:list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entries": [
+            {"timestamp": "2023-11-14T22:13:20Z", "severity": "ERROR", "textPayload": "boom", "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api"}}}
+        ]}))).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/trace/projects/app-pro/traces"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"traces": []})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    cmd.args([
+        "gcp",
+        "investigate",
+        "run",
+        "--org",
+        "1",
+        "--resource",
+        "api",
+    ])
+    .assert()
+    .success()
+    .stdout(predicates::str::contains("app-pro/api"));
+}
