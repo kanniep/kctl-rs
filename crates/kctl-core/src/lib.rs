@@ -8,5 +8,7 @@ pub mod error;
 pub mod paths;
 pub mod redact;
 pub mod scope;
+pub mod text;
+pub mod thresholds;
 
 pub use error::CoreError;

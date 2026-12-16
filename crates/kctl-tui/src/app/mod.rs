@@ -116,6 +116,8 @@ pub struct App {
     pub should_quit: bool,
     /// Read-only mode: mutation entry points are blocked.
     pub readonly: bool,
+    /// Semantic color palette (skin) used by all renderers.
+    pub theme: crate::theme::Palette,
     pub profile_name: String,
     pub quota_label: String,
 }
@@ -165,6 +167,7 @@ impl App {
             help_open: false,
             should_quit: false,
             readonly: false,
+            theme: crate::theme::Palette::default(),
             profile_name,
             quota_label,
         }

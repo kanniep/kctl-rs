@@ -6,6 +6,7 @@
 
 pub mod app;
 mod keys;
+pub mod theme;
 pub mod ui;
 pub mod worker;
 
@@ -65,6 +66,10 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         opts.view,
     );
     app.readonly = opts.readonly || cfg.defaults.readonly;
+    app.theme = match cfg.defaults.skin.as_deref() {
+        Some(s) => theme::Palette::by_name(s),
+        None => theme::Palette::from_env(),
+    };
     let initial = match opts.scope {
         Some(spec) => Some(spec),
         None => default_scope(profile.as_ref()).await,
@@ -234,6 +239,10 @@ pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Resu
         opts.view,
     );
     app.readonly = opts.readonly || cfg.defaults.readonly;
+    app.theme = match cfg.defaults.skin.as_deref() {
+        Some(s) => theme::Palette::by_name(s),
+        None => theme::Palette::from_env(),
+    };
     if let Some(spec) = opts.scope {
         app.set_scope(spec);
     }

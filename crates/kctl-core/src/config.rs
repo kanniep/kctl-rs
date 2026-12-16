@@ -45,6 +45,8 @@ pub struct Defaults {
     pub profile: Option<String>,
     /// Read-only mode: disable all mutations (TUI actions and CLI --apply).
     pub readonly: bool,
+    /// TUI skin name (classic | catppuccin | dracula); KCTL_SKIN env overrides.
+    pub skin: Option<String>,
 }
 
 impl Default for Defaults {
@@ -56,6 +58,7 @@ impl Default for Defaults {
             update_check: true,
             profile: None,
             readonly: false,
+            skin: None,
         }
     }
 }
