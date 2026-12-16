@@ -11,7 +11,7 @@ use kctl_resources::investigate::{GroupSource, Investigation, TriageGroup};
 use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
 use kctl_resources::observability::{MetricPoint, MetricSeries};
 use kctl_tui::app::InvestigateDrill;
-use kctl_tui::app::{App, AppEvent, Row, ViewKind};
+use kctl_tui::app::{App, AppEvent, FormKind, InputMode, Row, ViewKind};
 use serde_json::json;
 
 fn fixture_tree() -> ScopeTree {
@@ -435,4 +435,26 @@ async fn run_refuses_non_tty() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn command_input_snapshot() {
+    let mut app = run_app();
+    app.input_mode = InputMode::Command;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn filter_input_snapshot() {
+    let mut app = run_app();
+    app.input_mode = InputMode::Filter;
+    app.filter_text = "api".into();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn scale_form_snapshot() {
+    let mut app = run_app();
+    app.open_action(FormKind::Scale);
+    insta::assert_snapshot!(draw(&mut app));
 }
