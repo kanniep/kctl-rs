@@ -33,9 +33,11 @@ use kctl_resources::{
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LOG_CAP: usize = 500;
 
+mod filter;
 mod parse;
 mod types;
 
+pub use filter::*;
 pub use parse::*;
 use parse::{parse_deny_form, parse_reschedule_form, parse_scale_form, parse_window_form};
 pub use types::*;
@@ -383,9 +385,12 @@ impl App {
     /// we re-filter just the previous matches (O(matches)) instead of the whole
     /// fleet (O(rows)). Widening, mode changes, and reloads fall back to a full scan.
     pub fn recompute_filtered(&mut self) {
-        let text = self.filter_text.trim().to_lowercase();
+        let raw = self.filter_text.trim();
+        let text = raw.to_lowercase();
         let mode = self.mode_filter.clone();
-        let narrow = mode == self.filter_mode
+        let query = parse_filter(raw);
+        let narrow = query.plain_substring().is_some()
+            && mode == self.filter_mode
             && !text.is_empty()
             && !self.filter_base.is_empty()
             && text.contains(&self.filter_base);
@@ -405,7 +410,7 @@ impl App {
                         continue;
                     }
                 }
-                if !text.is_empty() && !self.haystacks[idx].contains(&text) {
+                if !query.matches(row, &self.haystacks[idx]) {
                     continue;
                 }
                 f.push(idx);

@@ -21,7 +21,7 @@ expression: draw(&mut app)
 "│                 │m cycle env-mode filter (ALL/alpha/beta/pro)                                      │                 │"
 "│                 │                                                                                  │                 │"
 "│                 │Resources                                                                         │                 │"
-"│                 │/ live filter; Esc clears; Enter locks                                            │                 │"
+"│                 │/ live filter: text, ~fuzzy, a|b, key=val, min>0, label:k=v; Esc clears           │                 │"
 "│                 │j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all                       │                 │"
 "│                 │Enter inspect raw JSON (arrows scroll, Esc close); y show id                      │                 │"
 "│                 │                                                                                  │                 │"
