@@ -1,0 +1,46 @@
+# cargo-deny policy: supply-chain + license compliance for a public, static-binary tool.
+# Run locally: cargo deny check. CI: .github/workflows/security.yml (deny job).
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+]
+exceptions = [
+    # r-efi provides UEFI bindings; only pulled on target_os = "uefi" and never
+    # linked into our linux/macos/windows release binaries. Weak-copyleft OK here.
+    { name = "r-efi", allow = ["LGPL-2.1-or-later"] },
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+# Internal workspace path deps (workspace = true) carry no version; Cargo.lock pins
+# exact versions, so wildcards are surfaced as warnings rather than hard failures.
+wildcards = "warn"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -20,14 +20,27 @@ jobs:
             os: ubuntu-latest
             artifact: kctl-linux-amd64
             use_cross: false
+            bin: kctl
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             artifact: kctl-linux-arm64
             use_cross: true
+            bin: kctl
           - target: aarch64-apple-darwin
             os: macos-14
             artifact: kctl-darwin-arm64
             use_cross: false
+            bin: kctl
+          - target: x86_64-apple-darwin
+            os: macos-14
+            artifact: kctl-darwin-amd64
+            use_cross: false
+            bin: kctl
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            artifact: kctl-windows-amd64
+            use_cross: false
+            bin: kctl.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -52,9 +65,10 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
       - name: Package tarball
+        shell: bash
         run: |
           mkdir -p dist
-          tar czf dist/${{ matrix.artifact }}.tar.gz -C target/${{ matrix.target }}/release kctl
+          tar czf dist/${{ matrix.artifact }}.tar.gz -C target/${{ matrix.target }}/release ${{ matrix.bin }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
