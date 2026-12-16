@@ -149,7 +149,7 @@ fn parse_kind(raw: &str) -> anyhow::Result<RunKind> {
     }
 }
 
-pub async fn run(cmd: RunCommand, quota_flag: Option<&str>) -> anyhow::Result<()> {
+pub async fn run(cmd: RunCommand, quota_flag: Option<&str>, readonly: bool) -> anyhow::Result<()> {
     let cfg = load_config().await?;
     let profile = active_profile(&cfg).await?;
     let quota = resolve_quota_project(quota_flag, &cfg, profile.as_ref());
@@ -258,6 +258,11 @@ pub async fn run(cmd: RunCommand, quota_flag: Option<&str>) -> anyhow::Result<()
         eprintln!("{}", format!("[warning] {w}").yellow());
     }
 
+    if mutation.is_some() && (readonly || cfg.defaults.readonly) {
+        anyhow::bail!(
+            "read-only mode: mutation commands are disabled (--readonly / defaults.readonly)"
+        );
+    }
     match mutation {
         None => render_list(&batch, scope_args.json),
         Some(mutation) => {

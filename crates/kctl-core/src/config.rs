@@ -43,6 +43,8 @@ pub struct Defaults {
     pub report_dir: String,
     pub update_check: bool,
     pub profile: Option<String>,
+    /// Read-only mode: disable all mutations (TUI actions and CLI --apply).
+    pub readonly: bool,
 }
 
 impl Default for Defaults {
@@ -53,6 +55,7 @@ impl Default for Defaults {
             report_dir: default_report_dir(),
             update_check: true,
             profile: None,
+            readonly: false,
         }
     }
 }

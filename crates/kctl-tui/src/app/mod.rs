@@ -111,6 +111,8 @@ pub struct App {
     pub status: String,
     pub help_open: bool,
     pub should_quit: bool,
+    /// Read-only mode: mutation entry points are blocked.
+    pub readonly: bool,
     pub profile_name: String,
     pub quota_label: String,
 }
@@ -159,6 +161,7 @@ impl App {
             status: String::new(),
             help_open: false,
             should_quit: false,
+            readonly: false,
             profile_name,
             quota_label,
         }
@@ -449,7 +452,8 @@ impl App {
             return;
         };
         let title = row.full_name();
-        let raw = row.raw().clone();
+        let mut raw = row.raw().clone();
+        kctl_core::redact::redact_value(&mut raw);
         self.inspector_title = title;
         self.inspector = Some(raw);
         self.inspector_scroll = tui_scrollview::ScrollViewState::default();
@@ -533,6 +537,11 @@ impl App {
 
     /// Open an action form (w/r/D/s) or go straight to the diff preview (u).
     pub fn open_action(&mut self, kind: FormKind) {
+        if self.readonly {
+            self.status = "read-only mode — mutations disabled".into();
+            return;
+        }
+
         if kind == FormKind::Scale {
             if self.view != ViewKind::Run {
                 self.status = "scaling requires the :run view".into();
@@ -622,6 +631,11 @@ impl App {
 
     /// Plan a maintenance mutation and open the confirmation modal (no writes).
     pub fn open_diff(&mut self, mutation: MaMutation) {
+        if self.readonly {
+            self.status = "read-only mode — mutations disabled".into();
+            return;
+        }
+
         let Some(service) = self.view.service() else {
             return;
         };
@@ -643,6 +657,11 @@ impl App {
 
     /// Plan a Cloud Run mutation and open the confirmation modal (no writes).
     pub fn open_diff_run(&mut self, mutation: RunMutation) {
+        if self.readonly {
+            self.status = "read-only mode — mutations disabled".into();
+            return;
+        }
+
         let targets = self.run_targets();
         if targets.is_empty() {
             self.status = "no Cloud Run resource selected".into();
@@ -661,6 +680,11 @@ impl App {
 
     /// Confirm the diff modal: returns the apply action when allowed.
     pub fn confirm_diff(&mut self) -> Action {
+        if self.readonly {
+            self.status = "read-only mode — mutations disabled".into();
+            return Action::Nothing;
+        }
+
         let (mutation, targets, need_typed, confirm_value, will_change) = match &self.modal {
             Modal::Diff {
                 plan,

@@ -33,6 +33,8 @@ use kctl_resources::observability::Range;
 pub struct TuiOptions {
     pub scope: Option<ScopeSpec>,
     pub view: ViewKind,
+    /// Read-only mode: disable all mutation actions.
+    pub readonly: bool,
 }
 
 /// Run the explorer. Refuses non-TTY environments (invariant: safe by default).
@@ -60,6 +62,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         mode_map.clone(),
         opts.view,
     );
+    app.readonly = opts.readonly || cfg.defaults.readonly;
     let initial = match opts.scope {
         Some(spec) => Some(spec),
         None => default_scope(profile.as_ref()).await,

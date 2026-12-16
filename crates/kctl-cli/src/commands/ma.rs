@@ -175,6 +175,7 @@ pub async fn run(
     service: ServiceKind,
     cmd: MaCommand,
     quota_flag: Option<&str>,
+    readonly: bool,
 ) -> anyhow::Result<()> {
     let cmd = match cmd {
         MaCommand::Ma { cmd } => cmd.into(),
@@ -247,6 +248,11 @@ pub async fn run(
         eprintln!("{}", format!("[warning] {w}").yellow());
     }
 
+    if mutation.is_some() && (readonly || cfg.defaults.readonly) {
+        anyhow::bail!(
+            "read-only mode: mutation commands are disabled (--readonly / defaults.readonly)"
+        );
+    }
     match mutation {
         None => render_list(service, &batch, scope_args.json),
         Some(mutation) => {

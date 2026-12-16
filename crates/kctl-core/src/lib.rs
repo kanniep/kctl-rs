@@ -6,6 +6,7 @@
 pub mod config;
 pub mod error;
 pub mod paths;
+pub mod redact;
 pub mod scope;
 
 pub use error::CoreError;

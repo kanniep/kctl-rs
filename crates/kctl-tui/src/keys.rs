@@ -568,6 +568,19 @@ mod tests {
     }
 
     #[test]
+    fn readonly_blocks_mutation_entry() {
+        let mut app = cai_app();
+        app.readonly = true;
+        app.open_action(FormKind::Window);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains("read-only"));
+        assert!(matches!(app.confirm_diff(), Action::Nothing));
+        // read-only views still open
+        app.open_nat();
+        assert!(app.status.contains("read-only") || app.status.contains(":run"));
+    }
+
+    #[test]
     fn command_tab_completes_and_arrows_select() {
         let mut app = cai_app();
         press(&mut app, KeyCode::Char(':'));

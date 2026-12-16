@@ -30,6 +30,9 @@ struct Cli {
     /// Verbose diagnostics (stderr).
     #[arg(long, global = true)]
     verbose: bool,
+    /// Read-only mode: disable all mutations (TUI actions and CLI --apply).
+    #[arg(long, global = true)]
+    readonly: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -138,6 +141,7 @@ fn is_tty() -> bool {
 async fn launch_tui(
     view: Option<String>,
     scope: &kctl_core::scope::ScopeArgs,
+    readonly: bool,
 ) -> anyhow::Result<ExitCode> {
     let has_scope = scope.org.is_some()
         || !scope.folder.is_empty()
@@ -153,7 +157,12 @@ async fn launch_tui(
         None => kctl_tui::ViewKind::default(),
     };
     TUI_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let result = kctl_tui::run(kctl_tui::TuiOptions { scope: spec, view }).await;
+    let result = kctl_tui::run(kctl_tui::TuiOptions {
+        scope: spec,
+        view,
+        readonly,
+    })
+    .await;
     TUI_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     result?;
     Ok(ExitCode::SUCCESS)
@@ -170,7 +179,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
         None => {
             if is_tty() {
-                launch_tui(None, &kctl_core::scope::ScopeArgs::default()).await
+                launch_tui(None, &kctl_core::scope::ScopeArgs::default(), cli.readonly).await
             } else {
                 Cli::command().print_help()?;
                 println!();
@@ -182,7 +191,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 eprintln!("kctl tui requires an interactive TTY");
                 return Ok(ExitCode::from(2));
             }
-            launch_tui(view, &scope).await
+            launch_tui(view, &scope, cli.readonly).await
         }
         Some(Command::Gcp { cmd }) => match cmd {
             GcpCommand::Resources { cmd } => match cmd {
@@ -200,6 +209,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     kctl_resources::ServiceKind::Sql,
                     cmd,
                     cli.quota_project.as_deref(),
+                    cli.readonly,
                 )
                 .await?;
                 Ok(ExitCode::SUCCESS)
@@ -209,6 +219,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     kctl_resources::ServiceKind::Redis,
                     cmd,
                     cli.quota_project.as_deref(),
+                    cli.readonly,
                 )
                 .await?;
                 Ok(ExitCode::SUCCESS)
@@ -218,12 +229,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     kctl_resources::ServiceKind::AlloyDb,
                     cmd,
                     cli.quota_project.as_deref(),
+                    cli.readonly,
                 )
                 .await?;
                 Ok(ExitCode::SUCCESS)
             }
             GcpCommand::Run { cmd } => {
-                commands::run::run(cmd, cli.quota_project.as_deref()).await?;
+                commands::run::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
                 Ok(ExitCode::SUCCESS)
             }
             GcpCommand::Metrics(args) => {
