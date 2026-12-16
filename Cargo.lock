@@ -1730,6 +1730,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "dirs",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

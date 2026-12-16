@@ -1,0 +1,45 @@
+[package]
+name = "kctl-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kctl-tui = { path = "../crates/kctl-tui" }
+kctl-core = { path = "../crates/kctl-core" }
+toml = "1.2.3"
+
+# Detached from the parent workspace (nightly-only libFuzzer targets).
+[workspace]
+
+[[bin]]
+name = "parse_command"
+path = "fuzz_targets/parse_command.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_filter"
+path = "fuzz_targets/parse_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_layout"
+path = "fuzz_targets/parse_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false

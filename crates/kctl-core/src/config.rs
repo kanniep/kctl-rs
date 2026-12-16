@@ -436,3 +436,26 @@ mod tests {
         assert_eq!(infer_mode("nodash", &map), None);
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn layouts_toml_roundtrip(
+            map in proptest::collection::btree_map(
+                "[a-z]{1,8}",
+                proptest::collection::vec("[a-z]{1,8}", 0..6),
+                0..6,
+            )
+        ) {
+            let mut cfg = Config::default();
+            cfg.defaults.layouts = map.clone();
+            let raw = toml::to_string(&cfg).unwrap();
+            let back: Config = toml::from_str(&raw).unwrap();
+            prop_assert_eq!(back.defaults.layouts, map);
+        }
+    }
+}

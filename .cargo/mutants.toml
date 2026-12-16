@@ -1,0 +1,3 @@
+# cargo-mutants: verify tests catch regressions (coverage alone does not).
+# Run locally: cargo mutants -p kctl-core -p kctl-resources
+additional_cargo_test_args = ["--locked"]

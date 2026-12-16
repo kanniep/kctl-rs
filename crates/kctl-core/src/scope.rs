@@ -354,3 +354,22 @@ mod tests {
         assert_eq!(CaiScope::Project("p".into()).as_path(), "projects/p");
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn scope_helpers_never_panic(s in any::<String>()) {
+            let _ = validate_numeric(&s, "org");
+            let _ = strip_prefix_id(&s, "organizations/");
+        }
+
+        #[test]
+        fn numeric_ids_validate(s in "[0-9]{1,20}") {
+            prop_assert_eq!(validate_numeric(&s, "org").unwrap(), s);
+        }
+    }
+}

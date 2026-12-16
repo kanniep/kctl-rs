@@ -221,3 +221,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn layout_never_panics_any_input(s in any::<String>()) {
+            for v in [ViewKind::Cai, ViewKind::Run, ViewKind::Sql, ViewKind::Redis, ViewKind::AlloyDb] {
+                let _ = parse_layout(&s, v);
+            }
+        }
+
+        #[test]
+        fn layout_subsequence_roundtrips(
+            keys in proptest::sample::subsequence(
+                default_columns(ViewKind::Run).iter().map(|c| c.key.to_string()).collect::<Vec<_>>(),
+                1..9,
+            )
+        ) {
+            let parsed = parse_layout(&keys.join(","), ViewKind::Run).unwrap();
+            prop_assert_eq!(parsed, keys);
+        }
+    }
+}
