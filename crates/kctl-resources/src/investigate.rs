@@ -145,10 +145,10 @@ pub fn group_error_logs(entries: &[LogEntry]) -> Vec<TriageGroup> {
         if e.timestamp > acc.last {
             acc.last = e.timestamp.clone();
         }
-        if let Some(svc) = service_of(e) {
-            if !acc.services.contains(&svc) {
-                acc.services.push(svc);
-            }
+        if let Some(svc) = service_of(e)
+            && !acc.services.contains(&svc)
+        {
+            acc.services.push(svc);
         }
     }
     let mut out: Vec<TriageGroup> = groups
@@ -230,11 +230,11 @@ pub async fn investigate(
     let alerts = alerts_res.unwrap_or_default();
     let mut error_groups: Vec<TriageGroup> = Vec::new();
     let mut error_reporting_available = false;
-    if let Ok(groups) = er_res {
-        if !groups.is_empty() {
-            error_reporting_available = true;
-            error_groups = groups.iter().map(triage_from_er).collect();
-        }
+    if let Ok(groups) = er_res
+        && !groups.is_empty()
+    {
+        error_reporting_available = true;
+        error_groups = groups.iter().map(triage_from_er).collect();
     }
     if error_groups.is_empty() {
         let logs = fetch_logs(client, &bases.logging, target, Some("ERROR"), None, 200)

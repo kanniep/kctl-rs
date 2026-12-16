@@ -130,10 +130,11 @@ impl CaiAdapter {
     }
 
     fn matches(asset: &CaiAsset, filter: &CaiFilter) -> bool {
-        if let Some(loc) = &filter.location {
-            if !loc.trim().is_empty() && !asset.location.eq_ignore_ascii_case(loc.trim()) {
-                return false;
-            }
+        if let Some(loc) = &filter.location
+            && !loc.trim().is_empty()
+            && !asset.location.eq_ignore_ascii_case(loc.trim())
+        {
+            return false;
         }
         if let Some(text) = &filter.text {
             let t = text.trim().to_lowercase();
@@ -249,10 +250,10 @@ impl ResourceAdapter for CaiAdapter {
                             projects.insert(asset.project.clone());
                             items.push(asset);
                             added += 1;
-                            if let Some(n) = limit {
-                                if items.len() >= n {
-                                    break;
-                                }
+                            if let Some(n) = limit
+                                && items.len() >= n
+                            {
+                                break;
                             }
                         }
                         emit(
@@ -263,10 +264,10 @@ impl ResourceAdapter for CaiAdapter {
                             },
                         )
                         .await;
-                        if let Some(n) = limit {
-                            if items.len() >= n {
-                                break 'roots;
-                            }
+                        if let Some(n) = limit
+                            && items.len() >= n
+                        {
+                            break 'roots;
                         }
                     }
                 }

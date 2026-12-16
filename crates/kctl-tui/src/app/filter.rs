@@ -85,18 +85,18 @@ fn parse_term(tok: &str) -> Option<Term> {
     for op in [">=", "<=", "!=", "==", ">", "<", "="] {
         if let Some((k, v)) = tok.split_once(op) {
             let key = k.to_lowercase();
-            if let Ok(n) = v.parse::<i64>() {
-                if key == "min" || key == "max" {
-                    let o = match op {
-                        ">=" => Op::Ge,
-                        "<=" => Op::Le,
-                        "!=" => Op::Ne,
-                        ">" => Op::Gt,
-                        "<" => Op::Lt,
-                        _ => Op::Eq,
-                    };
-                    return Some(Term::Cmp(key, o, n));
-                }
+            if let Ok(n) = v.parse::<i64>()
+                && (key == "min" || key == "max")
+            {
+                let o = match op {
+                    ">=" => Op::Ge,
+                    "<=" => Op::Le,
+                    "!=" => Op::Ne,
+                    ">" => Op::Gt,
+                    "<" => Op::Lt,
+                    _ => Op::Eq,
+                };
+                return Some(Term::Cmp(key, o, n));
             }
             let val = v.to_lowercase();
             return Some(match op {
@@ -179,10 +179,11 @@ impl Query {
     /// Some(text) only for a single bare substring term: enables the monotonic
     /// narrowing fast path in recompute_filtered.
     pub fn plain_substring(&self) -> Option<&str> {
-        if self.0.len() == 1 && self.0[0].len() == 1 {
-            if let Term::Text(s) = &self.0[0][0] {
-                return Some(s);
-            }
+        if self.0.len() == 1
+            && self.0[0].len() == 1
+            && let Term::Text(s) = &self.0[0][0]
+        {
+            return Some(s);
         }
         None
     }

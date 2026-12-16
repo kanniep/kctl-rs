@@ -193,16 +193,16 @@ pub fn explain(
             "Set min instances >= 1 for latency-sensitive services (s).".into(),
         );
     }
-    if let Some(ingress) = &facts.ingress {
-        if ingress.to_ascii_uppercase().contains("ALL") {
-            push(
-                Severity::Warning,
-                "public-ingress",
-                "Ingress allows all traffic (public)".into(),
-                format!("ingress = {ingress}"),
-                "Restrict to internal or internal-and-cloud-lb if not public-facing.".into(),
-            );
-        }
+    if let Some(ingress) = &facts.ingress
+        && ingress.to_ascii_uppercase().contains("ALL")
+    {
+        push(
+            Severity::Warning,
+            "public-ingress",
+            "Ingress allows all traffic (public)".into(),
+            format!("ingress = {ingress}"),
+            "Restrict to internal or internal-and-cloud-lb if not public-facing.".into(),
+        );
     }
 
     for a in alerts {
@@ -237,16 +237,16 @@ pub fn explain(
     }
 
     if facts.service.is_some() {
-        if let (Some(cur), Some(latest)) = (&facts.current_version, &facts.latest_version) {
-            if cur != latest {
-                push(
-                    Severity::Info,
-                    "update-available",
-                    "Maintenance update available".into(),
-                    format!("{cur} -> {latest}"),
-                    "Apply the latest maintenance version (u).".into(),
-                );
-            }
+        if let (Some(cur), Some(latest)) = (&facts.current_version, &facts.latest_version)
+            && cur != latest
+        {
+            push(
+                Severity::Info,
+                "update-available",
+                "Maintenance update available".into(),
+                format!("{cur} -> {latest}"),
+                "Apply the latest maintenance version (u).".into(),
+            );
         }
         if let Some(start) = &facts.scheduled_start {
             let overdue = now.map(|n| start.as_str() < n).unwrap_or(false);

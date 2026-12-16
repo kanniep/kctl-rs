@@ -674,13 +674,13 @@ async fn list_project_resources(
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .trim();
-                                if let Some((cluster, _)) = iname.split_once("/instances/") {
-                                    if !ver.is_empty() {
-                                        versions
-                                            .entry(cluster.to_string())
-                                            .or_default()
-                                            .push(ver.to_string());
-                                    }
+                                if let Some((cluster, _)) = iname.split_once("/instances/")
+                                    && !ver.is_empty()
+                                {
+                                    versions
+                                        .entry(cluster.to_string())
+                                        .or_default()
+                                        .push(ver.to_string());
                                 }
                             }
                         }
@@ -1185,12 +1185,11 @@ pub async fn apply(
                         && matches!(m, MaMutation::ApplyLatest)
                         && opts.wait
                         && result.get("status").and_then(Value::as_str) != Some("ERROR")
+                        && let Some(v) = alloydb_cluster_version(client, ep, &t).await
                     {
-                        if let Some(v) = alloydb_cluster_version(client, ep, &t).await {
-                            result["to_version"] = json!(v);
-                            if t.current_version.as_deref() == Some(v.as_str()) {
-                                status = "UP_TO_DATE".into();
-                            }
+                        result["to_version"] = json!(v);
+                        if t.current_version.as_deref() == Some(v.as_str()) {
+                            status = "UP_TO_DATE".into();
                         }
                     }
                     if result.get("status").is_none() {
@@ -1246,10 +1245,10 @@ pub async fn apply(
     for r in &results {
         let status = r.get("status").and_then(Value::as_str).unwrap_or("ERROR");
         *counts.entry(status.to_lowercase()).or_insert(0) += 1;
-        if matches!(status, "APPLIED" | "UPDATED" | "RESCHEDULED") {
-            if let Some(d) = r.get("duration_seconds").and_then(Value::as_f64) {
-                durations.push(d);
-            }
+        if matches!(status, "APPLIED" | "UPDATED" | "RESCHEDULED")
+            && let Some(d) = r.get("duration_seconds").and_then(Value::as_f64)
+        {
+            durations.push(d);
         }
     }
     counts.insert("total".into(), results.len());

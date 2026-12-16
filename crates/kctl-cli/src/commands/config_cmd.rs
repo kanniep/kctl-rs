@@ -28,7 +28,7 @@ pub enum ConfigCommand {
     },
     /// Switch the active organization profile.
     UseProfile {
-        /// Profile name (profiles/<name>.toml must exist).
+        /// Profile name (profiles/`<name>`.toml must exist).
         name: String,
     },
 }

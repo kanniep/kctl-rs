@@ -1,4 +1,4 @@
-//! Config & org profiles: ~/.config/kctl/config.toml + profiles/<name>.toml.
+//! Config & org profiles: ~/.config/kctl/config.toml + profiles/`<name>`.toml.
 //!
 //! Schema-compatible with Python kctl (pydantic models): unknown keys are
 //! tolerated so both binaries can share the same config directory during
@@ -34,7 +34,7 @@ fn default_report_dir() -> String {
     "./reports".to_string()
 }
 
-/// [defaults] section of config.toml.
+/// `[defaults]` section of config.toml.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
@@ -66,7 +66,7 @@ impl Default for Defaults {
     }
 }
 
-/// [artifact_registry] section of config.toml.
+/// `[artifact_registry]` section of config.toml.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactRegistry {
@@ -84,7 +84,7 @@ pub struct Config {
     pub artifact_registry: ArtifactRegistry,
 }
 
-/// [cmek] profile section.
+/// `[cmek]` profile section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CmekProfile {
@@ -103,7 +103,7 @@ impl Default for CmekProfile {
     }
 }
 
-/// [logging] profile section.
+/// `[logging]` profile section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingProfile {
@@ -122,7 +122,7 @@ impl Default for LoggingProfile {
     }
 }
 
-/// [harden] profile section (Phase 4 consumer; parsed now for compatibility).
+/// `[harden]` profile section (Phase 4 consumer; parsed now for compatibility).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HardenProfile {
@@ -136,7 +136,7 @@ pub struct HardenProfile {
     pub cmek_auto_bucket_prefixes: Vec<String>,
 }
 
-/// [distribution] profile section.
+/// `[distribution]` profile section.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DistributionProfile {
@@ -146,7 +146,7 @@ pub struct DistributionProfile {
     pub binary_ar_repo: Option<String>,
 }
 
-/// A switchable org profile (profiles/<name>.toml).
+/// A switchable org profile (profiles/`<name>`.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -165,7 +165,7 @@ pub struct Profile {
     pub cmek: CmekProfile,
     pub logging: LoggingProfile,
     pub harden: HardenProfile,
-    /// [iam] is consumed in Phase 2; kept as opaque TOML/JSON for forward compat.
+    /// `[iam]` is consumed in Phase 2; kept as opaque TOML/JSON for forward compat.
     pub iam: serde_json::Value,
     pub distribution: DistributionProfile,
 }
@@ -290,10 +290,10 @@ pub async fn list_profiles() -> Vec<String> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let p = entry.path();
-        if p.extension().and_then(|x| x.to_str()) == Some("toml") {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                names.push(stem.to_string());
-            }
+        if p.extension().and_then(|x| x.to_str()) == Some("toml")
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        {
+            names.push(stem.to_string());
         }
     }
     names.sort();

@@ -319,16 +319,16 @@ impl App {
                 metrics,
                 logs,
             } => {
-                if let Modal::Monitor(state) = &mut self.modal {
-                    if state.generation == generation {
-                        state.metrics = metrics;
-                        state.logs = logs;
-                        state.loading = false;
-                        state.error = None;
-                        state.next_refresh = Instant::now() + Duration::from_secs(15);
-                        if state.metric_sel >= state.metrics.len() {
-                            state.metric_sel = state.metrics.len().saturating_sub(1);
-                        }
+                if let Modal::Monitor(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.metrics = metrics;
+                    state.logs = logs;
+                    state.loading = false;
+                    state.error = None;
+                    state.next_refresh = Instant::now() + Duration::from_secs(15);
+                    if state.metric_sel >= state.metrics.len() {
+                        state.metric_sel = state.metrics.len().saturating_sub(1);
                     }
                 }
             }
@@ -336,33 +336,33 @@ impl App {
                 generation,
                 findings,
             } => {
-                if let Modal::Explain(state) = &mut self.modal {
-                    if state.generation == generation {
-                        state.findings = findings;
-                        state.loading = false;
-                    }
+                if let Modal::Explain(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.findings = findings;
+                    state.loading = false;
                 }
             }
             AppEvent::InvestigateData { generation, data } => {
-                if let Modal::Investigate(state) = &mut self.modal {
-                    if state.generation == generation {
-                        state.data = Some(data);
-                        state.loading = false;
-                        state.next_refresh = Instant::now() + Duration::from_secs(30);
-                        let n = state.list_len();
-                        if state.sel >= n {
-                            state.sel = n.saturating_sub(1);
-                        }
+                if let Modal::Investigate(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.data = Some(data);
+                    state.loading = false;
+                    state.next_refresh = Instant::now() + Duration::from_secs(30);
+                    let n = state.list_len();
+                    if state.sel >= n {
+                        state.sel = n.saturating_sub(1);
                     }
                 }
             }
             AppEvent::InvestigateDrillData { generation, drill } => {
-                if let Modal::Investigate(state) = &mut self.modal {
-                    if state.generation == generation {
-                        state.drill = Some(drill);
-                        state.drill_scroll = 0;
-                        state.loading = false;
-                    }
+                if let Modal::Investigate(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.drill = Some(drill);
+                    state.drill_scroll = 0;
+                    state.loading = false;
                 }
             }
             AppEvent::Error {
@@ -459,10 +459,10 @@ impl App {
         } else {
             let mut f = Vec::with_capacity(self.rows.len());
             for (idx, row) in self.rows.iter().enumerate() {
-                if let Some(m) = &mode {
-                    if row.mode(&self.mode_map).as_deref() != Some(m.as_str()) {
-                        continue;
-                    }
+                if let Some(m) = &mode
+                    && row.mode(&self.mode_map).as_deref() != Some(m.as_str())
+                {
+                    continue;
                 }
                 if !query.matches(row, &self.haystacks[idx]) {
                     continue;
@@ -506,12 +506,11 @@ impl App {
     }
 
     pub fn toggle_selection(&mut self) {
-        if let Some(pos) = self.table_state.selected() {
-            if let Some(&idx) = self.filtered.get(pos) {
-                if !self.selected.insert(idx) {
-                    self.selected.remove(&idx);
-                }
-            }
+        if let Some(pos) = self.table_state.selected()
+            && let Some(&idx) = self.filtered.get(pos)
+            && !self.selected.insert(idx)
+        {
+            self.selected.remove(&idx);
         }
     }
 
@@ -857,11 +856,11 @@ impl App {
     }
 
     pub fn explain_refresh(&mut self) -> Action {
-        if let Modal::Explain(s) = &mut self.modal {
-            if s.target.is_some() {
-                s.loading = true;
-                return Action::RefreshExplain;
-            }
+        if let Modal::Explain(s) = &mut self.modal
+            && s.target.is_some()
+        {
+            s.loading = true;
+            return Action::RefreshExplain;
         }
         Action::Nothing
     }

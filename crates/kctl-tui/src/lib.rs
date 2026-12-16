@@ -304,8 +304,8 @@ where
                     app.spinner = (app.spinner + 1) % SPINNER.len();
                 }
                 // Auto-refresh the monitoring pane on its polling deadline.
-                if let Modal::Monitor(s) = &mut app.modal {
-                    if !s.loading && Instant::now() >= s.next_refresh {
+                if let Modal::Monitor(s) = &mut app.modal
+                    && !s.loading && Instant::now() >= s.next_refresh {
                         s.loading = true;
                         s.next_refresh = Instant::now() + Duration::from_secs(15);
                         worker::spawn_monitor(
@@ -313,10 +313,9 @@ where
                             s.generation, tx.clone(), cancel.child_token(),
                         );
                     }
-                }
                 // Auto-refresh the investigation board (not while a drill is open).
-                if let Modal::Investigate(s) = &mut app.modal {
-                    if !s.loading && s.drill.is_none() && Instant::now() >= s.next_refresh {
+                if let Modal::Investigate(s) = &mut app.modal
+                    && !s.loading && s.drill.is_none() && Instant::now() >= s.next_refresh {
                         s.loading = true;
                         s.next_refresh = Instant::now() + Duration::from_secs(30);
                         worker::spawn_investigate(
@@ -324,7 +323,6 @@ where
                             s.generation, tx.clone(), cancel.child_token(),
                         );
                     }
-                }
                 Action::Nothing
             }
         };
@@ -417,17 +415,17 @@ where
                 );
             }
             Action::RefreshExplain => {
-                if let Modal::Explain(s) = &app.modal {
-                    if let Some(t) = &s.target {
-                        worker::spawn_explain(
-                            client.clone(),
-                            s.facts.clone(),
-                            t.clone(),
-                            s.generation,
-                            tx.clone(),
-                            cancel.child_token(),
-                        );
-                    }
+                if let Modal::Explain(s) = &app.modal
+                    && let Some(t) = &s.target
+                {
+                    worker::spawn_explain(
+                        client.clone(),
+                        s.facts.clone(),
+                        t.clone(),
+                        s.generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
                 }
             }
             Action::OpenInvestigate(target) => {

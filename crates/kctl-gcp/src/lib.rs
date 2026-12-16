@@ -3,6 +3,8 @@
 //! Spec: docs/plan/02-transport-auth-and-lro.md and 01 (section 3).
 //! No TUI/terminal dependencies; progress flows over typed async channels.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod auth;
 pub mod cai;
 pub mod client;

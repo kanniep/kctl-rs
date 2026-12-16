@@ -1,6 +1,6 @@
 //! OAuth token bootstrap + principal-keyed memory/disk cache.
 //!
-//! Chain: CLOUDSDK_AUTH_ACCESS_TOKEN[_FILE] -> memory cache (55 min) ->
+//! Chain: `CLOUDSDK_AUTH_ACCESS_TOKEN[_FILE]` -> memory cache (55 min) ->
 //! disk cache (~/.cache/kctl/tokens, 50 min, 0600) -> gcloud auth print-access-token.
 //! The disk cache key includes account + impersonation + credential override so
 //! switching gcloud principals never reuses another principal's token.
@@ -76,18 +76,18 @@ impl TokenProvider {
         if let Some(t) = &self.static_token {
             return Ok(t.clone());
         }
-        if let Ok(t) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN") {
-            if !t.trim().is_empty() {
-                return Ok(t.trim().to_string());
-            }
+        if let Ok(t) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+            && !t.trim().is_empty()
+        {
+            return Ok(t.trim().to_string());
         }
-        if let Ok(path) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") {
-            if !path.trim().is_empty() {
-                return Ok(tokio::fs::read_to_string(path.trim())
-                    .await?
-                    .trim()
-                    .to_string());
-            }
+        if let Ok(path) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")
+            && !path.trim().is_empty()
+        {
+            return Ok(tokio::fs::read_to_string(path.trim())
+                .await?
+                .trim()
+                .to_string());
         }
 
         // Single-flight: concurrent callers share one refresh.
@@ -103,16 +103,16 @@ impl TokenProvider {
         }
 
         let key = principal_key().await;
-        if !force && !self.no_disk_cache {
-            if let Some(key) = &key {
-                if let Some(token) = read_disk_cache(&self.tokens_dir, key).await {
-                    *self.mem.lock().await = Some(MemToken {
-                        token: token.clone(),
-                        fetched: tokio::time::Instant::now(),
-                    });
-                    return Ok(token);
-                }
-            }
+        if !force
+            && !self.no_disk_cache
+            && let Some(key) = &key
+            && let Some(token) = read_disk_cache(&self.tokens_dir, key).await
+        {
+            *self.mem.lock().await = Some(MemToken {
+                token: token.clone(),
+                fetched: tokio::time::Instant::now(),
+            });
+            return Ok(token);
         }
 
         let token = fetch_gcloud_token().await?;
@@ -120,10 +120,10 @@ impl TokenProvider {
             token: token.clone(),
             fetched: tokio::time::Instant::now(),
         });
-        if !self.no_disk_cache {
-            if let Some(key) = &key {
-                let _ = write_disk_cache(&self.tokens_dir, key, &token).await;
-            }
+        if !self.no_disk_cache
+            && let Some(key) = &key
+        {
+            let _ = write_disk_cache(&self.tokens_dir, key, &token).await;
         }
         Ok(token)
     }

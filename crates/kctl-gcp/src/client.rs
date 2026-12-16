@@ -280,7 +280,7 @@ impl GcpClient {
     }
 
     /// Lazy async stream of pages: each poll fetches exactly one page and yields
-    /// its body[list_key] array. Consumers can stop early (take/filter) without
+    /// its `body[list_key]` array. Consumers can stop early (take/filter) without
     /// paying for remaining pages — the streaming backbone for CAI/ETL flows.
     pub fn iter_pages<'a>(
         &'a self,

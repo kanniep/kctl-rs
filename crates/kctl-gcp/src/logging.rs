@@ -44,15 +44,15 @@ fn entry_message(v: &Value) -> String {
     if let Some(t) = v.get("textPayload").and_then(Value::as_str) {
         return t.to_string();
     }
-    if let Some(j) = v.get("jsonPayload") {
-        if !j.is_null() {
-            return j.to_string();
-        }
+    if let Some(j) = v.get("jsonPayload")
+        && !j.is_null()
+    {
+        return j.to_string();
     }
-    if let Some(p) = v.get("protoPayload") {
-        if !p.is_null() {
-            return p.to_string();
-        }
+    if let Some(p) = v.get("protoPayload")
+        && !p.is_null()
+    {
+        return p.to_string();
     }
     String::new()
 }

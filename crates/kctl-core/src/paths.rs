@@ -5,10 +5,10 @@
 use std::path::PathBuf;
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(raw)
 }
@@ -29,7 +29,7 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
-/// Directory holding switchable org profiles (<name>.toml).
+/// Directory holding switchable org profiles (`<name>`.toml).
 pub fn profiles_dir() -> PathBuf {
     config_dir().join("profiles")
 }

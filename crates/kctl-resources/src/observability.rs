@@ -387,15 +387,15 @@ pub async fn fetch_metrics(
 /// Build a Cloud Logging filter for a target (+ optional severity floor / text).
 pub fn log_filter(target: &ObsTarget, severity: Option<&str>, text: Option<&str>) -> String {
     let mut f = target.resource_filter();
-    if let Some(sev) = severity {
-        if !sev.trim().is_empty() {
-            f.push_str(&format!(" AND severity>={}", sev.trim().to_uppercase()));
-        }
+    if let Some(sev) = severity
+        && !sev.trim().is_empty()
+    {
+        f.push_str(&format!(" AND severity>={}", sev.trim().to_uppercase()));
     }
-    if let Some(t) = text {
-        if !t.trim().is_empty() {
-            f.push_str(&format!(" AND \"{}\"", t.trim()));
-        }
+    if let Some(t) = text
+        && !t.trim().is_empty()
+    {
+        f.push_str(&format!(" AND \"{}\"", t.trim()));
     }
     f
 }

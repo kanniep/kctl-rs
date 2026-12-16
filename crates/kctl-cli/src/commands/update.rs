@@ -191,12 +191,12 @@ pub async fn write_cache(c: &VersionCache) {
 // ---- source resolution ------------------------------------------------------------------
 
 pub fn resolve_source(cfg: &Config, profile: Option<&Profile>) -> UpdateSource {
-    if let Some(url) = &cfg.artifact_registry.index_url {
-        if !url.trim().is_empty() {
-            return UpdateSource::Generic {
-                base_url: url.trim().trim_end_matches('/').to_string(),
-            };
-        }
+    if let Some(url) = &cfg.artifact_registry.index_url
+        && !url.trim().is_empty()
+    {
+        return UpdateSource::Generic {
+            base_url: url.trim().trim_end_matches('/').to_string(),
+        };
     }
     let dist = profile.map(|p| &p.distribution);
     let proj = dist
@@ -296,11 +296,10 @@ pub async fn fetch_manifest(
                 .iter()
                 .find(|a| a.name == "SHA256SUMS.txt")
                 .map(|a| a.url.clone())
+                && let Ok(text) = download_text(client, &sum_url, bearer).await
             {
-                if let Ok(text) = download_text(client, &sum_url, bearer).await {
-                    for a in &mut assets {
-                        a.sha256 = parse_sha256sums(&text, &a.name);
-                    }
+                for a in &mut assets {
+                    a.sha256 = parse_sha256sums(&text, &a.name);
                 }
             }
             Ok(ReleaseManifest {
@@ -368,25 +367,23 @@ pub async fn maybe_refresh_and_notice() {
         .as_ref()
         .map(|c| cache_is_stale(c, now_secs()))
         .unwrap_or(true);
-    if stale {
-        if let Ok(cfg) = load_config().await {
-            let profile = active_profile(&cfg).await.ok().flatten();
-            spawn_version_refresh(cfg, profile);
-        }
+    if stale && let Ok(cfg) = load_config().await {
+        let profile = active_profile(&cfg).await.ok().flatten();
+        spawn_version_refresh(cfg, profile);
     }
-    if let Some(c) = cache {
-        if version_newer(&c.latest_version, CURRENT_VERSION) {
-            use std::io::IsTerminal;
-            if std::io::stderr().is_terminal() {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "kctl {} available (current {CURRENT_VERSION}) — run: kctl update",
-                        c.latest_version
-                    )
-                    .dimmed()
-                );
-            }
+    if let Some(c) = cache
+        && version_newer(&c.latest_version, CURRENT_VERSION)
+    {
+        use std::io::IsTerminal;
+        if std::io::stderr().is_terminal() {
+            eprintln!(
+                "{}",
+                format!(
+                    "kctl {} available (current {CURRENT_VERSION}) — run: kctl update",
+                    c.latest_version
+                )
+                .dimmed()
+            );
         }
     }
 }

@@ -376,10 +376,10 @@ pub fn validate_mutation(m: &RunMutation) -> Result<(), String> {
             if min.is_some_and(|v| v < 0) || max.is_some_and(|v| v < 0) {
                 return Err("instance counts must be >= 0".into());
             }
-            if let (Some(lo), Some(hi)) = (min, max) {
-                if lo > hi {
-                    return Err(format!("min ({lo}) cannot exceed max ({hi})"));
-                }
+            if let (Some(lo), Some(hi)) = (min, max)
+                && lo > hi
+            {
+                return Err(format!("min ({lo}) cannot exceed max ({hi})"));
             }
             Ok(())
         }
@@ -602,29 +602,29 @@ pub fn plan(targets: &[RunResource], m: &RunMutation) -> Result<Vec<PlannedChang
                     continue;
                 }
                 let mut fields = Vec::new();
-                if let Some(lo) = min {
-                    if r.min_instances != Some(*lo) {
-                        fields.push(FieldDiff {
-                            field: "min_instances".into(),
-                            before: r
-                                .min_instances
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| "-".into()),
-                            after: lo.to_string(),
-                        });
-                    }
+                if let Some(lo) = min
+                    && r.min_instances != Some(*lo)
+                {
+                    fields.push(FieldDiff {
+                        field: "min_instances".into(),
+                        before: r
+                            .min_instances
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        after: lo.to_string(),
+                    });
                 }
-                if let Some(hi) = max {
-                    if r.max_instances != Some(*hi) {
-                        fields.push(FieldDiff {
-                            field: "max_instances".into(),
-                            before: r
-                                .max_instances
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| "-".into()),
-                            after: hi.to_string(),
-                        });
-                    }
+                if let Some(hi) = max
+                    && r.max_instances != Some(*hi)
+                {
+                    fields.push(FieldDiff {
+                        field: "max_instances".into(),
+                        before: r
+                            .max_instances
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        after: hi.to_string(),
+                    });
                 }
                 ("scale", fields)
             }
@@ -972,10 +972,10 @@ pub async fn apply(
     for r in &results {
         let status = r.get("status").and_then(Value::as_str).unwrap_or("ERROR");
         *counts.entry(status.to_lowercase()).or_insert(0) += 1;
-        if matches!(status, "SCALED" | "UPDATED" | "LABELED") {
-            if let Some(d) = r.get("duration_seconds").and_then(Value::as_f64) {
-                durations.push(d);
-            }
+        if matches!(status, "SCALED" | "UPDATED" | "LABELED")
+            && let Some(d) = r.get("duration_seconds").and_then(Value::as_f64)
+        {
+            durations.push(d);
         }
     }
     counts.insert("total".into(), results.len());

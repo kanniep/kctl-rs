@@ -167,16 +167,16 @@ pub fn redact_text(text: &str) -> String {
     let mut from = 0;
     while let Some(pos) = lower[from..].find("-----begin") {
         let s = from + pos;
-        if lower[s..].contains("private key-----") {
-            if let Some(ep) = lower[s..].find("-----end") {
-                let end = lower[s + ep..]
-                    .find('\n')
-                    .map(|p| s + ep + p)
-                    .unwrap_or(text.len());
-                spans.push((s, end));
-                from = end.max(s + 1);
-                continue;
-            }
+        if lower[s..].contains("private key-----")
+            && let Some(ep) = lower[s..].find("-----end")
+        {
+            let end = lower[s + ep..]
+                .find('\n')
+                .map(|p| s + ep + p)
+                .unwrap_or(text.len());
+            spans.push((s, end));
+            from = end.max(s + 1);
+            continue;
         }
         from = s + 10;
     }
@@ -185,11 +185,11 @@ pub fn redact_text(text: &str) -> String {
     spans.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (s, e) in spans {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+            continue;
         }
         merged.push((s, e));
     }

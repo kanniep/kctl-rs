@@ -4,6 +4,9 @@
 //! (CAI, Cloud Run, Cloud SQL, Redis, AlloyDB) land in Milestones 1-3.
 //! See docs/plan/03-resource-adapters.md.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod adapter;
 pub mod cai;
 pub mod cloudrun;

@@ -61,10 +61,10 @@ pub fn search_resources_stream_at<'a>(
     for t in &opts.asset_types {
         params.push(("assetTypes".into(), t.clone()));
     }
-    if let Some(q) = &opts.query {
-        if !q.trim().is_empty() {
-            params.push(("query".into(), q.clone()));
-        }
+    if let Some(q) = &opts.query
+        && !q.trim().is_empty()
+    {
+        params.push(("query".into(), q.clone()));
     }
     client.iter_pages_opts(
         &url,

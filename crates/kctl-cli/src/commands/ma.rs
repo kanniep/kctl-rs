@@ -477,17 +477,17 @@ fn render_report(report: &BatchMutationReport, json: bool) -> anyhow::Result<()>
         .map(|(k, v)| format!("{k}: {v}"))
         .collect();
     println!("{} — {}", report.service, counts.join(" | "));
-    if let Some(t) = &report.timing {
-        if t.completed_count > 0 {
-            println!(
-                "timing: {} completed | wall {:.1}s | min {:.1}s avg {:.1}s max {:.1}s",
-                t.completed_count,
-                t.total_wall_seconds,
-                t.min_seconds.unwrap_or(0.0),
-                t.avg_seconds.unwrap_or(0.0),
-                t.max_seconds.unwrap_or(0.0)
-            );
-        }
+    if let Some(t) = &report.timing
+        && t.completed_count > 0
+    {
+        println!(
+            "timing: {} completed | wall {:.1}s | min {:.1}s avg {:.1}s max {:.1}s",
+            t.completed_count,
+            t.total_wall_seconds,
+            t.min_seconds.unwrap_or(0.0),
+            t.avg_seconds.unwrap_or(0.0),
+            t.max_seconds.unwrap_or(0.0)
+        );
     }
     Ok(())
 }

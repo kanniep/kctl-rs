@@ -95,15 +95,15 @@ impl GcpApiError {
 pub fn normalize_error_message(status: u16, reason: Option<&str>, message: &str) -> String {
     let mut msg = message.to_string();
     let mut low = msg.to_lowercase();
-    if let Some(reason) = reason {
-        if !low.contains(&reason.to_lowercase()) {
-            msg = if msg.is_empty() {
-                reason.to_lowercase()
-            } else {
-                format!("{msg} ({})", reason.to_lowercase())
-            };
-            low = msg.to_lowercase();
-        }
+    if let Some(reason) = reason
+        && !low.contains(&reason.to_lowercase())
+    {
+        msg = if msg.is_empty() {
+            reason.to_lowercase()
+        } else {
+            format!("{msg} ({})", reason.to_lowercase())
+        };
+        low = msg.to_lowercase();
     }
     if status == 403 && !low.contains("does not have permission") {
         msg = if msg.is_empty() {

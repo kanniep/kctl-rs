@@ -11,7 +11,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/kanniep/kctl-rs"
 
@@ -89,6 +89,14 @@ criterion = { version = "0.5", features = ["async_tokio"] }
 
 [workspace.lints.cargo]
 unused_dependencies = "allow"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
 
 [profile.release]
 opt-level = "z"

@@ -15,11 +15,11 @@ use crate::error::CoreError;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "lowercase")]
 pub enum CaiScope {
-    /// organizations/<id>
+    /// organizations/`<id>`
     Organization(String),
-    /// folders/<id>
+    /// folders/`<id>`
     Folder(String),
-    /// projects/<id>
+    /// projects/`<id>`
     Project(String),
 }
 
@@ -43,7 +43,7 @@ pub enum NodeKind {
     Project,
 }
 
-/// Parent reference of a project (organizations/<id> or folders/<id>).
+/// Parent reference of a project (organizations/`<id>` or folders/`<id>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HierarchyParent {
     pub kind: NodeKind,
