@@ -3,7 +3,7 @@
 TUI-first (`k9s`-style) multi-scope GCP resource explorer and operations CLI written in Rust (Edition 2024).
 
 ## Source of Truth
-Read `docs/plan/00-README.md` through `05-roadmap-and-distribution.md` before implementing or changing architecture. Keep code and plan docs synchronized—never silently diverge.
+Read `docs/plan/00-README.md` through `07-investigation.md` before implementing or changing architecture. Keep code and plan docs synchronized—never silently diverge.
 
 ## Non-Negotiable Invariants
 
@@ -33,7 +33,7 @@ Read `docs/plan/00-README.md` through `05-roadmap-and-distribution.md` before im
    - Pagination is a lazy async Stream (`iter_pages`); progress/LRO events flow over `tokio::sync::mpsc`. GCP REST exposes no SSE/WebSocket for these APIs — never fake server-push; a future `kctl serve` daemon may expose SSE/WS (post-Phase-1).
 
 ## Key Crate Rules (2026 Ecosystem)
-- **`reqwest 0.13`**: `rustls` is default (feature is `rustls`, not `rustls-tls`). Explicitly enable `["rustls", "http2", "json", "query", "stream", "gzip", "hickory-dns"]` (`query` is opt-in in 0.13; `hickory-dns` replaces the getaddrinfo blocking threadpool). TLS roots: `tls_certs_only(webpki-root-certs)` — no blocking OS cert-store reads. If switching to `rustls-no-provider` + `ring` for pure-Rust `musl` builds, install the `ring` crypto provider once at startup before building any client.
+- **`reqwest 0.13`**: this repo uses `rustls-no-provider` + the **ring** crypto provider (pure-Rust-friendly static `musl` builds; avoids aws-lc-rs/cmake). Features: `["rustls-no-provider", "http2", "json", "query", "stream", "gzip", "hickory-dns"]` (`query` is opt-in in 0.13; `hickory-dns` replaces the getaddrinfo blocking threadpool). The `ring` provider is installed once via `kctl_gcp::ensure_crypto_provider()` before any client is built (called in `GcpClient::new` and `plain_https_client`). TLS roots: `tls_certs_only(webpki-root-certs)` — no blocking OS cert-store reads. (The aws-lc `rustls` feature is the upstream default but is intentionally not used here.)
 - **`ratatui 0.30` + `crossterm 0.29` (`event-stream`)**: Use `ratatui::run()` + panic restoration hook; use `Line` for `Block::title()` (`widgets::block::Title` was removed in 0.30); pair with `tui-input 0.15`, `ratatui-textarea 0.9`, `tui-tree-widget 0.24`, and `tui-scrollview 0.6` (do not use unmaintained `tui-textarea 0.7`).
 
 ## Quality Gates

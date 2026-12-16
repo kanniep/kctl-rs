@@ -198,22 +198,39 @@ pub async fn investigate(
     let start_s = start.to_string();
     let end_s = now.to_string();
 
-    let alerts = list_alerts(client, &bases.monitoring, &target.project, Some("OPEN"), 50)
-        .await
+    let period = range_period(range);
+    let filter = min_latency_ms
+        .map(|ms| format!("latency:{}ms", ms))
         .unwrap_or_default();
 
+    // Alerts, Error Reporting, and traces are independent — fetch concurrently
+    // on the single event loop (no threads). The log fallback depends on the ER
+    // result, so it runs after the join only when ER yielded no groups.
+    let (alerts_res, er_res, traces_res) = tokio::join!(
+        list_alerts(client, &bases.monitoring, &target.project, Some("OPEN"), 50),
+        list_group_stats(
+            client,
+            &bases.errorreporting,
+            &target.project,
+            service_name,
+            &period,
+            20
+        ),
+        list_traces(
+            client,
+            &bases.trace,
+            &target.project,
+            &filter,
+            &start_s,
+            &end_s,
+            20
+        ),
+    );
+
+    let alerts = alerts_res.unwrap_or_default();
     let mut error_groups: Vec<TriageGroup> = Vec::new();
     let mut error_reporting_available = false;
-    if let Ok(groups) = list_group_stats(
-        client,
-        &bases.errorreporting,
-        &target.project,
-        service_name,
-        &range_period(range),
-        20,
-    )
-    .await
-    {
+    if let Ok(groups) = er_res {
         if !groups.is_empty() {
             error_reporting_available = true;
             error_groups = groups.iter().map(triage_from_er).collect();
@@ -226,26 +243,9 @@ pub async fn investigate(
         error_groups = group_error_logs(&logs);
     }
 
-    let filter = min_latency_ms
-        .map(|ms| format!("latency:{}ms", ms))
-        .unwrap_or_default();
-    let mut tracing_available = false;
-    let traces = match list_traces(
-        client,
-        &bases.trace,
-        &target.project,
-        &filter,
-        &start_s,
-        &end_s,
-        20,
-    )
-    .await
-    {
-        Ok(t) => {
-            tracing_available = true;
-            t
-        }
-        Err(_) => vec![],
+    let (tracing_available, traces) = match traces_res {
+        Ok(t) => (true, t),
+        Err(_) => (false, vec![]),
     };
 
     Ok(Investigation {
