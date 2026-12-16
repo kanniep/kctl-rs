@@ -1,6 +1,8 @@
 //! Key handling: pure state transitions plus Action side effects for the loop.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
 use tui_input::backend::crossterm::EventHandler;
 
 use crate::app::{Action, App, Focus, FormKind, InputMode, Modal, ViewKind, parse_command};
@@ -10,8 +12,31 @@ use kctl_resources::maintenance::MaMutation;
 pub fn handle(app: &mut App, event: Event) -> Action {
     match event {
         Event::Key(key) if key.kind != KeyEventKind::Release => handle_key(app, key),
+        Event::Mouse(mouse) => handle_mouse(app, mouse),
         _ => Action::Nothing,
     }
+}
+
+/// Mouse wheel scrolls the explain modal, the ops drawer, or the focused pane.
+fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
+    let delta = match mouse.kind {
+        MouseEventKind::ScrollUp => -3,
+        MouseEventKind::ScrollDown => 3,
+        _ => return Action::Nothing,
+    };
+    if matches!(app.modal, Modal::Explain(_)) {
+        app.explain_scroll(delta);
+        return Action::Nothing;
+    }
+    if !matches!(app.modal, Modal::None) {
+        return Action::Nothing;
+    }
+    if app.drawer_open {
+        app.drawer_scroll = (app.drawer_scroll as i32 + delta).max(0) as u16;
+        return Action::Nothing;
+    }
+    nav(app, delta);
+    Action::Nothing
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
@@ -592,6 +617,20 @@ mod tests {
             press(&mut app, KeyCode::Enter),
             Action::SwitchView(ViewKind::Sql)
         ));
+    }
+
+    #[test]
+    fn mouse_wheel_navigates_table() {
+        let mut app = cai_app();
+        app.table_state.select(Some(0));
+        let down = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        handle(&mut app, down);
+        assert!(app.table_state.selected().unwrap() > 0);
     }
 
     #[test]

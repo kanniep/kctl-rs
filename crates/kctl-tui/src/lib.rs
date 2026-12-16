@@ -112,9 +112,11 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         }
     });
     let mut terminal = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
     // Always restore the terminal, even on panic.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
         ratatui::restore();
         hook(info);
     }));
@@ -129,6 +131,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         &mut cancel,
     )
     .await;
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     ratatui::restore();
     result
 }
