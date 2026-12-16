@@ -12,6 +12,7 @@ use tui_tree_widget::Tree;
 use crate::app::{
     App, Focus, FormKind, InputMode, Modal, Row as DataRow, SPINNER, ViewKind, short_type,
 };
+use crate::theme::Palette;
 use kctl_resources::ChangeDisposition;
 use kctl_resources::NatSummary;
 
@@ -56,7 +57,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
     render_hints(f, rows[3], app);
     match &app.modal {
         Modal::None => {}
-        Modal::Form { kind, input, hint } => render_form(f, area, *kind, input.value(), hint),
+        Modal::Form { kind, input, hint } => {
+            render_form(f, area, *kind, input.value(), hint, &app.theme)
+        }
         Modal::Diff {
             plan,
             need_typed_confirm,
@@ -71,12 +74,13 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 *need_typed_confirm,
                 confirm.value(),
                 targets.len(),
+                &app.theme,
             );
         }
-        Modal::NatAudit { summary } => render_nat(f, area, summary),
-        Modal::Monitor(state) => render_monitor(f, area, state),
-        Modal::Investigate(state) => render_investigate(f, area, state),
-        Modal::Explain(state) => render_explain(f, area, state),
+        Modal::NatAudit { summary } => render_nat(f, area, summary, &app.theme),
+        Modal::Monitor(state) => render_monitor(f, area, state, &app.theme),
+        Modal::Investigate(state) => render_investigate(f, area, state, &app.theme),
+        Modal::Explain(state) => render_explain(f, area, state, &app.theme),
     }
     if app.help_open {
         render_help(f, area);
@@ -88,8 +92,8 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(
             " kctl ",
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(app.theme.selection_fg)
+                .bg(app.theme.info)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
@@ -104,12 +108,12 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
     if app.loading {
         spans.push(Span::styled(
             format!("{} {} ", SPINNER[app.spinner], app.status),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(app.theme.warn),
         ));
     } else {
         spans.push(Span::styled(
             format!("{} ", app.status),
-            Style::default().fg(Color::Green),
+            Style::default().fg(app.theme.ok),
         ));
     }
     spans.push(Span::styled(
@@ -119,16 +123,16 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
             app.rows.len(),
             app.selected.len()
         ),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(app.theme.dim),
     ));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_tree(f: &mut Frame, area: Rect, app: &mut App) {
     let border = if app.focus == Focus::Tree {
-        Color::Cyan
+        app.theme.border_focused
     } else {
-        Color::DarkGray
+        app.theme.dim
     };
     let block = Block::bordered()
         .border_style(Style::default().fg(border))
@@ -151,9 +155,9 @@ fn render_tree(f: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
     let border = if app.focus == Focus::Table {
-        Color::Cyan
+        app.theme.border_focused
     } else {
-        Color::DarkGray
+        app.theme.dim
     };
     let filter = if app.filter_text.is_empty() {
         "-".to_string()
@@ -235,9 +239,9 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
             if let Some(run) = row.run() {
                 let status = run.status_display();
                 let color = if status == "RECONCILING" {
-                    Color::Yellow
+                    app.theme.warn
                 } else {
-                    Color::Green
+                    app.theme.ok
                 };
                 Row::new([
                     Cell::from(marker),
@@ -252,10 +256,10 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
                 ])
             } else if let Some(ma) = row.ma() {
                 let color = match ma.status.as_str() {
-                    "UPDATE_AVAILABLE" => Color::Yellow,
-                    "NO_WINDOW" => Color::Red,
-                    "SCHEDULED" => Color::Cyan,
-                    _ => Color::Green,
+                    "UPDATE_AVAILABLE" => app.theme.warn,
+                    "NO_WINDOW" => app.theme.error,
+                    "SCHEDULED" => app.theme.info,
+                    _ => app.theme.ok,
                 };
                 Row::new([
                     Cell::from(marker),
@@ -302,7 +306,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_inspector(f: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::bordered()
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(app.theme.border))
         .title(Line::from(format!(" {} [Esc close] ", app.inspector_title)).bold());
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -322,11 +326,11 @@ fn render_drawer(f: &mut Frame, area: Rect, app: &App) {
         for op in &app.ops {
             let status = op.status.as_deref().unwrap_or(&op.phase);
             let color = if op.error.is_some() || status == "ERROR" {
-                Color::Red
+                app.theme.error
             } else if op.status.is_some() {
-                Color::Green
+                app.theme.ok
             } else {
-                Color::Yellow
+                app.theme.warn
             };
             let mut text = format!(
                 " {} — {} ({:.1}s)",
@@ -361,11 +365,11 @@ fn render_input(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(
             prompt,
             Style::default()
-                .fg(Color::Yellow)
+                .fg(app.theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(app.input.value().to_string()),
-        Span::styled("█", Style::default().fg(Color::DarkGray)),
+        Span::styled("█", Style::default().fg(app.theme.dim)),
     ]);
     f.render_widget(Paragraph::new(line), area);
 }
@@ -392,7 +396,9 @@ fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
         .map(|(i, s)| {
             let selected = i == app.suggestion_sel;
             let base = if selected {
-                Style::default().fg(Color::Black).bg(Color::Yellow)
+                Style::default()
+                    .fg(app.theme.selection_fg)
+                    .bg(app.theme.selection_bg)
             } else {
                 Style::default()
             };
@@ -406,7 +412,7 @@ fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
                     if selected {
                         base
                     } else {
-                        Style::default().fg(Color::DarkGray)
+                        Style::default().fg(app.theme.dim)
                     },
                 ),
             ]))
@@ -414,7 +420,7 @@ fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
         .collect();
     let list = List::new(items).block(
         Block::bordered()
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_style(Style::default().fg(app.theme.accent))
             .title(Line::from(" Tab complete | Up/Down select | Enter run ").bold()),
     );
     f.render_widget(list, rect);
@@ -447,7 +453,14 @@ fn popup(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
     h[1]
 }
 
-fn render_form(f: &mut Frame, area: Rect, kind: FormKind, value: &str, hint: &str) {
+fn render_form(
+    f: &mut Frame,
+    area: Rect,
+    kind: FormKind,
+    value: &str,
+    hint: &str,
+    theme: &Palette,
+) {
     let title = match kind {
         FormKind::Window => " Set maintenance window ",
         FormKind::Reschedule => " Reschedule maintenance ",
@@ -463,18 +476,18 @@ fn render_form(f: &mut Frame, area: Rect, kind: FormKind, value: &str, hint: &st
             Span::styled(
                 "> ",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(value.to_string()),
-            Span::styled("█", Style::default().fg(Color::DarkGray)),
+            Span::styled("█", Style::default().fg(theme.dim)),
         ]),
         Line::from(""),
         Line::from("Enter: preview dry-run diff   Esc: cancel").dim(),
     ];
     let p = Paragraph::new(lines).block(
         Block::bordered()
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(Style::default().fg(theme.border))
             .title(Line::from(title).bold()),
     );
     f.render_widget(p, rect);
@@ -487,6 +500,7 @@ fn render_diff(
     need_typed_confirm: bool,
     confirm_value: &str,
     target_count: usize,
+    theme: &Palette,
 ) {
     let rect = popup(area, 86, 72);
     f.render_widget(Clear, rect);
@@ -508,9 +522,9 @@ fn render_diff(
     ];
     for p in plan.iter().take(18) {
         let (label, color) = match &p.disposition {
-            ChangeDisposition::WillChange => ("CHANGE", Color::Green),
-            ChangeDisposition::Unchanged => ("SAME  ", Color::DarkGray),
-            ChangeDisposition::NotApplicable { .. } => ("SKIP  ", Color::Yellow),
+            ChangeDisposition::WillChange => ("CHANGE", theme.ok),
+            ChangeDisposition::Unchanged => ("SAME  ", theme.dim),
+            ChangeDisposition::NotApplicable { .. } => ("SKIP  ", theme.warn),
         };
         if p.fields.is_empty() {
             lines.push(Line::from(vec![
@@ -538,12 +552,14 @@ fn render_diff(
     if need_typed_confirm {
         lines.push(Line::from(Span::styled(
             " ⚠ multi-project pro-mode mutation — type apply to confirm:",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.error)
+                .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(vec![
             Span::raw(" > "),
             Span::raw(confirm_value.to_string()),
-            Span::styled("█", Style::default().fg(Color::DarkGray)),
+            Span::styled("█", Style::default().fg(theme.dim)),
         ]));
     } else {
         lines.push(Line::from(" Enter: APPLY   Esc: cancel").bold());
@@ -551,7 +567,7 @@ fn render_diff(
     let p = Paragraph::new(lines)
         .block(
             Block::bordered()
-                .border_style(Style::default().fg(Color::Yellow))
+                .border_style(Style::default().fg(theme.accent))
                 .title(Line::from(" Dry-run diff preview ").bold()),
         )
         .wrap(Wrap { trim: false });
@@ -568,7 +584,7 @@ fn render_help(f: &mut Frame, area: Rect) {
     f.render_widget(p, rect);
 }
 
-fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary) {
+fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary, theme: &Palette) {
     let rect = popup(area, 82, 66);
     f.render_widget(Clear, rect);
     let mut lines: Vec<Line> = vec![
@@ -608,20 +624,20 @@ fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary) {
     let p = Paragraph::new(lines)
         .block(
             Block::bordered()
-                .border_style(Style::default().fg(Color::Cyan))
+                .border_style(Style::default().fg(theme.border))
                 .title(Line::from(" NAT port capacity audit ").bold()),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(p, rect);
 }
 
-fn sev_color(sev: &str) -> Color {
+fn sev_color(theme: &Palette, sev: &str) -> Color {
     match sev {
-        "ERROR" | "CRITICAL" | "ALERT" | "EMERGENCY" => Color::Red,
-        "WARNING" => Color::Yellow,
-        "INFO" | "NOTICE" => Color::Green,
-        "DEBUG" => Color::DarkGray,
-        _ => Color::Gray,
+        "ERROR" | "CRITICAL" | "ALERT" | "EMERGENCY" => theme.error,
+        "WARNING" => theme.warn,
+        "INFO" | "NOTICE" => theme.ok,
+        "DEBUG" => theme.dim,
+        _ => theme.fg,
     }
 }
 
@@ -638,6 +654,7 @@ fn render_metric_chart(
     area: Rect,
     s: &kctl_resources::observability::MetricSeries,
     selected: bool,
+    theme: &Palette,
 ) {
     let data: Vec<(f64, f64)> = s.points.iter().map(|p| (p.time, p.value)).collect();
     let (xmin, xmax) = match (data.first(), data.last()) {
@@ -657,9 +674,9 @@ fn render_metric_chart(
         ymax = ymin + 1.0;
     }
     let border = if selected {
-        Color::Cyan
+        theme.border_focused
     } else {
-        Color::DarkGray
+        theme.dim
     };
     let title = format!(
         " {}: {}{} ",
@@ -670,7 +687,7 @@ fn render_metric_chart(
     let ds = ratatui::widgets::Dataset::default()
         .marker(ratatui::symbols::Marker::Braille)
         .graph_type(ratatui::widgets::GraphType::Line)
-        .style(Style::default().fg(Color::Cyan))
+        .style(Style::default().fg(theme.accent))
         .data(&data);
     let chart = ratatui::widgets::Chart::new(vec![ds])
         .block(
@@ -690,7 +707,7 @@ fn render_metric_chart(
     f.render_widget(chart, area);
 }
 
-fn render_explain(f: &mut Frame, area: Rect, state: &crate::app::ExplainState) {
+fn render_explain(f: &mut Frame, area: Rect, state: &crate::app::ExplainState, theme: &Palette) {
     let rect = popup(area, 86, 82);
     f.render_widget(Clear, rect);
     let title = format!(
@@ -698,7 +715,7 @@ fn render_explain(f: &mut Frame, area: Rect, state: &crate::app::ExplainState) {
         state.title
     );
     let block = Block::bordered()
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(theme.border))
         .title(Line::from(title).bold());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
@@ -730,9 +747,9 @@ fn render_explain(f: &mut Frame, area: Rect, state: &crate::app::ExplainState) {
     }
     for fnd in &state.findings {
         let (label, color) = match fnd.severity {
-            kctl_resources::explain::Severity::Critical => ("CRITICAL", Color::Red),
-            kctl_resources::explain::Severity::Warning => ("WARNING", Color::Yellow),
-            kctl_resources::explain::Severity::Info => ("INFO", Color::Cyan),
+            kctl_resources::explain::Severity::Critical => ("CRITICAL", theme.error),
+            kctl_resources::explain::Severity::Warning => ("WARNING", theme.warn),
+            kctl_resources::explain::Severity::Info => ("INFO", theme.info),
         };
         lines.push(Line::from(vec![
             Span::styled(
@@ -747,7 +764,7 @@ fn render_explain(f: &mut Frame, area: Rect, state: &crate::app::ExplainState) {
         lines.push(Line::from(format!("          {}", fnd.detail)).dim());
         lines.push(Line::from(Span::styled(
             format!("          → {}", fnd.recommendation),
-            Style::default().fg(Color::Green),
+            Style::default().fg(theme.ok),
         )));
         lines.push(Line::from(""));
     }
@@ -757,7 +774,7 @@ fn render_explain(f: &mut Frame, area: Rect, state: &crate::app::ExplainState) {
     f.render_widget(p, parts[1]);
 }
 
-fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState) {
+fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState, theme: &Palette) {
     let rect = popup(area, 94, 90);
     f.render_widget(Clear, rect);
     let title = format!(
@@ -766,7 +783,7 @@ fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState) {
         state.range.label()
     );
     let block = Block::bordered()
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(theme.border))
         .title(Line::from(title).bold());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
@@ -810,6 +827,7 @@ fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState) {
                         col_areas[ci],
                         &state.metrics[idx],
                         idx == state.metric_sel,
+                        theme,
                     );
                 }
             }
@@ -820,13 +838,10 @@ fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState) {
                 .iter()
                 .map(|e| {
                     Line::from(vec![
-                        Span::styled(
-                            format!("{} ", e.timestamp),
-                            Style::default().fg(Color::DarkGray),
-                        ),
+                        Span::styled(format!("{} ", e.timestamp), Style::default().fg(theme.dim)),
                         Span::styled(
                             format!("{:9} ", e.severity),
-                            Style::default().fg(sev_color(&e.severity)),
+                            Style::default().fg(sev_color(theme, &e.severity)),
                         ),
                         Span::raw(
                             kctl_core::redact::redact_text(&e.message)
@@ -858,15 +873,12 @@ fn inv_trend_spark(trend: &[i64]) -> String {
         .collect()
 }
 
-fn inv_log_line(e: &kctl_gcp::logging::LogEntry) -> Line<'static> {
+fn inv_log_line(theme: &Palette, e: &kctl_gcp::logging::LogEntry) -> Line<'static> {
     Line::from(vec![
-        Span::styled(
-            format!("{} ", e.timestamp),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(format!("{} ", e.timestamp), Style::default().fg(theme.dim)),
         Span::styled(
             format!("{:9} ", e.severity),
-            Style::default().fg(sev_color(&e.severity)),
+            Style::default().fg(sev_color(theme, &e.severity)),
         ),
         Span::raw(
             kctl_core::redact::redact_text(&e.message)
@@ -895,6 +907,7 @@ fn render_investigate_drill(
     area: Rect,
     drill: &crate::app::InvestigateDrill,
     scroll: u16,
+    theme: &Palette,
 ) {
     let lines: Vec<Line> = match drill {
         crate::app::InvestigateDrill::Trace { detail, logs } => {
@@ -911,7 +924,7 @@ fn render_investigate_drill(
                 let dur = (s.end - s.start) * 1000.0;
                 let status = s.status_code.as_deref().unwrap_or("");
                 let bad = status.starts_with('5') || status.starts_with('4');
-                let color = if bad { Color::Red } else { Color::Gray };
+                let color = if bad { theme.error } else { theme.fg };
                 lines.push(Line::from(Span::styled(
                     format!(
                         "{}{}  {:.0}ms {}",
@@ -932,7 +945,7 @@ fn render_investigate_drill(
                 .bold(),
             );
             for e in logs {
-                lines.push(inv_log_line(e));
+                lines.push(inv_log_line(theme, e));
             }
             lines
         }
@@ -942,7 +955,7 @@ fn render_investigate_drill(
                 Line::from(""),
             ];
             for e in logs {
-                lines.push(inv_log_line(e));
+                lines.push(inv_log_line(theme, e));
             }
             lines
         }
@@ -954,7 +967,12 @@ fn render_investigate_drill(
     f.render_widget(p, area);
 }
 
-fn render_investigate(f: &mut Frame, area: Rect, state: &crate::app::InvestigateState) {
+fn render_investigate(
+    f: &mut Frame,
+    area: Rect,
+    state: &crate::app::InvestigateState,
+    theme: &Palette,
+) {
     let rect = popup(area, 94, 90);
     f.render_widget(Clear, rect);
     let title = format!(
@@ -963,12 +981,12 @@ fn render_investigate(f: &mut Frame, area: Rect, state: &crate::app::Investigate
         state.range.label()
     );
     let block = Block::bordered()
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(theme.border))
         .title(Line::from(title).bold());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     if let Some(drill) = &state.drill {
-        render_investigate_drill(f, inner, drill, state.drill_scroll);
+        render_investigate_drill(f, inner, drill, state.drill_scroll, theme);
         return;
     }
     let parts = Layout::vertical([
@@ -1024,7 +1042,7 @@ fn render_investigate(f: &mut Frame, area: Rect, state: &crate::app::Investigate
                     };
                     Row::new([
                         Cell::from((i + 1).to_string()),
-                        Cell::from(g.count.to_string()).fg(Color::Red),
+                        Cell::from(g.count.to_string()).fg(theme.error),
                         Cell::from(inv_trend_spark(&g.trend)),
                         Cell::from(g.services.join(",")),
                         Cell::from(src),
@@ -1054,7 +1072,7 @@ fn render_investigate(f: &mut Frame, area: Rect, state: &crate::app::Investigate
                 .iter()
                 .map(|a| {
                     Row::new([
-                        Cell::from(a.state.clone()).fg(Color::Red),
+                        Cell::from(a.state.clone()).fg(theme.error),
                         Cell::from(a.policy_name.clone()),
                         Cell::from(a.condition_name.clone()),
                         Cell::from(a.start_time.clone()),
@@ -1081,7 +1099,7 @@ fn render_investigate(f: &mut Frame, area: Rect, state: &crate::app::Investigate
                 .iter()
                 .map(|tr| {
                     Row::new([
-                        Cell::from(format!("{:.0}", tr.latency_ms)).fg(Color::Yellow),
+                        Cell::from(format!("{:.0}", tr.latency_ms)).fg(theme.warn),
                         Cell::from(tr.root_name.clone()),
                         Cell::from(tr.span_count.to_string()),
                         Cell::from(tr.trace_id.clone()),
