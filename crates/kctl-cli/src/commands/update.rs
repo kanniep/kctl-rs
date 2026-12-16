@@ -76,6 +76,7 @@ pub fn platform_asset_name() -> Result<String, String> {
         ("linux", "aarch64") => "linux-arm64",
         ("macos", "aarch64") => "darwin-arm64",
         ("macos", "x86_64") => "darwin-amd64",
+        ("windows", "x86_64") => "windows-amd64",
         (os, arch) => return Err(format!("unsupported platform {os}/{arch}")),
     };
     Ok(format!("kctl-{suffix}.tar.gz"))
@@ -503,6 +504,14 @@ mod tests {
         assert!(name.starts_with("kctl-") && name.ends_with(".tar.gz"));
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert_eq!(name, "kctl-linux-amd64.tar.gz");
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(name, "kctl-linux-arm64.tar.gz");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(name, "kctl-darwin-arm64.tar.gz");
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(name, "kctl-darwin-amd64.tar.gz");
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert_eq!(name, "kctl-windows-amd64.tar.gz");
     }
 
     #[test]
