@@ -590,6 +590,50 @@ mod tests {
         .await;
         assert!(evs.iter().any(|e| matches!(e, AppEvent::InvestigateDrillData { generation: 6, drill: InvestigateDrill::GroupLogs { name, .. } } if name == "boom")));
 
+        // --- spawn_load: CRM project resolve + run wildcard lists -> ScopeResolved + DiscoveryDone ---
+        Mock::given(method("GET"))
+            .and(path("/v3/projects/app-pro"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "projectId": "app-pro", "name": "projects/123", "displayName": "App Pro",
+                "state": "ACTIVE", "labels": {}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/run/projects/app-pro/locations/-/services"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"services": [{
+                    "name": "projects/app-pro/locations/asia-southeast1/services/api",
+                    "template": {"scaling": {"minInstanceCount": 1}}
+                }]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/run/projects/app-pro/locations/-/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"jobs": []})))
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = mpsc::channel(64);
+        let spec = ScopeSpec {
+            projects: vec!["app-pro".into()],
+            ..Default::default()
+        };
+        spawn_load(
+            client.clone(),
+            spec,
+            BTreeMap::new(),
+            ViewKind::Run,
+            8,
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| matches!(e, AppEvent::DiscoveryDone { .. })).await;
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::ScopeResolved { generation: 8, tree } if tree.projects.len() == 1)));
+        assert!(evs.iter().any(
+            |e| matches!(e, AppEvent::DiscoveryDone { generation: 8, rows, .. } if rows.len() == 1)
+        ));
+
         // --- cancellation: a cancelled token yields no terminal event ---
         let (tx, mut rx) = mpsc::channel(64);
         let cancelled = CancellationToken::new();
