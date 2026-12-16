@@ -66,12 +66,14 @@ jobs:
       - name: Install musl tools (x86_64)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install cross
+        if: matrix.use_cross
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        with:
+          tool: cross
       - name: Build (cross)
         if: matrix.use_cross
-        uses: cross-rs/cross@88f49ff79e777bef6d3564531636ee4d3cc2f8d2 # v0.2.5
-        with:
-          command: build
-          args: --release --locked --target ${{ matrix.target }}
+        run: cross build --release --locked --target ${{ matrix.target }}
       - name: Build (cargo)
         if: ${{ !matrix.use_cross }}
         run: cargo build --release --locked --target ${{ matrix.target }}
