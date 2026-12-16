@@ -38,12 +38,12 @@ jobs:
             use_cross: true
             bin: kctl
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             artifact: kctl-darwin-arm64
             use_cross: false
             bin: kctl
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             artifact: kctl-darwin-amd64
             use_cross: false
             bin: kctl
