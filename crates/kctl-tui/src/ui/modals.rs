@@ -1,0 +1,252 @@
+//! Action modals: mutation form, dry-run diff, NAT audit, explain.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+
+use super::popup;
+use crate::app::{FormKind, SPINNER};
+use crate::theme::Palette;
+use kctl_resources::{ChangeDisposition, NatSummary};
+
+pub(super) fn render_form(
+    f: &mut Frame,
+    area: Rect,
+    kind: FormKind,
+    value: &str,
+    hint: &str,
+    theme: &Palette,
+) {
+    let title = match kind {
+        FormKind::Window => " Set maintenance window ",
+        FormKind::Reschedule => " Reschedule maintenance ",
+        FormKind::Deny => " Deny maintenance period ",
+        FormKind::Scale => " Scale instances ",
+    };
+    let rect = popup(area, 70, 22);
+    f.render_widget(Clear, rect);
+    let lines = vec![
+        Line::from(hint.to_string()).dim(),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "> ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(value.to_string()),
+            Span::styled("█", Style::default().fg(theme.dim)),
+        ]),
+        Line::from(""),
+        Line::from("Enter: preview dry-run diff   Esc: cancel").dim(),
+    ];
+    let p = Paragraph::new(lines).block(
+        Block::bordered()
+            .border_style(Style::default().fg(theme.border))
+            .title(Line::from(title).bold()),
+    );
+    f.render_widget(p, rect);
+}
+
+pub(super) fn render_diff(
+    f: &mut Frame,
+    area: Rect,
+    plan: &[kctl_resources::PlannedChange],
+    need_typed_confirm: bool,
+    confirm_value: &str,
+    target_count: usize,
+    theme: &Palette,
+) {
+    let rect = popup(area, 86, 72);
+    f.render_widget(Clear, rect);
+    let will_change = plan
+        .iter()
+        .filter(|p| matches!(p.disposition, ChangeDisposition::WillChange))
+        .count();
+    let unchanged = plan
+        .iter()
+        .filter(|p| matches!(p.disposition, ChangeDisposition::Unchanged))
+        .count();
+    let skipped = plan.len().saturating_sub(will_change + unchanged);
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!(
+            " {target_count} targets — {will_change} will change | {unchanged} unchanged | {skipped} skipped"
+        ))
+        .bold(),
+        Line::from(""),
+    ];
+    for p in plan.iter().take(18) {
+        let (label, color) = match &p.disposition {
+            ChangeDisposition::WillChange => ("CHANGE", theme.ok),
+            ChangeDisposition::Unchanged => ("SAME  ", theme.dim),
+            ChangeDisposition::NotApplicable { .. } => ("SKIP  ", theme.warn),
+        };
+        if p.fields.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {label} "), Style::default().fg(color)),
+                Span::raw(p.resource_id.display_key()),
+            ]));
+        }
+        for fld in &p.fields {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {label} "), Style::default().fg(color)),
+                Span::raw(format!(
+                    "{}  {}: {} -> {}",
+                    p.resource_id.display_key(),
+                    fld.field,
+                    fld.before,
+                    fld.after
+                )),
+            ]));
+        }
+    }
+    if plan.len() > 18 {
+        lines.push(Line::from(format!(" … {} more", plan.len() - 18)).dim());
+    }
+    lines.push(Line::from(""));
+    if need_typed_confirm {
+        lines.push(Line::from(Span::styled(
+            " ⚠ multi-project pro-mode mutation — type apply to confirm:",
+            Style::default()
+                .fg(theme.error)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(vec![
+            Span::raw(" > "),
+            Span::raw(confirm_value.to_string()),
+            Span::styled("█", Style::default().fg(theme.dim)),
+        ]));
+    } else {
+        lines.push(Line::from(" Enter: APPLY   Esc: cancel").bold());
+    }
+    let p = Paragraph::new(lines)
+        .block(
+            Block::bordered()
+                .border_style(Style::default().fg(theme.accent))
+                .title(Line::from(" Dry-run diff preview ").bold()),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, rect);
+}
+
+pub(super) fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary, theme: &Palette) {
+    let rect = popup(area, 82, 66);
+    f.render_widget(Clear, rect);
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!(
+            " {} — {} services/jobs | {} total instances (production)",
+            s.scope, s.services_and_jobs, s.total_instances
+        ))
+        .bold(),
+        Line::from(""),
+        Line::from(format!(
+            " AS-IS  ({} ports/inst): {} ports — {}% of 1 NAT IP, {} instances remaining",
+            s.as_is.ports_per_instance,
+            s.as_is.total_ports,
+            s.as_is.nat_ip_capacity_pct,
+            s.as_is.remaining_instances_per_nat_ip
+        )),
+        Line::from(format!(
+            " TO-BE  ({} ports/inst): {} ports — {}% of 1 NAT IP, {} instances remaining",
+            s.to_be.ports_per_instance,
+            s.to_be.total_ports,
+            s.to_be.nat_ip_capacity_pct,
+            s.to_be.remaining_instances_per_nat_ip
+        )),
+        Line::from(""),
+    ];
+    for i in s.items.iter().take(12) {
+        lines.push(Line::from(format!(
+            " {:<20} {:<8} {:<26} {}",
+            i.project, i.kind, i.name, i.instances
+        )));
+    }
+    if s.items.len() > 12 {
+        lines.push(Line::from(format!(" … {} more", s.items.len() - 12)).dim());
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(" Esc / n: close").dim());
+    let p = Paragraph::new(lines)
+        .block(
+            Block::bordered()
+                .border_style(Style::default().fg(theme.border))
+                .title(Line::from(" NAT port capacity audit ").bold()),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, rect);
+}
+
+pub(super) fn render_explain(
+    f: &mut Frame,
+    area: Rect,
+    state: &crate::app::ExplainState,
+    theme: &Palette,
+) {
+    let rect = popup(area, 86, 82);
+    f.render_widget(Clear, rect);
+    let title = format!(
+        " Explain: {} — [r] refresh  [j/k] scroll  [Esc] close ",
+        state.title
+    );
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title(Line::from(title).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(inner);
+    let (crit, warn, info) =
+        state
+            .findings
+            .iter()
+            .fold((0, 0, 0), |(c, w, i), fnd| match fnd.severity {
+                kctl_resources::explain::Severity::Critical => (c + 1, w, i),
+                kctl_resources::explain::Severity::Warning => (c, w + 1, i),
+                kctl_resources::explain::Severity::Info => (c, w, i + 1),
+            });
+    let status = if state.loading {
+        format!(" {} gathering logs + alerts…", SPINNER[0])
+    } else {
+        format!(
+            " {} findings — {} critical / {} warning / {} info",
+            state.findings.len(),
+            crit,
+            warn,
+            info
+        )
+    };
+    f.render_widget(Paragraph::new(Line::from(status).dim()), parts[0]);
+    let mut lines: Vec<Line> = Vec::new();
+    if state.findings.is_empty() {
+        lines.push(Line::from("no findings — resource looks healthy").dim());
+    }
+    for fnd in &state.findings {
+        let (label, color) = match fnd.severity {
+            kctl_resources::explain::Severity::Critical => ("CRITICAL", theme.error),
+            kctl_resources::explain::Severity::Warning => ("WARNING", theme.warn),
+            kctl_resources::explain::Severity::Info => ("INFO", theme.info),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {label:8} "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                fnd.title.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(format!("          {}", fnd.detail)).dim());
+        lines.push(Line::from(Span::styled(
+            format!("          → {}", fnd.recommendation),
+            Style::default().fg(theme.ok),
+        )));
+        lines.push(Line::from(""));
+    }
+    let p = Paragraph::new(lines)
+        .scroll((state.scroll, 0))
+        .wrap(Wrap { trim: true });
+    f.render_widget(p, parts[1]);
+}
