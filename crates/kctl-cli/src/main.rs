@@ -54,6 +54,9 @@ enum Command {
         /// Initial view: cai | run | sql | redis | alloydb.
         #[arg(long, value_name = "VIEW")]
         view: Option<String>,
+        /// Render one headless frame and exit (no TTY required; demos/CI).
+        #[arg(long)]
+        snapshot: bool,
         #[command(flatten)]
         scope: kctl_core::scope::ScopeArgs,
     },
@@ -142,6 +145,7 @@ async fn launch_tui(
     view: Option<String>,
     scope: &kctl_core::scope::ScopeArgs,
     readonly: bool,
+    snapshot: bool,
 ) -> anyhow::Result<ExitCode> {
     let has_scope = scope.org.is_some()
         || !scope.folder.is_empty()
@@ -156,6 +160,20 @@ async fn launch_tui(
         Some(v) => kctl_tui::ViewKind::parse(&v)?,
         None => kctl_tui::ViewKind::default(),
     };
+    if snapshot {
+        let frame = kctl_tui::snapshot(
+            kctl_tui::TuiOptions {
+                scope: spec,
+                view,
+                readonly,
+            },
+            120,
+            40,
+        )
+        .await?;
+        println!("{frame}");
+        return Ok(ExitCode::SUCCESS);
+    }
     TUI_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     let result = kctl_tui::run(kctl_tui::TuiOptions {
         scope: spec,
@@ -179,19 +197,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
         None => {
             if is_tty() {
-                launch_tui(None, &kctl_core::scope::ScopeArgs::default(), cli.readonly).await
+                launch_tui(
+                    None,
+                    &kctl_core::scope::ScopeArgs::default(),
+                    cli.readonly,
+                    false,
+                )
+                .await
             } else {
                 Cli::command().print_help()?;
                 println!();
                 Ok(ExitCode::SUCCESS)
             }
         }
-        Some(Command::Tui { view, scope }) => {
-            if !is_tty() {
-                eprintln!("kctl tui requires an interactive TTY");
+        Some(Command::Tui {
+            view,
+            scope,
+            snapshot,
+        }) => {
+            if !snapshot && !is_tty() {
+                eprintln!("kctl tui requires an interactive TTY (or use --snapshot)");
                 return Ok(ExitCode::from(2));
             }
-            launch_tui(view, &scope, cli.readonly).await
+            launch_tui(view, &scope, cli.readonly, snapshot).await
         }
         Some(Command::Gcp { cmd }) => match cmd {
             GcpCommand::Resources { cmd } => match cmd {

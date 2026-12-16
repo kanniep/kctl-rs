@@ -15,7 +15,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crossterm::event::Event;
 use futures::StreamExt;
+use ratatui::backend::Backend;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -88,6 +90,22 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         app.status = "no scope — :scope org/<id> | folder/<id> | proj/<id>".into();
     }
 
+    // Forward real terminal events into the loop's input channel (headless
+    // callers feed the same channel directly — see run_headless).
+    let (input_tx, mut input_rx) = mpsc::channel::<Event>(256);
+    tokio::spawn(async move {
+        let mut es = crossterm::event::EventStream::new();
+        while let Some(res) = es.next().await {
+            match res {
+                Ok(ev) => {
+                    if input_tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
     let mut terminal = ratatui::init();
     // Always restore the terminal, even on panic.
     let hook = std::panic::take_hook();
@@ -98,6 +116,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     let result = event_loop(
         &mut terminal,
         &mut app,
+        &mut input_rx,
         &mut rx,
         &client,
         &mut mode_map,
@@ -155,24 +174,107 @@ fn reload_current(
     );
 }
 
-async fn event_loop(
-    terminal: &mut ratatui::DefaultTerminal,
+/// Drive the event loop headlessly with a scripted input sequence (TestBackend).
+///
+/// Returns the final rendered frame. The input channel is closed after the
+/// script, so the loop exits once the script is consumed (or on `q`). Used by
+/// tests and `kctl tui --snapshot` — no TTY required.
+pub async fn run_headless(
     app: &mut App,
+    client: Arc<GcpClient>,
+    mut mode_map: BTreeMap<String, String>,
+    script: Vec<Event>,
+    inject: Vec<AppEvent>,
+    width: u16,
+    height: u16,
+) -> anyhow::Result<String> {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))?;
+    let (input_tx, mut input_rx) = mpsc::channel::<Event>(256);
+    for ev in script {
+        input_tx.send(ev).await?;
+    }
+    drop(input_tx);
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(256);
+    for ev in inject {
+        tx.send(ev).await?;
+    }
+    let mut cancel = CancellationToken::new();
+    event_loop(
+        &mut terminal,
+        app,
+        &mut input_rx,
+        &mut rx,
+        &client,
+        &mut mode_map,
+        &tx,
+        &mut cancel,
+    )
+    .await?;
+    Ok(terminal.backend().to_string())
+}
+
+/// Render one headless frame from config/profile (no TTY, no network discovery).
+/// Powers `kctl tui --snapshot` for demos and CI smoke checks.
+pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Result<String> {
+    let cfg = load_config().await?;
+    let profile = active_profile(&cfg).await?;
+    let quota = resolve_quota_project(None, &cfg, profile.as_ref());
+    let mode_map = profile
+        .as_ref()
+        .map(|p| p.mode_map())
+        .unwrap_or_else(default_mode_map);
+    let profile_name = profile
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "none".into());
+    let mut app = App::new(
+        profile_name,
+        quota.clone().unwrap_or_else(|| "-".into()),
+        mode_map.clone(),
+        opts.view,
+    );
+    app.readonly = opts.readonly || cfg.defaults.readonly;
+    if let Some(spec) = opts.scope {
+        app.set_scope(spec);
+    }
+    app.loading = false;
+    let tokens = Arc::new(TokenProvider::new());
+    let client = Arc::new(GcpClient::new(tokens, quota).await?);
+    run_headless(&mut app, client, mode_map, vec![], vec![], width, height).await
+}
+
+#[allow(clippy::too_many_arguments)] // event-loop wiring: terminal+app+input+worker+client+scope+tx+cancel
+async fn event_loop<B: Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut App,
+    input_rx: &mut mpsc::Receiver<Event>,
     rx: &mut mpsc::Receiver<AppEvent>,
     client: &Arc<GcpClient>,
     mode_map: &mut BTreeMap<String, String>,
     tx: &mpsc::Sender<AppEvent>,
     cancel: &mut CancellationToken,
-) -> anyhow::Result<()> {
-    let mut events = crossterm::event::EventStream::new();
+) -> anyhow::Result<()>
+where
+    B::Error: Send + Sync + std::error::Error + 'static,
+{
     let mut tick = tokio::time::interval(Duration::from_millis(33));
     loop {
         terminal.draw(|f| ui::render(f, app))?;
         let action = tokio::select! {
-            maybe = events.next() => match maybe {
-                Some(Ok(ev)) => keys::handle(app, ev),
-                Some(Err(e)) => anyhow::bail!("terminal event stream: {e}"),
-                None => Action::Nothing,
+            maybe = input_rx.recv() => match maybe {
+                Some(ev) => keys::handle(app, ev),
+                None => {
+                    // Input closed (headless script end / terminal EOF): drain
+                    // pending worker events so none are lost, then exit.
+                    while let Ok(ev) = rx.try_recv() {
+                        let refresh = matches!(ev, AppEvent::ApplyDone { .. });
+                        app.apply(ev);
+                        if refresh {
+                            reload_current(app, client, mode_map, tx, cancel);
+                        }
+                    }
+                    break;
+                }
             },
             Some(ev) = rx.recv() => {
                 let refresh = matches!(ev, AppEvent::ApplyDone { .. });
@@ -369,4 +471,134 @@ async fn event_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use kctl_resources::CaiAdapter;
+    use serde_json::json;
+
+    fn key(c: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(c, KeyModifiers::NONE))
+    }
+
+    async fn client() -> Arc<GcpClient> {
+        Arc::new(
+            GcpClient::new(Arc::new(TokenProvider::new()), None)
+                .await
+                .unwrap(),
+        )
+    }
+
+    fn app_with_rows() -> App {
+        let mut app = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Cai);
+        app.rows = (0..3)
+            .map(|i| {
+                let v = json!({"name": format!("//run.googleapis.com/projects/p/locations/l/services/s{i}"), "assetType": "run.googleapis.com/Service", "state": "ACTIVE"});
+                app::Row::Cai(CaiAdapter::normalize(&v))
+            })
+            .collect();
+        app.haystacks = app.rows.iter().map(|r| r.haystack()).collect();
+        app.filtered = (0..3).collect();
+        app.table_state.select(Some(0));
+        app
+    }
+
+    #[tokio::test]
+    async fn headless_navigation_and_quit() {
+        let mut app = app_with_rows();
+        let script = vec![
+            key(KeyCode::Char('j')),
+            key(KeyCode::Char('j')),
+            key(KeyCode::Char('k')),
+            key(KeyCode::Char('q')),
+        ];
+        let frame = run_headless(
+            &mut app,
+            client().await,
+            default_mode_map(),
+            script,
+            vec![],
+            100,
+            30,
+        )
+        .await
+        .unwrap();
+        assert!(app.should_quit);
+        assert_eq!(app.table_state.selected(), Some(1));
+        assert!(frame.contains("kctl"));
+    }
+
+    #[tokio::test]
+    async fn headless_help_and_command_palette() {
+        let mut app = app_with_rows();
+        let script = vec![
+            key(KeyCode::Char('?')),
+            key(KeyCode::Esc),
+            key(KeyCode::Char(':')),
+            key(KeyCode::Char('q')),
+            key(KeyCode::Enter),
+        ];
+        run_headless(
+            &mut app,
+            client().await,
+            default_mode_map(),
+            script,
+            vec![],
+            100,
+            30,
+        )
+        .await
+        .unwrap();
+        assert!(app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn headless_processes_worker_events() {
+        let mut app = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Cai);
+        let generation = app.generation;
+        let rows = vec![app::Row::Cai(CaiAdapter::normalize(&json!({
+            "name": "//run.googleapis.com/projects/p/locations/l/services/s",
+            "assetType": "run.googleapis.com/Service", "state": "ACTIVE"
+        })))];
+        let inject = vec![AppEvent::DiscoveryDone {
+            generation,
+            rows,
+            warnings: vec![],
+        }];
+        let script = vec![key(KeyCode::Char('j')), key(KeyCode::Char('k'))];
+        run_headless(
+            &mut app,
+            client().await,
+            default_mode_map(),
+            script,
+            inject,
+            100,
+            30,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn headless_view_switch_without_scope() {
+        let mut app = app_with_rows();
+        let script = vec![key(KeyCode::Char('2')), key(KeyCode::Char('q'))];
+        run_headless(
+            &mut app,
+            client().await,
+            default_mode_map(),
+            script,
+            vec![],
+            100,
+            30,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.view, ViewKind::Run);
+        assert!(app.status.contains("scope"));
+    }
 }
