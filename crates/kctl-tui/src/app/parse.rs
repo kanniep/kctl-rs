@@ -136,3 +136,62 @@ pub(crate) fn parse_deny_form(raw: &str) -> Result<MaMutation, String> {
         false,
     )
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn command_never_panics(s in any::<String>()) {
+            let _ = parse_command(&s);
+        }
+
+        #[test]
+        fn command_trim_invariant(s in any::<String>()) {
+            prop_assert_eq!(
+                format!("{:?}", parse_command(&s)),
+                format!("{:?}", parse_command(s.trim()))
+            );
+        }
+
+        #[test]
+        fn scale_form_never_panics(s in any::<String>()) {
+            let _ = parse_scale_form(&s);
+        }
+
+        #[test]
+        fn window_form_never_panics(s in any::<String>()) {
+            let _ = parse_window_form(ServiceKind::Sql, &s);
+        }
+
+        #[test]
+        fn reschedule_form_never_panics(s in any::<String>()) {
+            let _ = parse_reschedule_form(&s);
+        }
+
+        #[test]
+        fn deny_form_never_panics(s in any::<String>()) {
+            let _ = parse_deny_form(&s);
+        }
+
+        #[test]
+        fn quit_aliases(s in prop_oneof![Just("q".to_string()), Just("quit".to_string()), Just("exit".to_string())]) {
+            prop_assert!(matches!(parse_command(&s), Ok(Command::Quit)));
+        }
+
+        #[test]
+        fn scope_proj_roundtrip(id in "[a-z][a-z0-9-]{4,28}[a-z0-9]") {
+            if let Ok(Command::Scope(spec)) = parse_command(&format!("scope proj/{id}")) {
+                prop_assert_eq!(spec.projects, vec![id]);
+            }
+        }
+
+        #[test]
+        fn scale_form_valid(lo in 0i64..50, hi in 50i64..100) {
+            let m = parse_scale_form(&format!("{lo} {hi}")).unwrap();
+            prop_assert_eq!(m, RunMutation::Scale { min: Some(lo), max: Some(hi) });
+        }
+    }
+}

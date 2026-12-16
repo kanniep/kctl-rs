@@ -197,7 +197,7 @@ fn labels_map(v: &Value) -> BTreeMap<String, String> {
 
 /// Split projects/{p}/locations/{l}/{collection}/{name} into parts.
 fn split_run_name(full: &str) -> (String, String, String) {
-    let rest = full.trim_start_matches("projects/");
+    let rest = full.strip_prefix("projects/").unwrap_or(full);
     let mut it = rest.split('/');
     let project = it.next().unwrap_or("").to_string();
     let _ = it.next(); // "locations"
@@ -1655,5 +1655,89 @@ mod tests {
         let all = nat_summary_from_assets("folder/100", &assets, &mode_map, false);
         assert_eq!(all.services_and_jobs, 3);
         assert_eq!(all.total_instances, 13);
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+
+    fn arb_service_json() -> impl Strategy<Value = Value> {
+        (
+            any::<String>(),
+            proptest::option::of(0i64..1000),
+            proptest::option::of(0i64..1000),
+        )
+            .prop_map(|(name, min, max)| {
+                json!({
+                    "name": format!("projects/p/locations/us-central1/services/{name}"),
+                    "template": {"scaling": {"minInstanceCount": min, "maxInstanceCount": max}}
+                })
+            })
+    }
+
+    fn arb_mutation() -> impl Strategy<Value = RunMutation> {
+        prop_oneof![
+            (
+                proptest::option::of(0i64..50),
+                proptest::option::of(50i64..100)
+            )
+                .prop_map(|(min, max)| RunMutation::Scale { min, max }),
+            Just(RunMutation::SetIngress {
+                ingress: "all".into()
+            }),
+            Just(RunMutation::SetEgress {
+                egress: "all".into()
+            }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn parse_service_never_panics(name in any::<String>()) {
+            let _ = parse_run_service("p", &json!({"name": name}));
+        }
+
+        #[test]
+        fn parse_project_from_name(
+            p in "[a-z][a-z0-9-]{0,20}",
+            loc in "[a-z0-9-]{1,20}",
+            n in "[a-z][a-z0-9-]{0,20}",
+        ) {
+            let full = format!("projects/{p}/locations/{loc}/services/{n}");
+            let r = parse_run_service("ignored-fallback", &json!({"name": full}));
+            prop_assert_eq!(r.project, p);
+            prop_assert_eq!(r.location, loc);
+            prop_assert_eq!(r.name, n);
+        }
+
+        #[test]
+        fn plan_total_and_length(j in arb_service_json(), m in arb_mutation()) {
+            let r = parse_run_service("p", &j);
+            if let Ok(changes) = plan(&[r], &m) {
+                prop_assert_eq!(changes.len(), 1);
+            }
+        }
+
+        #[test]
+        fn plan_deterministic(j in arb_service_json(), m in arb_mutation()) {
+            let a = plan(&[parse_run_service("p", &j)], &m);
+            let b = plan(&[parse_run_service("p", &j)], &m);
+            prop_assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
+
+        #[test]
+        fn scale_job_not_applicable(name in any::<String>()) {
+            let r = parse_run_job("p", &json!({"name": name}));
+            let changes =
+                plan(&[r], &RunMutation::Scale { min: Some(0), max: Some(10) }).unwrap();
+            prop_assert_eq!(changes.len(), 1);
+            prop_assert!(
+                matches!(changes[0].disposition, ChangeDisposition::NotApplicable { .. }),
+                "job scale must be NotApplicable"
+            );
+        }
     }
 }

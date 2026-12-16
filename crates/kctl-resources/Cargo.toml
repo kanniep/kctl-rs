@@ -23,6 +23,7 @@ tokio = { workspace = true }
 [dev-dependencies]
 wiremock = { workspace = true }
 criterion = { workspace = true }
+proptest = { workspace = true }
 
 [[bench]]
 name = "engine"
