@@ -837,6 +837,22 @@ impl App {
         Action::OpenMonitor(target)
     }
 
+    /// Open the Xray inventory tree for the current view (x key): project -> type -> resource.
+    pub fn open_xray(&mut self) -> Action {
+        let nodes = build_xray(&self.rows);
+        let title = format!(
+            "Xray — {} ({} resources)",
+            self.scope_label,
+            self.rows.len()
+        );
+        self.modal = Modal::Xray(Box::new(XrayState {
+            title,
+            nodes,
+            scroll: 0,
+        }));
+        Action::Nothing
+    }
+
     /// Open the per-resource explain modal (X key): facts now, logs+alerts enrich async.
     pub fn open_explain(&mut self) -> Action {
         let (facts, target) = match self.current_row() {
@@ -1422,6 +1438,35 @@ mod tests {
                 .iter()
                 .any(|s| s.text == "go org/1" && s.hint == "recent scope")
         );
+    }
+
+    #[test]
+    fn xray_tree_groups_by_project_and_type() {
+        let rows = cai_rows();
+        let nodes = build_xray(&rows);
+        let projects: Vec<&str> = nodes
+            .iter()
+            .filter(|n| n.kind == XrayKind::Project)
+            .map(|n| n.text.as_str())
+            .collect();
+        assert_eq!(projects.len(), 2);
+        assert!(projects[0].starts_with("app-pro (2)"));
+        assert!(projects[1].starts_with("dev-alpha (1)"));
+        assert_eq!(nodes.iter().filter(|n| n.kind == XrayKind::Type).count(), 3);
+        let res: Vec<&XrayNode> = nodes
+            .iter()
+            .filter(|n| n.kind == XrayKind::Resource)
+            .collect();
+        assert_eq!(res.len(), 3);
+        assert!(res.iter().all(|n| n.depth == 2));
+        assert!(res.iter().any(|n| n.text.starts_with("api")));
+    }
+
+    #[test]
+    fn xray_modal_opens() {
+        let mut app = loaded_app();
+        app.open_xray();
+        assert!(matches!(&app.modal, Modal::Xray(s) if !s.nodes.is_empty()));
     }
 
     fn loaded_app() -> App {

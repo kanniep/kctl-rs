@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::popup;
-use crate::app::{FormKind, SPINNER};
+use crate::app::{FormKind, SPINNER, XrayKind, XrayState};
 use crate::theme::Palette;
 use kctl_resources::{ChangeDisposition, NatSummary};
 
@@ -177,6 +177,40 @@ pub(super) fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary, theme: &Pale
         )
         .wrap(Wrap { trim: false });
     f.render_widget(p, rect);
+}
+
+pub(super) fn render_xray(f: &mut Frame, area: Rect, state: &XrayState, theme: &Palette) {
+    let rect = popup(area, 80, 90);
+    f.render_widget(Clear, rect);
+    let title = format!(" {} — j/k scroll, Esc close ", state.title);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title(Line::from(title).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let lines: Vec<Line> = state
+        .nodes
+        .iter()
+        .map(|n| {
+            let (color, bold) = match n.kind {
+                XrayKind::Project => (theme.accent, true),
+                XrayKind::Type => (theme.info, false),
+                XrayKind::Resource => (theme.fg, false),
+            };
+            let mut style = Style::default().fg(color);
+            if bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            Line::from(Span::styled(
+                format!("{}{}", "  ".repeat(n.depth), n.text),
+                style,
+            ))
+        })
+        .collect();
+    let p = Paragraph::new(lines)
+        .scroll((state.scroll, 0))
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, inner);
 }
 
 pub(super) fn render_explain(

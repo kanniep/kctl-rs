@@ -375,6 +375,7 @@ pub enum Modal {
     Monitor(Box<MonitorState>),
     Investigate(Box<InvestigateState>),
     Explain(Box<ExplainState>),
+    Xray(Box<XrayState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,4 +538,68 @@ pub fn short_type(asset_type: &str) -> String {
         Some((svc, kind)) => format!("{svc}/{kind}"),
         None => asset_type.to_string(),
     }
+}
+
+/// Node kind in the Xray inventory tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XrayKind {
+    Project,
+    Type,
+    Resource,
+}
+
+/// One rendered Xray tree node: indentation depth + label + kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XrayNode {
+    pub depth: usize,
+    pub text: String,
+    pub kind: XrayKind,
+}
+
+/// Xray inventory tree modal state.
+#[derive(Debug, Clone)]
+pub struct XrayState {
+    pub title: String,
+    pub nodes: Vec<XrayNode>,
+    pub scroll: u16,
+}
+
+/// Build a project -> type -> resource tree from the current rows (pure).
+pub fn build_xray(rows: &[Row]) -> Vec<XrayNode> {
+    let mut by_project: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeMap<String, Vec<&Row>>,
+    > = std::collections::BTreeMap::new();
+    for r in rows {
+        by_project
+            .entry(r.project())
+            .or_default()
+            .entry(r.type_label())
+            .or_default()
+            .push(r);
+    }
+    let mut nodes = Vec::new();
+    for (proj, types) in &by_project {
+        let total: usize = types.values().map(Vec::len).sum();
+        nodes.push(XrayNode {
+            depth: 0,
+            text: format!("{proj} ({total})"),
+            kind: XrayKind::Project,
+        });
+        for (ty, rs) in types {
+            nodes.push(XrayNode {
+                depth: 1,
+                text: format!("{ty} ({})", rs.len()),
+                kind: XrayKind::Type,
+            });
+            for r in rs {
+                nodes.push(XrayNode {
+                    depth: 2,
+                    text: format!("{} — {}", r.name(), r.state()),
+                    kind: XrayKind::Resource,
+                });
+            }
+        }
+    }
+    nodes
 }

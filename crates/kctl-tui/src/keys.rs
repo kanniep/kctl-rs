@@ -50,6 +50,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if matches!(app.modal, Modal::Explain(_)) {
         return handle_explain_key(app, key);
     }
+    if matches!(app.modal, Modal::Xray(_)) {
+        return handle_xray_key(app, key);
+    }
     // Action modals capture keys first (form input / diff confirmation).
     match &mut app.modal {
         Modal::Form { kind, input, .. } => {
@@ -94,6 +97,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         Modal::Monitor(_) => {}
         Modal::Investigate(_) => {}
         Modal::Explain(_) => {}
+        Modal::Xray(_) => {}
         Modal::None => {}
     }
 
@@ -211,6 +215,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('M') => return app.open_monitor(),
         KeyCode::Char('I') => return app.open_investigate(),
         KeyCode::Char('X') => return app.open_explain(),
+        KeyCode::Char('x') => return app.open_xray(),
         KeyCode::Char('1') => return Action::SwitchView(ViewKind::Cai),
         KeyCode::Char('2') => return Action::SwitchView(ViewKind::Run),
         KeyCode::Char('3') => return Action::SwitchView(ViewKind::Sql),
@@ -361,6 +366,28 @@ fn handle_monitor_key(app: &mut App, key: KeyEvent) -> Action {
     }
 }
 
+fn handle_xray_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+        KeyCode::Char('j') | KeyCode::Down => xray_scroll(app, 1),
+        KeyCode::Char('k') | KeyCode::Up => xray_scroll(app, -1),
+        KeyCode::PageDown => xray_scroll(app, 10),
+        KeyCode::PageUp => xray_scroll(app, -10),
+        _ => {}
+    }
+    Action::Nothing
+}
+
+fn xray_scroll(app: &mut App, delta: i32) {
+    if let Modal::Xray(s) = &mut app.modal {
+        s.scroll = if delta >= 0 {
+            s.scroll.saturating_add(delta as u16)
+        } else {
+            s.scroll.saturating_sub((-delta) as u16)
+        };
+    }
+}
+
 fn reload(app: &App) -> Action {
     match app.spec.clone() {
         Some(spec) => Action::Reload(spec),
@@ -505,6 +532,19 @@ mod tests {
             .collect();
         load(&mut app, rows);
         app
+    }
+
+    #[test]
+    fn xray_opens_scrolls_and_closes() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.modal, Modal::Xray(_)));
+        press(&mut app, KeyCode::Char('j'));
+        assert!(matches!(&app.modal, Modal::Xray(s) if s.scroll == 1));
+        press(&mut app, KeyCode::Char('k'));
+        assert!(matches!(&app.modal, Modal::Xray(s) if s.scroll == 0));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]
