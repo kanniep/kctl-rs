@@ -37,6 +37,16 @@ if rustup toolchain list 2>/dev/null | grep -q "1.88"; then
 else
   echo "SKIP: MSRV toolchain 1.88 not installed (CI verifies MSRV)"
 fi
+if command -v typos >/dev/null 2>&1; then
+  step "typos" typos
+else
+  echo "SKIP: typos not installed (CI runs crate-ci/typos)"
+fi
+if command -v cargo-insta >/dev/null 2>&1; then
+  step "snapshots (insta --check)" cargo insta test --workspace --check --unreferenced=reject
+else
+  echo "SKIP: cargo-insta not installed (cargo test still checks snapshot drift)"
+fi
 if command -v cargo-audit >/dev/null 2>&1; then
   step "vulnerability audit (cargo audit)" cargo audit
 else
