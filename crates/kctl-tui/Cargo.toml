@@ -29,6 +29,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+wiremock = { workspace = true }
 serde = { workspace = true }
 criterion = { workspace = true }
 

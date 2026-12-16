@@ -358,4 +358,105 @@ mod tests {
         .unwrap();
         assert_eq!(read_disk_cache(&dir, "stale").await, None);
     }
+
+    #[tokio::test]
+    async fn gcloud_config_and_token_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("gcloud-config");
+        tokio::fs::create_dir_all(cfg.join("configurations"))
+            .await
+            .unwrap();
+        tokio::fs::write(cfg.join("active_config"), "default")
+            .await
+            .unwrap();
+        tokio::fs::write(
+            cfg.join("configurations/config_default"),
+            "[core]\naccount = user@example.com\nproject = proj-123\n[auth]\nimpersonate_service_account = sa@x.iam.gserviceaccount.com\n",
+        ).await.unwrap();
+        let bin = tmp.path().join("bin");
+        tokio::fs::create_dir_all(&bin).await.unwrap();
+        let gcloud = bin.join("gcloud");
+        tokio::fs::write(&gcloud, "#!/bin/sh\necho fake-gcloud-token\n")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&gcloud, std::fs::Permissions::from_mode(0o755))
+                .await
+                .unwrap();
+        }
+        let saved_path = std::env::var("PATH").ok();
+        unsafe {
+            std::env::set_var("CLOUDSDK_CONFIG", &cfg);
+            std::env::remove_var("CLOUDSDK_ACTIVE_CONFIG_NAME");
+            std::env::remove_var("CLOUDSDK_AUTH_ACCESS_TOKEN");
+            std::env::remove_var("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE");
+            std::env::remove_var("CLOUDSDK_CORE_ACCOUNT");
+            std::env::remove_var("CLOUDSDK_CORE_PROJECT");
+            std::env::remove_var("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT");
+            std::env::remove_var("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE");
+            std::env::set_var("KCTL_CACHE_DIR", tmp.path().join("cache"));
+            std::env::remove_var("KCTL_NO_TOKEN_CACHE");
+            std::env::set_var(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    saved_path.clone().unwrap_or_default()
+                ),
+            );
+        }
+
+        assert_eq!(active_gcloud_project().await.as_deref(), Some("proj-123"));
+        let key = principal_key().await.unwrap();
+        assert!(
+            key.starts_with("user@example.com|imp=sa@x.iam.gserviceaccount.com|cred="),
+            "key={key}"
+        );
+
+        let p = TokenProvider::new();
+        assert_eq!(p.token(false).await.unwrap(), "fake-gcloud-token");
+        assert_eq!(p.token(false).await.unwrap(), "fake-gcloud-token");
+        assert_eq!(p.token(true).await.unwrap(), "fake-gcloud-token");
+
+        unsafe {
+            std::env::set_var("CLOUDSDK_AUTH_ACCESS_TOKEN", "env-tok");
+        }
+        assert_eq!(p.token(false).await.unwrap(), "env-tok");
+        assert!(principal_key().await.is_none());
+        unsafe {
+            std::env::remove_var("CLOUDSDK_AUTH_ACCESS_TOKEN");
+        }
+
+        let tokfile = tmp.path().join("tok");
+        tokio::fs::write(&tokfile, "file-tok\n").await.unwrap();
+        unsafe {
+            std::env::set_var("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", &tokfile);
+        }
+        assert_eq!(TokenProvider::new().token(false).await.unwrap(), "file-tok");
+        unsafe {
+            std::env::remove_var("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE");
+        }
+
+        tokio::fs::write(&gcloud, "#!/bin/sh\necho oops >&2\nexit 1\n")
+            .await
+            .unwrap();
+        let err = TokenProvider::new().token(true).await.unwrap_err();
+        assert!(matches!(err, AuthError::GcloudFailed(_)), "{err:?}");
+
+        unsafe {
+            std::env::set_var("PATH", "/nonexistent-dir-xyz");
+        }
+        let err = TokenProvider::new().token(true).await.unwrap_err();
+        assert!(matches!(err, AuthError::GcloudNotFound), "{err:?}");
+
+        unsafe {
+            if let Some(p) = saved_path {
+                std::env::set_var("PATH", p);
+            }
+            std::env::remove_var("CLOUDSDK_CONFIG");
+            std::env::remove_var("KCTL_CACHE_DIR");
+        }
+    }
 }

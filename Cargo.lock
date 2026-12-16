@@ -1784,6 +1784,7 @@ dependencies = [
  "tui-input",
  "tui-scrollview",
  "tui-tree-widget",
+ "wiremock",
 ]
 
 [[package]]

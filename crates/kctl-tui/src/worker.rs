@@ -375,3 +375,238 @@ pub fn spawn_drill_group_logs(
             .await;
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::InvestigateDrill;
+    use kctl_gcp::{GcpClient, TokenProvider};
+    use kctl_resources::ServiceKind;
+    use kctl_resources::cloudrun::{RunMutation, parse_run_service};
+    use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
+    use kctl_resources::observability::{Range, target_from_run};
+    use serde_json::json;
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn recv_until(
+        rx: &mut mpsc::Receiver<AppEvent>,
+        pred: impl Fn(&AppEvent) -> bool,
+    ) -> Vec<AppEvent> {
+        let mut evs = vec![];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                Ok(Some(ev)) => {
+                    let done = pred(&ev);
+                    evs.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        evs
+    }
+
+    fn run_target() -> kctl_resources::observability::ObsTarget {
+        let r = parse_run_service(
+            "app-pro",
+            &json!({"name": "projects/app-pro/locations/asia-southeast1/services/api", "template": {"scaling": {"minInstanceCount": 2}}}),
+        );
+        target_from_run(&r)
+    }
+
+    // One test sets the endpoint env vars (process-global) to avoid parallel races.
+    #[tokio::test]
+    async fn workers_emit_typed_events() {
+        let server = MockServer::start().await;
+        unsafe {
+            std::env::set_var("KCTL_RUN_ENDPOINT", format!("{}/run", server.uri()));
+            std::env::set_var("KCTL_SQL_ENDPOINT", format!("{}/sql", server.uri()));
+            std::env::set_var("KCTL_MONITORING_ENDPOINT", format!("{}/mon", server.uri()));
+            std::env::set_var("KCTL_LOGGING_ENDPOINT", format!("{}/log", server.uri()));
+            std::env::set_var("KCTL_TRACE_ENDPOINT", format!("{}/trace", server.uri()));
+            std::env::set_var(
+                "KCTL_ERRORREPORTING_ENDPOINT",
+                format!("{}/er", server.uri()),
+            );
+            std::env::set_var("KCTL_CAI_ENDPOINT", server.uri());
+            std::env::set_var("KCTL_CRM_ENDPOINT", server.uri());
+        }
+        let client = Arc::new(
+            GcpClient::new(Arc::new(TokenProvider::static_token("t")), None)
+                .await
+                .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+
+        // --- spawn_apply_run: PATCH + v2 LRO -> Operation + ApplyDone ---
+        Mock::given(method("PATCH"))
+            .and(path(
+                "/run/projects/app-pro/locations/asia-southeast1/services/api",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"name": "projects/app-pro/locations/asia-southeast1/operations/op1"}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/run/projects/app-pro/locations/asia-southeast1/operations/op1",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = mpsc::channel(64);
+        let target = parse_run_service(
+            "app-pro",
+            &json!({"name": "projects/app-pro/locations/asia-southeast1/services/api", "etag": "e1", "template": {"scaling": {"minInstanceCount": 2, "maxInstanceCount": 10}}}),
+        );
+        spawn_apply_run(
+            client.clone(),
+            vec![target],
+            RunMutation::Scale {
+                min: Some(0),
+                max: Some(20),
+            },
+            1,
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| matches!(e, AppEvent::ApplyDone { .. })).await;
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::Operation(_))));
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::ApplyDone { generation: 1, report } if report.counts.get("scaled") == Some(&1))));
+
+        // --- spawn_apply (MA): SQL PATCH + LRO -> ApplyDone ---
+        Mock::given(method("PATCH"))
+            .and(path("/sql/projects/app-pro/instances/db0"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"name": "operations/op2"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sql/projects/app-pro/operations/op2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "DONE"})))
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = mpsc::channel(64);
+        let ma = parse_sql_instance(
+            "app-pro",
+            &json!({"name": "db0", "region": "asia-southeast1", "maintenanceVersion": "PG_16_1", "availableMaintenanceVersions": ["PG_16_1", "PG_16_2"]}),
+        );
+        spawn_apply(
+            client.clone(),
+            ServiceKind::Sql,
+            vec![ma],
+            MaMutation::ApplyLatest,
+            2,
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| matches!(e, AppEvent::ApplyDone { .. })).await;
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AppEvent::ApplyDone { generation: 2, .. }))
+        );
+
+        // --- spawn_monitor: metrics + logs -> MonitorData ---
+        Mock::given(method("GET")).and(path("/mon/projects/app-pro/timeSeries"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"timeSeries": [{"metric": {"type": "m"}, "resource": {"type": "r"}, "points": [{"interval": {"endTime": "2023-11-14T22:13:20Z"}, "value": {"doubleValue": 5.0}}]}]}))).mount(&server).await;
+        Mock::given(method("POST")).and(path("/log/entries:list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entries": [{"timestamp": "t", "severity": "ERROR", "textPayload": "boom"}]}))).mount(&server).await;
+        let (tx, mut rx) = mpsc::channel(64);
+        spawn_monitor(
+            client.clone(),
+            run_target(),
+            Range::H1,
+            None,
+            3,
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| matches!(e, AppEvent::MonitorData { .. })).await;
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::MonitorData { generation: 3, metrics, logs } if !metrics.is_empty() && !logs.is_empty())));
+
+        // --- spawn_investigate: alerts + ER + traces -> InvestigateData ---
+        Mock::given(method("GET"))
+            .and(path("/mon/projects/app-pro/alerts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"alerts": [{"name": "a", "state": "OPEN"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/er/projects/app-pro/groupStats"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"errorGroupStats": [{"group": {"groupId": "g", "name": "err"}, "count": 3}]}))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/trace/projects/app-pro/traces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"traces": [{"traceId": "tid", "spans": [{"spanId": "1", "name": "/api", "startTime": "2023-11-14T22:13:20Z", "endTime": "2023-11-14T22:13:22Z"}]}]}))).mount(&server).await;
+        let (tx, mut rx) = mpsc::channel(64);
+        spawn_investigate(
+            client.clone(),
+            run_target(),
+            Range::H1,
+            4,
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| matches!(e, AppEvent::InvestigateData { .. })).await;
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::InvestigateData { generation: 4, data } if data.error_reporting_available && !data.error_groups.is_empty())));
+
+        // --- spawn_drill_trace: waterfall + correlated logs -> InvestigateDrillData::Trace ---
+        Mock::given(method("GET")).and(path("/trace/projects/app-pro/traces/tid"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"traceId": "tid", "spans": [{"spanId": "1", "name": "/api", "startTime": "2023-11-14T22:13:20Z", "endTime": "2023-11-14T22:13:22Z"}]}))).mount(&server).await;
+        let (tx, mut rx) = mpsc::channel(64);
+        spawn_drill_trace(
+            client.clone(),
+            "app-pro".into(),
+            "tid".into(),
+            5,
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| {
+            matches!(e, AppEvent::InvestigateDrillData { .. })
+        })
+        .await;
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::InvestigateDrillData { generation: 5, drill: InvestigateDrill::Trace { detail, .. } } if detail.spans.len() == 1)));
+
+        // --- spawn_drill_group_logs: ERROR logs -> InvestigateDrillData::GroupLogs ---
+        let (tx, mut rx) = mpsc::channel(64);
+        spawn_drill_group_logs(
+            client.clone(),
+            run_target(),
+            "boom".into(),
+            6,
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| {
+            matches!(e, AppEvent::InvestigateDrillData { .. })
+        })
+        .await;
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::InvestigateDrillData { generation: 6, drill: InvestigateDrill::GroupLogs { name, .. } } if name == "boom")));
+
+        // --- cancellation: a cancelled token yields no terminal event ---
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        spawn_monitor(
+            client.clone(),
+            run_target(),
+            Range::H1,
+            None,
+            7,
+            tx,
+            cancelled,
+        );
+        let evs = recv_until(&mut rx, |e| matches!(e, AppEvent::MonitorData { .. })).await;
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, AppEvent::MonitorData { generation: 7, .. }))
+        );
+    }
+}

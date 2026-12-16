@@ -334,3 +334,379 @@ fn nav_edge(app: &mut App, top: bool) {
         Focus::Inspector => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{AppEvent, Row};
+    use crossterm::event::KeyEventState;
+    use kctl_core::config::default_mode_map;
+    use kctl_core::scope::ScopeSpec;
+    use kctl_resources::CaiAdapter;
+    use kctl_resources::cloudrun::parse_run_service;
+    use kctl_resources::maintenance::parse_sql_instance;
+    use serde_json::json;
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+    fn ctrl(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL))
+    }
+    fn press(app: &mut App, code: KeyCode) -> Action {
+        handle(app, key(code))
+    }
+    fn load(app: &mut App, rows: Vec<Row>) {
+        app.set_scope(ScopeSpec {
+            org: Some("1".into()),
+            recursive: true,
+            ..Default::default()
+        });
+        let g = app.generation;
+        app.apply(AppEvent::DiscoveryDone {
+            generation: g,
+            rows,
+            warnings: vec![],
+        });
+        app.table_state.select(Some(0));
+    }
+    fn cai_app() -> App {
+        let mut app = App::new(
+            "acme".into(),
+            "ops".into(),
+            default_mode_map(),
+            ViewKind::Cai,
+        );
+        let rows = (0..3)
+            .map(|i| {
+                let v = json!({"name": format!("//run.googleapis.com/projects/app-pro/locations/l/services/svc{i}"), "assetType": "run.googleapis.com/Service", "state": "ACTIVE"});
+                Row::Cai(CaiAdapter::normalize(&v))
+            })
+            .collect();
+        load(&mut app, rows);
+        app
+    }
+    fn run_app() -> App {
+        let mut app = App::new(
+            "acme".into(),
+            "ops".into(),
+            default_mode_map(),
+            ViewKind::Run,
+        );
+        let rows = (0..2)
+            .map(|i| {
+                let v = json!({"name": format!("projects/app-pro/locations/asia-southeast1/services/svc{i}"), "template": {"scaling": {"minInstanceCount": 2, "maxInstanceCount": 10}}});
+                Row::Run(parse_run_service("app-pro", &v))
+            })
+            .collect();
+        load(&mut app, rows);
+        app
+    }
+    fn ma_app() -> App {
+        let mut app = App::new(
+            "acme".into(),
+            "ops".into(),
+            default_mode_map(),
+            ViewKind::Sql,
+        );
+        let rows = (0..2)
+            .map(|i| {
+                let v = json!({"name": format!("db{i}"), "region": "asia-southeast1", "maintenanceVersion": "PG_16_1", "availableMaintenanceVersions": ["PG_16_1", "PG_16_2"], "settings": {"maintenanceWindow": {"day": 1, "hour": 1}}});
+                Row::Ma(parse_sql_instance("app-pro", &v))
+            })
+            .collect();
+        load(&mut app, rows);
+        app
+    }
+
+    #[test]
+    fn ignores_non_key_and_release_events() {
+        let mut app = cai_app();
+        assert!(matches!(
+            handle(&mut app, Event::FocusGained),
+            Action::Nothing
+        ));
+        assert!(matches!(
+            handle(&mut app, Event::Resize(80, 24)),
+            Action::Nothing
+        ));
+        let release = Event::Key(KeyEvent {
+            code: KeyCode::Char('q'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        });
+        handle(&mut app, release);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn quit_and_input_modes() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.should_quit);
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char(':'));
+        assert_eq!(app.input_mode, InputMode::Command);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(app.input_mode, InputMode::Filter);
+    }
+
+    #[test]
+    fn view_switch_keys() {
+        let mut app = cai_app();
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('1')),
+            Action::SwitchView(ViewKind::Cai)
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('2')),
+            Action::SwitchView(ViewKind::Run)
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('3')),
+            Action::SwitchView(ViewKind::Sql)
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('4')),
+            Action::SwitchView(ViewKind::Redis)
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('5')),
+            Action::SwitchView(ViewKind::AlloyDb)
+        ));
+    }
+
+    #[test]
+    fn navigation_and_selection() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.table_state.selected(), Some(1));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.table_state.selected(), Some(0));
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.table_state.selected(), Some(2));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.table_state.selected(), Some(0));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.selected.len(), 1);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.selected.is_empty());
+        handle(&mut app, ctrl(KeyCode::Char('a')));
+        assert_eq!(app.selected.len(), 3);
+    }
+
+    #[test]
+    fn toggles_tree_drawer_help_mode() {
+        let mut app = cai_app();
+        let tv = app.tree_visible;
+        press(&mut app, KeyCode::Char('t'));
+        assert_ne!(app.tree_visible, tv);
+        let dr = app.drawer_open;
+        press(&mut app, KeyCode::Char('o'));
+        assert_ne!(app.drawer_open, dr);
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.help_open);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.help_open);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.mode_filter.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn reload_key() {
+        let mut app = cai_app();
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('R')),
+            Action::Reload(_)
+        ));
+        assert!(matches!(
+            handle(&mut app, ctrl(KeyCode::Char('r'))),
+            Action::Reload(_)
+        ));
+        app.spec = None;
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('R')),
+            Action::Nothing
+        ));
+    }
+
+    #[test]
+    fn command_enter_executes() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.should_quit);
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char(':'));
+        for c in "sql".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Action::SwitchView(ViewKind::Sql)
+        ));
+    }
+
+    #[test]
+    fn filter_typing_and_esc() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.filter_text, "sv");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.filter_text.is_empty());
+    }
+
+    #[test]
+    fn enter_inspector_and_esc() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::Inspector);
+        assert!(app.inspector.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Focus::Table);
+        assert!(app.inspector.is_none());
+    }
+
+    #[test]
+    fn y_shows_id() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.status.starts_with("id: "));
+    }
+
+    #[test]
+    fn run_view_action_keys() {
+        let mut app = run_app();
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(
+            app.modal,
+            Modal::Form {
+                kind: FormKind::Scale,
+                ..
+            }
+        ));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.open_monitor(), Action::OpenMonitor(_)));
+        assert!(matches!(app.modal, Modal::Monitor(_)));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('I')),
+            Action::OpenInvestigate(_)
+        ));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.modal, Modal::NatAudit { .. }));
+    }
+
+    #[test]
+    fn ma_view_action_keys() {
+        let mut app = ma_app();
+        press(&mut app, KeyCode::Char('w'));
+        assert!(matches!(
+            app.modal,
+            Modal::Form {
+                kind: FormKind::Window,
+                ..
+            }
+        ));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('u'));
+        assert!(matches!(app.modal, Modal::Diff { .. }));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(matches!(
+            app.modal,
+            Modal::Form {
+                kind: FormKind::Reschedule,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn maintenance_keys_guarded_on_cai() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('u'));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains("sql/redis/alloydb"));
+    }
+
+    #[test]
+    fn form_modal_esc_and_commit() {
+        let mut app = ma_app();
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+        press(&mut app, KeyCode::Char('w'));
+        for c in "SUN 2".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Diff { .. }));
+    }
+
+    #[test]
+    fn diff_modal_esc_and_confirm() {
+        let mut app = ma_app();
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+        press(&mut app, KeyCode::Char('u'));
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Action::Apply { .. }
+        ));
+    }
+
+    #[test]
+    fn nataudit_modal_closes() {
+        let mut app = run_app();
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.modal, Modal::NatAudit { .. }));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn monitor_modal_keys() {
+        let mut app = run_app();
+        app.open_monitor();
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.tab == crate::app::MonitorTab::Logs));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char(']')),
+            Action::RefreshMonitor
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('s')),
+            Action::RefreshMonitor
+        ));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn investigate_modal_keys() {
+        let mut app = run_app();
+        app.open_investigate();
+        press(&mut app, KeyCode::Tab);
+        assert!(
+            matches!(&app.modal, Modal::Investigate(s) if s.tab == crate::app::InvestigateTab::Alerts)
+        );
+        assert!(matches!(
+            press(&mut app, KeyCode::Char(']')),
+            Action::RefreshInvestigate
+        ));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+    }
+}
