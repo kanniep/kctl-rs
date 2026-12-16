@@ -33,10 +33,12 @@ use kctl_resources::{
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LOG_CAP: usize = 500;
 
+mod columns;
 mod filter;
 mod parse;
 mod types;
 
+pub use columns::*;
 pub use filter::*;
 pub use parse::*;
 use parse::{parse_deny_form, parse_reschedule_form, parse_scale_form, parse_window_form};
@@ -124,6 +126,8 @@ pub struct App {
     pub theme: crate::theme::Palette,
     /// Compact table mode (Ctrl-e): drop secondary columns.
     pub compact: bool,
+    /// Per-view user column layouts (:layout); empty = view defaults.
+    pub layouts: Vec<(ViewKind, Vec<String>)>,
     pub profile_name: String,
     pub quota_label: String,
 }
@@ -214,6 +218,7 @@ impl App {
             view_history: vec![],
             theme: crate::theme::Palette::default(),
             compact: false,
+            layouts: vec![],
             profile_name,
             quota_label,
         }
@@ -1076,6 +1081,27 @@ impl App {
         });
     }
 
+    /// Columns for the current view: user :layout order, or the view default.
+    pub fn active_columns(&self) -> Vec<Column> {
+        let defaults = default_columns(self.view);
+        if let Some((_, keys)) = self.layouts.iter().find(|(v, _)| *v == self.view) {
+            keys.iter()
+                .filter_map(|k| defaults.iter().find(|c| c.key == k).copied())
+                .collect()
+        } else {
+            defaults
+        }
+    }
+
+    /// Store a user column layout for the current view.
+    pub fn set_layout(&mut self, keys: Vec<String>) {
+        if let Some(entry) = self.layouts.iter_mut().find(|(v, _)| *v == self.view) {
+            entry.1 = keys;
+        } else {
+            self.layouts.push((self.view, keys));
+        }
+    }
+
     pub fn execute_command(&mut self, cmd: Command) -> Action {
         match cmd {
             Command::Quit => {
@@ -1085,6 +1111,17 @@ impl App {
             Command::View(v) => Action::SwitchView(v),
             Command::Scope(spec) => Action::Reload(spec),
             Command::Profile(name) => Action::LoadProfile(name),
+            Command::Layout(raw) => {
+                match parse_layout(&raw, self.view) {
+                    Ok(keys) => {
+                        let n = keys.len();
+                        self.set_layout(keys);
+                        self.status = format!("layout: {n} columns — :layout default to reset");
+                    }
+                    Err(e) => self.status = e,
+                }
+                Action::Nothing
+            }
         }
     }
 

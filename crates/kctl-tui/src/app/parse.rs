@@ -17,6 +17,7 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
             .map(Command::View)
             .map_err(|e| e.to_string()),
         "scope" => parse_scope_arg(rest).map(Command::Scope),
+        "layout" => Ok(Command::Layout(rest.to_string())),
         "profile" => {
             if rest.is_empty() {
                 Err("usage: profile <name>".into())

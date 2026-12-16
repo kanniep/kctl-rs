@@ -652,6 +652,19 @@ mod tests {
     }
 
     #[test]
+    fn layout_command_sets_columns() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char(':'));
+        for c in "layout name,state".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        let keys: Vec<&str> = app.active_columns().iter().map(|c| c.key).collect();
+        assert_eq!(keys, vec!["name", "state"]);
+        assert!(app.status.contains("layout"));
+    }
+
+    #[test]
     fn explain_key_opens_modal() {
         let mut app = cai_app();
         press(&mut app, KeyCode::Char('X'));

@@ -10,7 +10,7 @@ use tui_scrollview::ScrollView;
 use tui_tree_widget::Tree;
 
 use crate::app::{
-    App, Focus, FormKind, InputMode, Modal, Row as DataRow, SPINNER, ViewKind, short_type,
+    App, Column, Focus, FormKind, InputMode, Modal, SPINNER, ViewKind, Width, cell_value,
 };
 use crate::theme::Palette;
 use kctl_core::thresholds::{Band, min_instances_band};
@@ -198,73 +198,22 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
     if app.compact {
         title.push_str("· compact ");
     }
-    let run_view = app.view == ViewKind::Run;
-    let ma_view = app.view.service().is_some();
-    let (headers, widths, hide): (Vec<&str>, Vec<Constraint>, Vec<usize>) = if run_view {
-        (
-            vec![
-                "SEL", "PROJECT", "LOCATION", "KIND", "NAME", "MIN", "MAX", "INGRESS", "STATUS",
-            ],
-            vec![
-                Constraint::Length(4),
-                Constraint::Length(18),
-                Constraint::Length(17),
-                Constraint::Length(8),
-                Constraint::Min(12),
-                Constraint::Length(7),
-                Constraint::Length(7),
-                Constraint::Length(30),
-                Constraint::Length(12),
-            ],
-            vec![1, 2, 3, 7],
-        )
-    } else if ma_view {
-        (
-            vec![
-                "SEL", "PROJECT", "LOCATION", "NAME", "VERSION", "WINDOW", "STATUS",
-            ],
-            vec![
-                Constraint::Length(4),
-                Constraint::Length(18),
-                Constraint::Length(17),
-                Constraint::Min(14),
-                Constraint::Length(14),
-                Constraint::Length(20),
-                Constraint::Length(17),
-            ],
-            vec![1, 2, 5],
-        )
-    } else {
-        (
-            vec!["SEL", "PROJECT", "TYPE", "LOCATION", "NAME", "STATE"],
-            vec![
-                Constraint::Length(4),
-                Constraint::Length(20),
-                Constraint::Length(24),
-                Constraint::Length(18),
-                Constraint::Min(16),
-                Constraint::Length(10),
-            ],
-            vec![1, 3],
-        )
-    };
-    // Compact mode (Ctrl-e) drops secondary columns for a dense one-line view.
+    // Data-driven columns: user :layout order (or view default); compact mode
+    // hides secondary columns. The renderer is a thin driver over columns.rs.
+    let columns = app.active_columns();
     let compact = app.compact;
-    let keep = |i: usize| !compact || !hide.contains(&i);
-    let header = Row::new(
-        headers
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| keep(*i))
-            .map(|(_, h)| Cell::from(*h))
-            .collect::<Vec<_>>(),
-    )
-    .style(Style::default().add_modifier(Modifier::BOLD));
-    let widths: Vec<Constraint> = widths
+    let cols: Vec<Column> = columns
         .into_iter()
-        .enumerate()
-        .filter(|(i, _)| keep(*i))
-        .map(|(_, w)| w)
+        .filter(|c| !compact || !c.secondary)
+        .collect();
+    let header = Row::new(cols.iter().map(|c| Cell::from(c.title)).collect::<Vec<_>>())
+        .style(Style::default().add_modifier(Modifier::BOLD));
+    let widths: Vec<Constraint> = cols
+        .iter()
+        .map(|c| match c.width {
+            Width::Fixed(n) => Constraint::Length(n),
+            Width::Min(n) => Constraint::Min(n),
+        })
         .collect();
     // Window to the visible viewport: construct only ~viewport rows per frame
     // instead of the whole filtered fleet (ratatui paints only the viewport).
@@ -287,66 +236,47 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 "[ ]"
             };
-            let cells: Vec<Cell> = if let Some(run) = row.run() {
-                let status = run.status_display();
-                let color = if status == "RECONCILING" {
-                    app.theme.warn
-                } else {
-                    app.theme.ok
-                };
-                let min_color = match min_instances_band(run.min_instances) {
-                    Band::Ok => app.theme.ok,
-                    Band::Warn => app.theme.warn,
-                    Band::Critical => app.theme.error,
-                };
-                vec![
-                    Cell::from(marker),
-                    Cell::from(run.project.as_str()),
-                    Cell::from(run.location.as_str()),
-                    Cell::from(run.kind.label()),
-                    Cell::from(run.name.as_str()),
-                    Cell::from(run.min_display()).fg(min_color),
-                    Cell::from(run.max_display()),
-                    Cell::from(run.ingress.as_deref().unwrap_or("-")),
-                    Cell::from(status).fg(color),
-                ]
-            } else if let Some(ma) = row.ma() {
-                let color = match ma.status.as_str() {
-                    "UPDATE_AVAILABLE" => app.theme.warn,
-                    "NO_WINDOW" => app.theme.error,
-                    "SCHEDULED" => app.theme.info,
-                    _ => app.theme.ok,
-                };
-                vec![
-                    Cell::from(marker),
-                    Cell::from(ma.project.as_str()),
-                    Cell::from(ma.location.as_str()),
-                    Cell::from(ma.name.as_str()),
-                    Cell::from(ma.current_version.as_deref().unwrap_or("-")),
-                    Cell::from(ma.window_display()),
-                    Cell::from(ma.status.as_str()).fg(color),
-                ]
-            } else {
-                vec![
-                    Cell::from(marker),
-                    Cell::from(row.project()),
-                    Cell::from(short_type(match row {
-                        DataRow::Cai(a) => a.asset_type.as_str(),
-                        _ => "",
-                    })),
-                    Cell::from(row.location()),
-                    Cell::from(row.name()),
-                    Cell::from(row.state()),
-                ]
-            };
-            Row::new(
-                cells
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(i, _)| keep(*i))
-                    .map(|(_, c)| c)
-                    .collect::<Vec<_>>(),
-            )
+            let cells: Vec<Cell> = cols
+                .iter()
+                .map(|c| {
+                    if c.key == "sel" {
+                        return Cell::from(marker);
+                    }
+                    let cell = Cell::from(cell_value(row, c.key));
+                    match c.key {
+                        "min" => {
+                            let color = match row.run().map(|r| min_instances_band(r.min_instances))
+                            {
+                                Some(Band::Warn) => app.theme.warn,
+                                Some(Band::Critical) => app.theme.error,
+                                _ => app.theme.ok,
+                            };
+                            cell.fg(color)
+                        }
+                        "status" => {
+                            let color = if let Some(run) = row.run() {
+                                if run.status_display() == "RECONCILING" {
+                                    app.theme.warn
+                                } else {
+                                    app.theme.ok
+                                }
+                            } else if let Some(ma) = row.ma() {
+                                match ma.status.as_str() {
+                                    "UPDATE_AVAILABLE" => app.theme.warn,
+                                    "NO_WINDOW" => app.theme.error,
+                                    "SCHEDULED" => app.theme.info,
+                                    _ => app.theme.ok,
+                                }
+                            } else {
+                                app.theme.ok
+                            };
+                            cell.fg(color)
+                        }
+                        _ => cell,
+                    }
+                })
+                .collect();
+            Row::new(cells)
         })
         .collect();
     let table = Table::new(rows, widths)
@@ -641,7 +571,7 @@ fn render_diff(
 fn render_help(f: &mut Frame, area: Rect) {
     let rect = popup(area, 70, 76);
     f.render_widget(Clear, rect);
-    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n  : palette - Tab completes, Up/Down select, Enter runs\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter: text, ~fuzzy, a|b, key=val, min>0, label:k=v; Esc clears\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all; Ctrl-e compact\n  S cycle sort column/direction; - back to previous view\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nInvestigation (run/sql/redis/alloydb views)\n  I root-cause cockpit: error groups + alerts + slow traces\n  Tab errors/alerts/traces; Enter drill (trace waterfall + logs)\n  [ ] range; r refresh; Esc back/close. Works without tracing.\n\nDiagnose\n  X per-resource explain: ranked findings from config + logs + alerts\n  j/k scroll; r refresh; Esc close\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  --readonly / defaults.readonly disables all mutations\n  q quit   ? this help";
+    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n  : palette - Tab completes, Up/Down select, Enter runs\n  :layout name,min,status reorder/hide columns (:layout default resets)\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter: text, ~fuzzy, a|b, key=val, min>0, label:k=v; Esc clears\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all; Ctrl-e compact\n  S cycle sort column/direction; - back to previous view\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nInvestigation (run/sql/redis/alloydb views)\n  I root-cause cockpit: error groups + alerts + slow traces\n  Tab errors/alerts/traces; Enter drill (trace waterfall + logs)\n  [ ] range; r refresh; Esc back/close. Works without tracing.\n\nDiagnose\n  X per-resource explain: ranked findings from config + logs + alerts\n  j/k scroll; r refresh; Esc close\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  --readonly / defaults.readonly disables all mutations\n  q quit   ? this help";
     let p = Paragraph::new(text)
         .block(Block::bordered().title(Line::from(" Keybindings — Esc to close ").bold()))
         .wrap(Wrap { trim: true });

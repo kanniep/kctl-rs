@@ -249,6 +249,8 @@ pub enum Command {
     View(ViewKind),
     Scope(ScopeSpec),
     Profile(String),
+    /// Set the current view's column layout (raw :layout argument).
+    Layout(String),
 }
 
 /// Side effects the event loop must perform after a key/command.
