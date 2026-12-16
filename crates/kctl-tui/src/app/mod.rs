@@ -1050,6 +1050,16 @@ impl App {
         }
     }
 
+    /// Open the Pulse health dashboard for the current investigation (`P` key).
+    pub fn investigate_pulse(&mut self) {
+        if let Modal::Investigate(s) = &mut self.modal
+            && let Some(d) = &s.data
+        {
+            s.drill = Some(InvestigateDrill::Pulse(kctl_resources::pulse::pulse(d)));
+            s.drill_scroll = 0;
+        }
+    }
+
     /// Enter drills into the selected trace (waterfall + logs) or error group (logs).
     pub fn investigate_enter(&mut self) -> Action {
         if let Modal::Investigate(s) = &mut self.modal {
@@ -2055,6 +2065,24 @@ mod tests {
         assert!(matches!(&app.modal, Modal::Investigate(s) if s.drill.is_none()));
         app.investigate_back();
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn investigate_pulse_opens_drill() {
+        let mut app = run_app(&["app-pro"]);
+        app.open_investigate();
+        let generation = app.generation;
+        app.apply(AppEvent::InvestigateData {
+            generation,
+            data: investigation_fixture(),
+        });
+        app.investigate_pulse();
+        assert!(matches!(
+            &app.modal,
+            Modal::Investigate(s) if matches!(s.drill, Some(InvestigateDrill::Pulse(_)))
+        ));
+        app.investigate_back();
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.drill.is_none()));
     }
 
     #[test]

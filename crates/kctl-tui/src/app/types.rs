@@ -484,6 +484,7 @@ pub enum InvestigateDrill {
         name: String,
         logs: Vec<LogEntry>,
     },
+    Pulse(kctl_resources::pulse::Pulse),
 }
 
 /// Root-cause investigation drill-down for one resource (error-group board centerpiece).

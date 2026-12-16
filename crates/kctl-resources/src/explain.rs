@@ -58,7 +58,7 @@ fn is_error_severity(sev: &str) -> bool {
     )
 }
 
-fn alert_firing(state: &str) -> bool {
+pub(crate) fn alert_firing(state: &str) -> bool {
     !matches!(
         state.to_ascii_uppercase().as_str(),
         "CLOSED" | "RESOLVED" | "OK"

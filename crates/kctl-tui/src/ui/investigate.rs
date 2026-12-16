@@ -109,12 +109,60 @@ fn render_investigate_drill(
             }
             lines
         }
+        crate::app::InvestigateDrill::Pulse(p) => render_pulse_lines(p, theme),
     };
     let p = Paragraph::new(lines)
         .block(Block::bordered().title(Line::from(" Drill-down — Esc back ").bold()))
         .scroll((scroll, 0))
         .wrap(Wrap { trim: false });
     f.render_widget(p, area);
+}
+
+fn render_pulse_lines(p: &kctl_resources::pulse::Pulse, theme: &Palette) -> Vec<Line<'static>> {
+    use kctl_resources::pulse::Health;
+    let (label, color) = match p.health {
+        Health::Critical => ("CRITICAL", theme.error),
+        Health::Degraded => ("DEGRADED", theme.warn),
+        Health::Healthy => ("HEALTHY", theme.ok),
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(" Health: "),
+            Span::styled(label, Style::default().fg(color).bold()),
+        ]),
+        Line::from(""),
+        Line::from(format!(" Firing alerts:   {}", p.firing_alerts)),
+        Line::from(format!(
+            " Error groups:    {} ({} occurrences)",
+            p.error_groups, p.error_occurrences
+        )),
+        Line::from(format!(
+            " Slow traces:     {} (slowest {:.0}ms)",
+            p.slow_traces, p.slowest_ms
+        )),
+        Line::from(""),
+    ];
+    if let Some(a) = &p.top_alert {
+        lines.push(Line::from(format!(" Top alert:       {a}")));
+    }
+    if let Some(e) = &p.top_error {
+        lines.push(Line::from(format!(" Top error:       {e}")));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!(
+        " Tracing: {}   Error Reporting: {}",
+        if p.tracing_available {
+            "available"
+        } else {
+            "disabled"
+        },
+        if p.error_reporting_available {
+            "available"
+        } else {
+            "logs fallback"
+        },
+    )));
+    lines
 }
 
 pub(super) fn render_investigate(
@@ -126,7 +174,7 @@ pub(super) fn render_investigate(
     let rect = popup(area, 94, 90);
     f.render_widget(Clear, rect);
     let title = format!(
-        " Investigate: {} — {}  [Tab] errors/alerts/traces  [Enter] drill  [/] range  [r] refresh  [Esc] back ",
+        " Investigate: {} — {}  [Tab] errors/alerts/traces  [Enter] drill  [P] pulse  [/] range  [r] refresh  [Esc] back ",
         state.target.display,
         state.range.label()
     );

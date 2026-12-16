@@ -15,6 +15,7 @@ pub mod investigate;
 pub mod maintenance;
 pub mod observability;
 pub mod plan;
+pub mod pulse;
 
 pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
 pub use cai::{CaiAdapter, CaiAsset, CaiFilter};

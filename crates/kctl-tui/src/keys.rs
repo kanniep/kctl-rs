@@ -294,6 +294,10 @@ fn handle_investigate_key(app: &mut App, key: KeyEvent) -> Action {
             app.investigate_cycle_refresh();
             Action::Nothing
         }
+        KeyCode::Char('P') => {
+            app.investigate_pulse();
+            Action::Nothing
+        }
         KeyCode::Enter => app.investigate_enter(),
         KeyCode::Char('j') | KeyCode::Down => {
             app.investigate_nav(1);
