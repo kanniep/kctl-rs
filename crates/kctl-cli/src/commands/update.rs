@@ -128,7 +128,7 @@ pub fn extract_kctl_bytes(tar_gz: &[u8]) -> anyhow::Result<Vec<u8>> {
         let mut e = entry?;
         let path = e.path()?.to_path_buf();
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname == "kctl" && e.header().entry_type().is_file() {
+        if (fname == "kctl" || fname == "kctl.exe") && e.header().entry_type().is_file() {
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut e, &mut buf)?;
             if buf.is_empty() {
@@ -159,7 +159,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Atomically replace target_exe with new_bytes (same-dir temp + rename, 0755).
+/// Atomically replace target_exe with new_bytes (same-dir temp + rename; 0755 on
+/// Unix, rename-aside on Windows where a running executable is locked).
 pub async fn atomic_replace(new_bytes: &[u8], target_exe: &Path) -> anyhow::Result<()> {
     let dir = target_exe
         .parent()
@@ -170,8 +171,26 @@ pub async fn atomic_replace(new_bytes: &[u8], target_exe: &Path) -> anyhow::Resu
     {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).await?;
+        tokio::fs::rename(&tmp, target_exe).await?;
     }
-    tokio::fs::rename(&tmp, target_exe).await?;
+    #[cfg(windows)]
+    {
+        // Windows locks a running executable: it cannot be overwritten or deleted,
+        // but it CAN be renamed. Move the running exe aside, then move the new one
+        // into place; roll back if the second rename fails so a working binary remains.
+        let stem = target_exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("kctl");
+        let old = dir.join(format!("{stem}.old"));
+        let _ = tokio::fs::remove_file(&old).await;
+        tokio::fs::rename(target_exe, &old).await?;
+        if let Err(e) = tokio::fs::rename(&tmp, target_exe).await {
+            let _ = tokio::fs::rename(&old, target_exe).await;
+            return Err(e.into());
+        }
+        let _ = tokio::fs::remove_file(&old).await;
+    }
     Ok(())
 }
 
@@ -694,6 +713,23 @@ mod integration {
             format!("{}/kctl-linux-amd64.tar.gz", server.uri())
         );
         assert_eq!(asset.sha256.as_deref(), Some("cafe"));
+    }
+
+    #[test]
+    fn extract_accepts_windows_exe_name() {
+        let payload: &[u8] = b"windows-kctl-binary";
+        let mut buf = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::default());
+            let mut ar = tar::Builder::new(gz);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_entry_type(tar::EntryType::Regular);
+            ar.append_data(&mut hdr, "kctl.exe", payload).unwrap();
+            ar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(extract_kctl_bytes(&buf).unwrap(), payload);
     }
 
     #[tokio::test]
