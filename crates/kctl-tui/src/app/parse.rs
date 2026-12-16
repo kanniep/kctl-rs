@@ -18,6 +18,14 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
             .map_err(|e| e.to_string()),
         "scope" => parse_scope_arg(rest).map(Command::Scope),
         "layout" => Ok(Command::Layout(rest.to_string())),
+        "bookmark" => Ok(Command::Bookmark(rest.to_string())),
+        "go" => {
+            if rest.is_empty() {
+                Err("usage: go <name>".into())
+            } else {
+                Ok(Command::Go(rest.to_string()))
+            }
+        }
         "profile" => {
             if rest.is_empty() {
                 Err("usage: profile <name>".into())
@@ -49,6 +57,8 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("alloydb", "AlloyDB clusters", false),
     ("scope", "org/<id> | folder/<id> | proj/<id>", true),
     ("profile", "profile <name>", true),
+    ("bookmark", "save current scope as <name>", true),
+    ("go", "jump to bookmark <name>", true),
     ("quit", "exit kctl", false),
 ];
 
@@ -307,12 +317,27 @@ mod suggestion_tests {
     #[test]
     fn empty_lists_all_commands() {
         let t = texts("");
-        assert_eq!(t.len(), 8);
+        assert_eq!(t.len(), 10);
         for c in ["cai", "run", "sql", "redis", "alloydb", "quit"] {
             assert!(t.iter().any(|x| x == c), "missing {c}");
         }
         assert!(t.iter().any(|x| x == "scope "));
         assert!(t.iter().any(|x| x == "profile "));
+        assert!(t.iter().any(|x| x == "bookmark "));
+        assert!(t.iter().any(|x| x == "go "));
+    }
+
+    #[test]
+    fn bookmark_and_go_commands_parse() {
+        assert!(matches!(
+            parse_command("bookmark prod"),
+            Ok(Command::Bookmark(s)) if s == "prod"
+        ));
+        assert!(matches!(
+            parse_command("go prod"),
+            Ok(Command::Go(s)) if s == "prod"
+        ));
+        assert!(parse_command("go").is_err());
     }
 
     #[test]

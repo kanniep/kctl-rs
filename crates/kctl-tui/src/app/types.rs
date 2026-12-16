@@ -262,6 +262,10 @@ pub enum Command {
     Profile(String),
     /// Set the current view's column layout (raw :layout argument).
     Layout(String),
+    /// Save the current scope as a named bookmark (`:bookmark <name>`).
+    Bookmark(String),
+    /// Jump to a saved bookmark scope (`:go <name>`).
+    Go(String),
 }
 
 /// Side effects the event loop must perform after a key/command.
@@ -294,6 +298,8 @@ pub enum Action {
     },
     /// Persist per-view column layouts to config (view key -> column keys).
     SaveLayouts(std::collections::BTreeMap<String, Vec<String>>),
+    /// Persist named scope bookmarks to config (name -> scope string).
+    SaveBookmarks(std::collections::BTreeMap<String, String>),
 }
 
 /// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.

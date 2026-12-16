@@ -128,6 +128,8 @@ pub struct App {
     pub compact: bool,
     /// Per-view user column layouts (:layout); empty = view defaults.
     pub layouts: Vec<(ViewKind, Vec<String>)>,
+    /// Named scope bookmarks (`:bookmark <name>` / `:go <name>`); persisted to config.
+    pub bookmarks: std::collections::BTreeMap<String, String>,
     pub profile_name: String,
     pub quota_label: String,
 }
@@ -208,6 +210,7 @@ impl App {
             drawer_scroll: 0,
             ops: vec![],
             log: VecDeque::new(),
+            bookmarks: std::collections::BTreeMap::new(),
             loading: false,
             spinner: 0,
             status: String::new(),
@@ -1082,6 +1085,18 @@ impl App {
     /// Recompute command-palette suggestions from the current input.
     pub fn refresh_suggestions(&mut self) {
         self.suggestions = command_suggestions(self.input.value());
+        if let Some(rest) = self.input.value().trim_start().strip_prefix("go ") {
+            let prefix = rest.trim_start();
+            self.suggestions = self
+                .bookmarks
+                .iter()
+                .filter(|(name, _)| name.starts_with(prefix))
+                .map(|(name, _)| Suggestion {
+                    text: format!("go {name}"),
+                    hint: "saved scope",
+                })
+                .collect();
+        }
         self.suggestion_sel = 0;
     }
 
@@ -1178,6 +1193,11 @@ impl App {
         }
     }
 
+    /// Load persisted bookmarks (name -> scope string).
+    pub fn load_bookmarks(&mut self, map: &std::collections::BTreeMap<String, String>) {
+        self.bookmarks = map.clone();
+    }
+
     pub fn execute_command(&mut self, cmd: Command) -> Action {
         match cmd {
             Command::Quit => {
@@ -1198,6 +1218,41 @@ impl App {
                 }
                 Action::SaveLayouts(self.layouts_to_config())
             }
+            Command::Bookmark(name) => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.status = "usage: :bookmark <name> (saves the current scope)".into();
+                    return Action::Nothing;
+                }
+                match &self.spec {
+                    Some(spec) => {
+                        let s = scope_string(spec);
+                        self.bookmarks.insert(name.clone(), s.clone());
+                        self.status = format!("bookmark '{name}' -> {s}");
+                        Action::SaveBookmarks(self.bookmarks.clone())
+                    }
+                    None => {
+                        self.status = "set a scope first: :scope org/<id>".into();
+                        Action::Nothing
+                    }
+                }
+            }
+            Command::Go(name) => {
+                let name = name.trim();
+                match self.bookmarks.get(name) {
+                    Some(s) => match parse_command(&format!("scope {s}")) {
+                        Ok(Command::Scope(spec)) => Action::Reload(spec),
+                        _ => {
+                            self.status = format!("bookmark '{name}' is invalid");
+                            Action::Nothing
+                        }
+                    },
+                    None => {
+                        self.status = format!("no bookmark '{name}' — :bookmark <name> to save");
+                        Action::Nothing
+                    }
+                }
+            }
         }
     }
 
@@ -1206,6 +1261,17 @@ impl App {
             self.log.pop_front();
         }
         self.log.push_back(msg);
+    }
+}
+
+/// Canonical scope string for a spec (reverse of parse_scope_arg), for bookmarks.
+fn scope_string(spec: &ScopeSpec) -> String {
+    if let Some(org) = &spec.org {
+        format!("org/{org}")
+    } else if !spec.folders.is_empty() {
+        format!("folder/{}", spec.folders.join(","))
+    } else {
+        format!("proj/{}", spec.projects.join(","))
     }
 }
 
@@ -1279,6 +1345,25 @@ mod tests {
         app2.load_layouts(&bad);
         let keys: Vec<&str> = app2.active_columns().iter().map(|c| c.key).collect();
         assert_eq!(keys, vec!["name", "min", "status"]);
+    }
+
+    #[test]
+    fn bookmark_save_go_and_suggestions() {
+        let mut app = loaded_app();
+        let action = app.execute_command(Command::Bookmark("prod".into()));
+        assert!(matches!(action, Action::SaveBookmarks(_)));
+        assert_eq!(app.bookmarks.get("prod").unwrap(), "org/1");
+        assert!(matches!(
+            app.execute_command(Command::Go("prod".into())),
+            Action::Reload(_)
+        ));
+        assert!(matches!(
+            app.execute_command(Command::Go("missing".into())),
+            Action::Nothing
+        ));
+        app.input = Input::new("go pr".into());
+        app.refresh_suggestions();
+        assert!(app.suggestions.iter().any(|s| s.text == "go prod"));
     }
 
     fn loaded_app() -> App {

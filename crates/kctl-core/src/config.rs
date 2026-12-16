@@ -49,6 +49,8 @@ pub struct Defaults {
     pub skin: Option<String>,
     /// Persisted per-view TUI column layouts (view key -> ordered column keys).
     pub layouts: BTreeMap<String, Vec<String>>,
+    /// Named scope bookmarks (name -> scope string, e.g. "org/123"); :bookmark / :go.
+    pub bookmarks: BTreeMap<String, String>,
 }
 
 impl Default for Defaults {
@@ -62,6 +64,7 @@ impl Default for Defaults {
             readonly: false,
             skin: None,
             layouts: BTreeMap::new(),
+            bookmarks: BTreeMap::new(),
         }
     }
 }
@@ -333,6 +336,20 @@ mod tests {
         assert!(cfg.defaults.update_check);
         assert_eq!(cfg.defaults.report_dir, "./reports");
         assert!(cfg.defaults.quota_project.is_none());
+    }
+
+    #[tokio::test]
+    async fn bookmarks_persist_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        assert!(cfg.defaults.bookmarks.is_empty());
+        cfg.defaults
+            .bookmarks
+            .insert("prod".into(), "org/123".into());
+        write_config_to(dir.path(), &cfg).await.unwrap();
+        let loaded = load_config_from(dir.path()).await.unwrap();
+        assert_eq!(loaded.defaults.bookmarks.get("prod").unwrap(), "org/123");
+        assert!(!dir.path().join(".config.toml.tmp").exists());
     }
 
     #[tokio::test]

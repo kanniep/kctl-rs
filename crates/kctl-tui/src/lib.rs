@@ -71,6 +71,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         None => theme::Palette::from_env(),
     };
     app.load_layouts(&cfg.defaults.layouts);
+    app.load_bookmarks(&cfg.defaults.bookmarks);
     let initial = match opts.scope {
         Some(spec) => Some(spec),
         None => default_scope(profile.as_ref()).await,
@@ -248,6 +249,7 @@ pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Resu
         None => theme::Palette::from_env(),
     };
     app.load_layouts(&cfg.defaults.layouts);
+    app.load_bookmarks(&cfg.defaults.bookmarks);
     if let Some(spec) = opts.scope {
         app.set_scope(spec);
     }
@@ -495,6 +497,14 @@ where
                 tokio::spawn(async move {
                     if let Ok(mut cfg) = kctl_core::config::load_config().await {
                         cfg.defaults.layouts = layouts;
+                        let _ = kctl_core::config::write_config(&cfg).await;
+                    }
+                });
+            }
+            Action::SaveBookmarks(bookmarks) => {
+                tokio::spawn(async move {
+                    if let Ok(mut cfg) = kctl_core::config::load_config().await {
+                        cfg.defaults.bookmarks = bookmarks;
                         let _ = kctl_core::config::write_config(&cfg).await;
                     }
                 });
