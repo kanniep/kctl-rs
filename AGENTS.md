@@ -50,10 +50,30 @@ Run the unified gate before tagging a release — it must exit 0:
 scripts/quality-gate.sh
 ```
 Required: `fmt --check`, `clippy -D warnings`, `cargo test --workspace`,
-`cargo llvm-cov --fail-under-lines 80`, `cargo deny check`
-(advisories/licenses/bans/sources), and the zero-org-branding grep.
-`cargo audit` and `gitleaks` also run when installed.
+`cargo llvm-cov --fail-under-lines 80`, `rustdoc -D warnings`, `cargo deny check`
+(advisories/licenses/bans/sources), the zero-org-branding grep, and MSRV (1.88).
+`typos`, strict `insta --check`, `cargo audit`, and `gitleaks` also run when installed.
 
 CI mirrors this in `.github/workflows/quality-gate.yml` (reusable). `release.yml`
 calls it as a `gate` job that `build` (and thus `release`) `needs`, so a `v*` tag
 cannot publish unless tests, formatting, coverage, and every security scan pass.
+
+### Full gate suite
+- **Every push/PR** (`ci.yml`): fmt/clippy/tests on ubuntu+macos+windows,
+  coverage >=80%, strict insta (`--check --unreferenced=reject`), typos,
+  dependency-review (PRs). `security.yml`: gitleaks, RustSec audit, cargo-deny,
+  zero-org-branding.
+- **Invariant lints** (compile-time): `forbid(unsafe_code)` in core/resources;
+  `deny(clippy::print_stdout/print_stderr)` in core/gcp/resources; workspace
+  `clippy::{dbg_macro,todo,unimplemented}=deny` + `rustdoc::broken_intra_doc_links=deny`.
+- **MSRV**: `rust-version = 1.88` verified by a dedicated CI job + local gate.
+- **Scheduled depth**: `fuzz.yml` (weekly libFuzzer on parsers + config),
+  `mutants.yml` (monthly cargo-mutants on core/resources), `scorecard.yml`
+  (OpenSSF Scorecard). Dependabot keeps cargo + actions patched weekly.
+- **Release integrity**: actions pinned to commit SHA; release tarballs get
+  SLSA build-provenance attestation (`attest-build-provenance`) + SHA256SUMS.
+
+### Branch protection (GitHub repo settings — not in code)
+Protect `main`: require a PR plus the `CI`, `Security`, and `Quality Gate` checks
+to pass before merge, require branches up to date, and block force-pushes. This
+makes the gate mandatory for contributors, not just for releases.
