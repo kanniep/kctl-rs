@@ -48,6 +48,11 @@ Running `kctl` on a TTY opens the interactive explorer. Keys are view-guarded wh
 | o | toggle background LRO ops drawer |
 | m | cycle mode filter (pro/stg/dev) |
 | R or Ctrl-r | reload current scope |
+| j / k (arrows) | navigate rows; g/G top/bottom; PgUp/PgDn page |
+| S | cycle table sort column + direction |
+| - | back to previous view (breadcrumb trail in status bar) |
+| Ctrl-e | toggle compact table (dense columns) |
+| mouse wheel | scroll focused pane / ops drawer / explain modal |
 | q | quit |
 
 **Actions** (guarded by view)
@@ -67,6 +72,8 @@ Running `kctl` on a TTY opens the interactive explorer. Keys are view-guarded wh
 **Command palette** (`:`): `cai` / `run` / `sql` / `redis` / `alloydb` switch views; `scope org/<id>`, `scope folder/<id,...>`, `scope proj/<id,...>` change scope; `profile <name>` switch profile; `q` quit. As you type, matching commands appear in a live suggestion list: **Tab** completes the highlighted entry, **Up/Down** move the selection, **Enter** runs it (e.g. `:sc` Tab -> `scope `, then `o` Tab -> `scope org/`).
 
 **Modals**: Enter confirms, Esc cancels (forms and dry-run diffs). Investigate: Tab cycles board/drill, `[` / `]` shrink/grow the time range, `r` refreshes. Monitor: Tab toggles metrics/logs. Explain (`X`): severity-ranked findings with recommendations, `r` refreshes logs+alerts, `j`/`k` scroll.
+
+**Skins**: semantic color palette selectable via `defaults.skin` in config or the `KCTL_SKIN` env var — `classic` (default), `catppuccin`, `dracula`. Threshold bands color the Cloud Run MIN cell (ok / warn / critical).
 
 ## Demo
 
