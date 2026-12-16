@@ -72,6 +72,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     };
     app.load_layouts(&cfg.defaults.layouts);
     app.load_bookmarks(&cfg.defaults.bookmarks);
+    app.ai = cfg.defaults.ai.clone();
     let initial = match opts.scope {
         Some(spec) => Some(spec),
         None => default_scope(profile.as_ref()).await,
@@ -253,6 +254,7 @@ pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Resu
     };
     app.load_layouts(&cfg.defaults.layouts);
     app.load_bookmarks(&cfg.defaults.bookmarks);
+    app.ai = cfg.defaults.ai.clone();
     if let Some(spec) = opts.scope {
         app.set_scope(spec);
     }
@@ -433,6 +435,31 @@ where
                     );
                 }
             }
+            Action::AiExplain {
+                facts,
+                findings,
+                generation,
+            } => match kctl_ai::Client::new(&app.ai) {
+                Ok(ai_client) => worker::spawn_ai_explain(
+                    ai_client,
+                    *facts,
+                    findings,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                ),
+                Err(e) => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(AppEvent::AiError {
+                                generation,
+                                message: e.to_string(),
+                            })
+                            .await;
+                    });
+                }
+            },
             Action::OpenInvestigate(target) => {
                 let range = match &app.modal {
                     Modal::Investigate(s) => s.range,

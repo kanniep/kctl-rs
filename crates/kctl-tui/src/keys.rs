@@ -273,6 +273,7 @@ fn handle_explain_key(app: &mut App, key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
         KeyCode::Char('r') => return app.explain_refresh(),
+        KeyCode::Char('A') => return app.explain_ai(),
         KeyCode::Char('j') | KeyCode::Down => app.explain_scroll(1),
         KeyCode::Char('k') | KeyCode::Up => app.explain_scroll(-1),
         KeyCode::PageDown => app.explain_scroll(10),

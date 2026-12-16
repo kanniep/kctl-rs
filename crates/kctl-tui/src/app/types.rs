@@ -234,6 +234,20 @@ pub enum AppEvent {
         generation: u64,
         findings: Vec<Finding>,
     },
+    /// A streamed AI narration content delta.
+    AiChunk {
+        generation: u64,
+        text: String,
+    },
+    /// AI narration stream finished.
+    AiDone {
+        generation: u64,
+    },
+    /// AI narration failed.
+    AiError {
+        generation: u64,
+        message: String,
+    },
     InvestigateData {
         generation: u64,
         data: Investigation,
@@ -303,6 +317,12 @@ pub enum Action {
         target: ObsTarget,
     },
     RefreshExplain,
+    /// Request AI narration of the current explain findings (A key).
+    AiExplain {
+        facts: Box<Facts>,
+        findings: Vec<Finding>,
+        generation: u64,
+    },
     OpenInvestigate(ObsTarget),
     RefreshInvestigate,
     DrillTrace {
@@ -477,6 +497,17 @@ impl MonitorState {
     }
 }
 
+/// Streaming AI narration state for the explain modal (A key).
+#[derive(Debug, Clone, Default)]
+pub struct AiNarration {
+    /// Accumulated narration text.
+    pub text: String,
+    /// Whether a stream is in flight.
+    pub loading: bool,
+    /// Error message if narration failed.
+    pub error: Option<String>,
+}
+
 /// Per-resource diagnostic findings (X key): pure explain() over facts + logs + alerts.
 #[derive(Debug)]
 pub struct ExplainState {
@@ -487,6 +518,8 @@ pub struct ExplainState {
     pub scroll: u16,
     pub loading: bool,
     pub generation: u64,
+    /// Optional AI narration (A key); None until requested.
+    pub ai: Option<AiNarration>,
 }
 
 impl ExplainState {
@@ -506,6 +539,7 @@ impl ExplainState {
             scroll: 0,
             loading,
             generation,
+            ai: None,
         }
     }
 }

@@ -301,6 +301,54 @@ pub fn spawn_explain(
     });
 }
 
+/// Spawn AI narration streaming for the explain modal (A key).
+pub fn spawn_ai_explain(
+    client: kctl_ai::Client,
+    facts: kctl_resources::explain::Facts,
+    findings: Vec<kctl_resources::explain::Finding>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let msgs = kctl_ai::explain::ai_prompt(&facts, &findings);
+        let resp = match client.chat_stream(&msgs, &[]).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx
+                    .send(AppEvent::AiError {
+                        generation,
+                        message: e.to_string(),
+                    })
+                    .await;
+                return;
+            }
+        };
+        use futures::StreamExt;
+        let mut stream = kctl_ai::provider::content_stream(resp);
+        while let Some(chunk) = stream.next().await {
+            if cancel.is_cancelled() {
+                return;
+            }
+            match chunk {
+                Ok(text) => {
+                    let _ = tx.send(AppEvent::AiChunk { generation, text }).await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(AppEvent::AiError {
+                            generation,
+                            message: e.to_string(),
+                        })
+                        .await;
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(AppEvent::AiDone { generation }).await;
+    });
+}
+
 /// Spawn an investigation gather (alerts + error groups + traces) for a resource.
 pub fn spawn_investigate(
     client: Arc<GcpClient>,

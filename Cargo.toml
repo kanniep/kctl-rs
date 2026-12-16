@@ -4,6 +4,7 @@ members = [
   "crates/kctl-core",
   "crates/kctl-gcp",
   "crates/kctl-resources",
+  "crates/kctl-ai",
   "crates/kctl-tui",
   "crates/kctl-cli",
 ]
@@ -24,6 +25,7 @@ repository = "https://github.com/kanniep/kctl-rs"
 kctl-core = { path = "crates/kctl-core" }
 kctl-gcp = { path = "crates/kctl-gcp" }
 kctl-resources = { path = "crates/kctl-resources" }
+kctl-ai = { path = "crates/kctl-ai" }
 kctl-tui = { path = "crates/kctl-tui" }
 
 # CLI & shell completions

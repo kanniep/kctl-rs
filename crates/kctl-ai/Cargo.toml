@@ -1,0 +1,28 @@
+[package]
+name = "kctl-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Provider-agnostic LLM client and agent-ready tool-calling types for kctl"
+
+[dependencies]
+kctl-core = { workspace = true }
+kctl-resources = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+webpki-root-certs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+wiremock = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

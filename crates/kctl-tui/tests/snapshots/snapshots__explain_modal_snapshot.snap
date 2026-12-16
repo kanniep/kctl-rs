@@ -6,7 +6,7 @@ expression: draw(&mut app)
 "┌ Scope [t] ─────────────────┐┌ Cloud Run — /: - ──────────────────────────────────────────────────────────────────────┐"
 "│▼ org/1                     ││  SEL  PROJECT  LOCATION KIND     NAME         MIN     MAX     INGRESS      STATUS      │"
 "│  ▶ Production              ││▶ [ ]  app-pro  asia-sou Service  api          2       10      INGRESS_TRAF READY       │"
-"│       ┌ Explain: Cloud Run service/api — [r] refresh  [j/k] scroll  [Esc] close ─────────────────────────────┐       │"
+"│       ┌ Explain: Cloud Run service/api — [r] refresh  [A] AI  [j/k] scroll  [Esc] close ─────────────────────┐       │"
 "│       │ 3 findings — 1 critical / 1 warning / 1 info                                                         │       │"
 "│       │CRITICAL No ready revision                                                                            │       │"
 "│       │latest_ready_revision is empty — service cannot serve traffic                                         │       │"

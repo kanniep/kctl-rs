@@ -34,6 +34,9 @@ pub struct ExplainArgs {
     /// Emit JSON.
     #[arg(long)]
     pub json: bool,
+    /// Append LLM narration (requires [defaults.ai] enabled + API key).
+    #[arg(long)]
+    pub ai: bool,
 }
 
 pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Result<()> {
@@ -43,7 +46,14 @@ pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Resu
     let now_str = jiff::Timestamp::now().to_string();
     let names: Vec<String> = args.resource.iter().cloned().collect();
 
-    let mut results: Vec<(String, Vec<Finding>)> = Vec::new();
+    let ai_client = if args.ai {
+        let cfg = kctl_core::config::load_config().await?;
+        Some(kctl_ai::Client::new(&cfg.defaults.ai)?)
+    } else {
+        None
+    };
+
+    let mut results: Vec<(String, Vec<Finding>, Option<String>)> = Vec::new();
     match service {
         ObsService::Run => {
             let filter = RunFilter {
@@ -57,10 +67,13 @@ pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Resu
                 let target = target_from_run(r);
                 let logs = fetch_logs(&client, &log_base, &target, None, None, args.limit).await?;
                 let alerts = list_alerts(&client, &mon_base, &r.project, None, 100).await?;
-                results.push((
-                    r.full_name.clone(),
-                    explain(&facts_from_run(r), &logs, &alerts, Some(&now_str)),
-                ));
+                let facts = facts_from_run(r);
+                let findings = explain(&facts, &logs, &alerts, Some(&now_str));
+                let narration = match &ai_client {
+                    Some(ac) => Some(kctl_ai::explain::narrate(ac, &facts, &findings).await?),
+                    None => None,
+                };
+                results.push((r.full_name.clone(), findings, narration));
             }
         }
         ma => {
@@ -80,10 +93,13 @@ pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Resu
                 let target = target_from_ma(m);
                 let logs = fetch_logs(&client, &log_base, &target, None, None, args.limit).await?;
                 let alerts = list_alerts(&client, &mon_base, &m.project, None, 100).await?;
-                results.push((
-                    m.full_name.clone(),
-                    explain(&facts_from_ma(m), &logs, &alerts, Some(&now_str)),
-                ));
+                let facts = facts_from_ma(m);
+                let findings = explain(&facts, &logs, &alerts, Some(&now_str));
+                let narration = match &ai_client {
+                    Some(ac) => Some(kctl_ai::explain::narrate(ac, &facts, &findings).await?),
+                    None => None,
+                };
+                results.push((m.full_name.clone(), findings, narration));
             }
         }
     }
@@ -95,16 +111,20 @@ pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Resu
     if args.json {
         let out = serde_json::json!({
             "service": args.service,
-            "resources": results.iter().map(|(d, f)| serde_json::json!({"resource": d, "findings": f})).collect::<Vec<_>>(),
+            "resources": results.iter().map(|(d, f, n)| serde_json::json!({"resource": d, "findings": f, "narration": n})).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
-    for (display, findings) in &results {
+    for (display, findings, narration) in &results {
         println!("{}", display.bold());
         if findings.is_empty() {
             println!("  {}", "no findings - resource looks healthy".green());
+            if let Some(n) = narration {
+                println!("{}", "AI narration:".bold());
+                println!("{n}");
+            }
             continue;
         }
         let mut table = Table::new();
@@ -123,6 +143,10 @@ pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Resu
             ]);
         }
         println!("{table}");
+        if let Some(n) = narration {
+            println!("{}", "AI narration:".bold());
+            println!("{n}");
+        }
     }
     Ok(())
 }

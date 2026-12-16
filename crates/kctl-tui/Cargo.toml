@@ -14,6 +14,7 @@ workspace = true
 kctl-core = { workspace = true }
 kctl-gcp = { workspace = true }
 kctl-resources = { workspace = true }
+kctl-ai = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 tui-input = { workspace = true }

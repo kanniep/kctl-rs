@@ -1693,6 +1693,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kctl-ai"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "kctl-core",
+ "kctl-resources",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "webpki-root-certs",
+ "wiremock",
+]
+
+[[package]]
 name = "kctl-cli"
 version = "0.1.0"
 dependencies = [
@@ -1705,6 +1724,7 @@ dependencies = [
  "flate2",
  "futures",
  "jiff",
+ "kctl-ai",
  "kctl-core",
  "kctl-gcp",
  "kctl-resources",
@@ -1789,6 +1809,7 @@ dependencies = [
  "futures",
  "insta",
  "jiff",
+ "kctl-ai",
  "kctl-core",
  "kctl-gcp",
  "kctl-resources",

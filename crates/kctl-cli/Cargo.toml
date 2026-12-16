@@ -18,6 +18,7 @@ workspace = true
 kctl-core = { workspace = true, features = ["clap"] }
 kctl-gcp = { workspace = true }
 kctl-resources = { workspace = true }
+kctl-ai = { workspace = true }
 kctl-tui = { workspace = true }
 reqwest = { workspace = true }
 flate2 = { workspace = true }

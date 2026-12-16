@@ -305,7 +305,7 @@ pub(super) fn render_explain(
     let rect = popup(area, 86, 82);
     f.render_widget(Clear, rect);
     let title = format!(
-        " Explain: {} — [r] refresh  [j/k] scroll  [Esc] close ",
+        " Explain: {} — [r] refresh  [A] AI  [j/k] scroll  [Esc] close ",
         state.title
     );
     let block = Block::bordered()
@@ -361,6 +361,25 @@ pub(super) fn render_explain(
             Style::default().fg(theme.ok),
         )));
         lines.push(Line::from(""));
+    }
+    if let Some(ai) = &state.ai {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " AI narration",
+            Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+        )));
+        if let Some(err) = &ai.error {
+            lines.push(Line::from(format!("   {err}")).dim());
+        } else if ai.text.is_empty() && ai.loading {
+            lines.push(Line::from(format!("   {} thinking…", SPINNER[0])).dim());
+        } else {
+            for l in ai.text.lines() {
+                lines.push(Line::from(format!("   {l}")));
+            }
+            if ai.loading {
+                lines.push(Line::from(format!("   {} …", SPINNER[0])).dim());
+            }
+        }
     }
     let p = Paragraph::new(lines)
         .scroll((state.scroll, 0))

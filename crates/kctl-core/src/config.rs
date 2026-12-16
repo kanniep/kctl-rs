@@ -51,6 +51,40 @@ pub struct Defaults {
     pub layouts: BTreeMap<String, Vec<String>>,
     /// Named scope bookmarks (name -> scope string, e.g. "org/123"); :bookmark / :go.
     pub bookmarks: BTreeMap<String, String>,
+    /// LLM narration / agent settings (OpenAI-compatible endpoint).
+    pub ai: AiConfig,
+}
+
+/// `[defaults.ai]` — LLM narration and (future) agent settings.
+///
+/// The API key is read from `api_key_env` at call time and never persisted.
+/// `base_url` may point at OpenAI, Gemini's OpenAI-compatible endpoint, Ollama,
+/// vLLM, or any local server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// Master switch for AI narration / agent features.
+    pub enabled: bool,
+    /// OpenAI-compatible API base (no trailing /chat/completions).
+    pub base_url: String,
+    /// Model name passed to the provider.
+    pub model: String,
+    /// Environment variable holding the API key.
+    pub api_key_env: String,
+    /// Per-request timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            timeout_secs: 60,
+        }
+    }
 }
 
 impl Default for Defaults {
@@ -65,6 +99,7 @@ impl Default for Defaults {
             skin: None,
             layouts: BTreeMap::new(),
             bookmarks: BTreeMap::new(),
+            ai: AiConfig::default(),
         }
     }
 }

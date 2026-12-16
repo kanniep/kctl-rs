@@ -138,6 +138,8 @@ pub struct App {
     pub audit: kctl_gcp::client::AuditLog,
     pub profile_name: String,
     pub quota_label: String,
+    /// LLM narration settings (from config); gates the A key in the explain modal.
+    pub ai: kctl_core::config::AiConfig,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -232,6 +234,7 @@ impl App {
             layouts: vec![],
             profile_name,
             quota_label,
+            ai: kctl_core::config::AiConfig::default(),
         }
     }
 
@@ -358,6 +361,36 @@ impl App {
                 {
                     state.findings = findings;
                     state.loading = false;
+                }
+            }
+            AppEvent::AiChunk { generation, text } => {
+                if let Modal::Explain(state) = &mut self.modal
+                    && state.generation == generation
+                    && let Some(ai) = &mut state.ai
+                {
+                    ai.text.push_str(&text);
+                }
+            }
+            AppEvent::AiDone { generation } => {
+                if let Modal::Explain(state) = &mut self.modal
+                    && state.generation == generation
+                    && let Some(ai) = &mut state.ai
+                {
+                    ai.loading = false;
+                }
+            }
+            AppEvent::AiError {
+                generation,
+                message,
+            } => {
+                if let Modal::Explain(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.ai = Some(AiNarration {
+                        text: String::new(),
+                        loading: false,
+                        error: Some(message),
+                    });
                 }
             }
             AppEvent::InvestigateData { generation, data } => {
@@ -936,6 +969,34 @@ impl App {
         {
             s.loading = true;
             return Action::RefreshExplain;
+        }
+        Action::Nothing
+    }
+
+    /// Request AI narration of the current explain findings (A key).
+    pub fn explain_ai(&mut self) -> Action {
+        if let Modal::Explain(s) = &mut self.modal {
+            if !self.ai.enabled {
+                s.ai = Some(AiNarration {
+                    text: String::new(),
+                    loading: false,
+                    error: Some("AI disabled — set [defaults.ai] enabled = true".into()),
+                });
+                return Action::Nothing;
+            }
+            if s.ai.as_ref().is_some_and(|a| a.loading) {
+                return Action::Nothing;
+            }
+            s.ai = Some(AiNarration {
+                text: String::new(),
+                loading: true,
+                error: None,
+            });
+            return Action::AiExplain {
+                facts: Box::new(s.facts.clone()),
+                findings: s.findings.clone(),
+                generation: s.generation,
+            };
         }
         Action::Nothing
     }
@@ -2058,6 +2119,89 @@ mod tests {
         assert!(
             matches!(&app.modal, Modal::Monitor(s) if s.severity.as_deref() == Some("WARNING"))
         );
+    }
+
+    #[test]
+    fn explain_ai_disabled_sets_hint() {
+        let mut app = loaded_app();
+        app.open_explain();
+        app.ai.enabled = false;
+        assert!(matches!(app.explain_ai(), Action::Nothing));
+        if let Modal::Explain(s) = &app.modal {
+            let ai = s.ai.as_ref().unwrap();
+            assert!(ai.error.is_some());
+            assert!(!ai.loading);
+        } else {
+            panic!("expected explain modal");
+        }
+    }
+
+    #[test]
+    fn explain_ai_enabled_streams_action_and_guards_reload() {
+        let mut app = loaded_app();
+        app.open_explain();
+        app.ai.enabled = true;
+        assert!(matches!(app.explain_ai(), Action::AiExplain { .. }));
+        if let Modal::Explain(s) = &app.modal {
+            assert!(s.ai.as_ref().unwrap().loading);
+        } else {
+            panic!("expected explain modal");
+        }
+        assert!(matches!(app.explain_ai(), Action::Nothing));
+    }
+
+    #[test]
+    fn ai_events_stream_into_narration_and_ignore_stale() {
+        let mut app = loaded_app();
+        app.open_explain();
+        app.ai.enabled = true;
+        let g = match &app.modal {
+            Modal::Explain(s) => s.generation,
+            _ => panic!("expected explain modal"),
+        };
+        app.explain_ai();
+        app.apply(AppEvent::AiChunk {
+            generation: g,
+            text: "Hello ".into(),
+        });
+        app.apply(AppEvent::AiChunk {
+            generation: g,
+            text: "world".into(),
+        });
+        app.apply(AppEvent::AiDone { generation: g });
+        app.apply(AppEvent::AiChunk {
+            generation: g + 1,
+            text: "stale".into(),
+        });
+        if let Modal::Explain(s) = &app.modal {
+            let ai = s.ai.as_ref().unwrap();
+            assert_eq!(ai.text, "Hello world");
+            assert!(!ai.loading);
+            assert!(ai.error.is_none());
+        } else {
+            panic!("expected explain modal");
+        }
+    }
+
+    #[test]
+    fn ai_error_event_sets_error() {
+        let mut app = loaded_app();
+        app.open_explain();
+        let g = match &app.modal {
+            Modal::Explain(s) => s.generation,
+            _ => panic!("expected explain modal"),
+        };
+        app.apply(AppEvent::AiError {
+            generation: g,
+            message: "boom".into(),
+        });
+        if let Modal::Explain(s) = &app.modal {
+            let ai = s.ai.as_ref().unwrap();
+            assert_eq!(ai.error.as_deref(), Some("boom"));
+            assert!(!ai.loading);
+        } else {
+            panic!("expected explain modal");
+        }
     }
 
     #[test]
