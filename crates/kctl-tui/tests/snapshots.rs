@@ -430,6 +430,13 @@ fn investigate_drill_snapshot() {
 }
 
 #[test]
+fn compact_table_snapshot() {
+    let mut app = run_app();
+    app.compact = true;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
 fn explain_modal_snapshot() {
     let mut app = run_app();
     app.open_explain();

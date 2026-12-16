@@ -22,7 +22,7 @@ expression: draw(&mut app)
 "│                 │                                                                                  │                 │"
 "│                 │Resources                                                                         │                 │"
 "│                 │/ live filter: text, ~fuzzy, a|b, key=val, min>0, label:k=v; Esc clears           │                 │"
-"│                 │j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all                       │                 │"
+"│                 │j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all; Ctrl-e compact       │                 │"
 "│                 │S cycle sort column/direction; - back to previous view                            │                 │"
 "│                 │Enter inspect raw JSON (arrows scroll, Esc close); y show id                      │                 │"
 "│                 │                                                                                  │                 │"

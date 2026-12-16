@@ -122,6 +122,8 @@ pub struct App {
     pub view_history: Vec<ViewKind>,
     /// Semantic color palette (skin) used by all renderers.
     pub theme: crate::theme::Palette,
+    /// Compact table mode (Ctrl-e): drop secondary columns.
+    pub compact: bool,
     pub profile_name: String,
     pub quota_label: String,
 }
@@ -211,6 +213,7 @@ impl App {
             sort: None,
             view_history: vec![],
             theme: crate::theme::Palette::default(),
+            compact: false,
             profile_name,
             quota_label,
         }

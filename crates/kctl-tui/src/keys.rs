@@ -224,6 +224,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         },
         KeyCode::Char(' ') if app.focus == Focus::Table => app.toggle_selection(),
         KeyCode::Char('a') if ctrl => app.select_all_filtered(),
+        KeyCode::Char('e') if ctrl => app.compact = !app.compact,
         KeyCode::Char('y') => {
             if let Some(row) = app.current_row() {
                 app.status = format!("id: {}", row.full_name());
@@ -606,6 +607,9 @@ mod tests {
             press(&mut app, KeyCode::Char('-')),
             Action::PrevView
         ));
+        assert!(!app.compact);
+        handle(&mut app, ctrl(KeyCode::Char('e')));
+        assert!(app.compact);
     }
 
     #[test]
