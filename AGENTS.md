@@ -77,3 +77,24 @@ cannot publish unless tests, formatting, coverage, and every security scan pass.
 Protect `main`: require a PR plus the `CI`, `Security`, and `Quality Gate` checks
 to pass before merge, require branches up to date, and block force-pushes. This
 makes the gate mandatory for contributors, not just for releases.
+
+### GitHub Free plan limits (public repo — stay within them)
+kanniep/kctl-rs is **public**, so GitHub Actions minutes on standard runners
+(ubuntu/macos/windows) are **free and unlimited** — there is no 2,000 min/month
+cap (that applies to *private* repos only). The real ceilings to respect:
+- **Actions cache: 10 GB/repo.** rust-cache uses save-if: ${{ github.ref ==
+  'refs/heads/main' }} everywhere so PRs and tag builds restore but never save
+  (stops cache proliferation). Inspect: gh api repos/kanniep/kctl-rs/actions/cache/usage;
+  prune stale caches: gh api -X DELETE repos/kanniep/kctl-rs/actions/caches/<id>
+  (keep newest per job/OS). The usage metric lags; the caches list total_count is
+  authoritative.
+- **Concurrent jobs: 20 total / 5 macOS** (Free). A push triggers ~8 jobs (1 macOS),
+  well under. ci.yml/security.yml use cancel-in-progress concurrency so superseded
+  runs do not pile up.
+- **API rate limits: 5,000 req/hr (PAT), 1,000 req/hr/repo (GITHUB_TOKEN).** Batch
+  gh calls; never loop per-item API calls. install.sh uses releases/latest/download
+  (a redirect, no API quota).
+- **Scheduled depth is bounded**: fuzz weekly (30 min), mutants monthly (180 min),
+  scorecard weekly + on branch-protection change (not per push).
+- **Job timeout <= 6 h**; every job sets an explicit timeout-minutes.
+
