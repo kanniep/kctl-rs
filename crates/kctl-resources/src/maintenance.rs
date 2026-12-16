@@ -21,7 +21,6 @@ use kctl_gcp::lro::{
 use kctl_gcp::{GcpApiError, GcpClient};
 
 use crate::adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
-use crate::cai::{CaiAdapter, CaiFilter};
 use crate::plan::{
     ApplyOptions, BatchMutationReport, ChangeDisposition, FieldDiff, PlannedChange, ResourceId,
     TimingStats,
@@ -728,101 +727,20 @@ pub async fn discover(
     filter: &MaFilter,
     events: Option<&mpsc::Sender<DiscoveryEvent>>,
 ) -> Result<DiscoveryBatch<MaResource>, GcpApiError> {
-    use kctl_core::scope::CaiScope;
-    let mut warnings: Vec<String> = Vec::new();
-    let scope_projects = || {
-        scope
-            .projects
-            .iter()
-            .map(|p| p.project_id.clone())
-            .collect::<Vec<_>>()
-    };
-
-    let all_project_roots = !scope.cai_roots.is_empty()
-        && scope
-            .cai_roots
-            .iter()
-            .all(|r| matches!(r, CaiScope::Project(_)));
-    let mut projects: Vec<String> = if all_project_roots || scope.cai_roots.is_empty() {
-        scope_projects()
-    } else {
-        let cai = CaiAdapter {
-            cai_base: Some(ep.cai.clone()),
-        };
-        let cf = CaiFilter {
-            asset_types: service
-                .cai_asset_types()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            ..Default::default()
-        };
-        match cai.discover(client, scope, &cf, None).await {
-            Ok(batch) => {
-                if batch.warnings.len() >= scope.cai_roots.len() {
-                    warnings.push(format!(
-                        "CAI pre-filter unavailable ({} root(s) denied/disabled) — falling back to project fan-out",
-                        batch.warnings.len()
-                    ));
-                    scope_projects()
-                } else {
-                    warnings.extend(batch.warnings);
-                    batch
-                        .projects
-                        .into_iter()
-                        .filter(|p| p != "unknown")
-                        .collect()
-                }
-            }
-            Err(e) => {
-                warnings.push(format!(
-                    "CAI pre-filter: {e} — falling back to project fan-out"
-                ));
-                scope_projects()
-            }
-        }
-    };
-    projects.sort();
-    projects.dedup();
-    emit(
+    let asset_types = service
+        .cai_asset_types()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (projects, mut items, warnings) = crate::adapter::two_stage_discover(
+        client,
+        &ep.cai,
+        scope,
+        asset_types,
         events,
-        DiscoveryEvent::CaiPreFilter {
-            asset_types: service
-                .cai_asset_types()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            matched_projects: projects.len(),
-        },
+        |p| async move { list_project_resources(client, ep, service, &p).await },
     )
     .await;
-
-    let sem = Arc::new(Semaphore::new(8));
-    let futs: Vec<_> = projects
-        .iter()
-        .map(|p| {
-            let sem = sem.clone();
-            let p = p.clone();
-            async move {
-                let _permit = sem.acquire().await.expect("semaphore closed");
-                let (items, warns) = list_project_resources(client, ep, service, &p).await;
-                emit(
-                    events,
-                    DiscoveryEvent::Chunk {
-                        project: p.clone(),
-                        items: items.len(),
-                    },
-                )
-                .await;
-                (items, warns)
-            }
-        })
-        .collect();
-    let mut items: Vec<MaResource> = Vec::new();
-    for (mut res, warns) in join_all(futs).await {
-        items.append(&mut res);
-        warnings.extend(warns);
-    }
 
     let inst_filters: HashSet<String> = filter
         .instances

@@ -1,13 +1,17 @@
 //! ResourceAdapter contract: multi-scope discovery, inspection, planning, apply.
 
 use std::future::Future;
+use std::sync::Arc;
 
+use futures::future::join_all;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
-use kctl_core::scope::ScopeTree;
+use kctl_core::scope::{CaiScope, ScopeTree};
 use kctl_gcp::lro::OperationEvent;
 use kctl_gcp::{GcpApiError, GcpClient};
+
+use crate::cai::{CaiAdapter, CaiFilter};
 
 use crate::plan::{ApplyOptions, BatchMutationReport, PlannedChange, ResourceId};
 
@@ -98,4 +102,118 @@ pub trait ResourceAdapter: Send + Sync {
         opts: ApplyOptions,
         ops_tx: mpsc::Sender<OperationEvent>,
     ) -> impl Future<Output = Result<BatchMutationReport, GcpApiError>> + Send;
+}
+
+/// Bounded concurrency for the per-project live-hydration fan-out.
+pub(crate) const DISCOVERY_CONCURRENCY: usize = 8;
+
+/// Shared two-stage multi-scope discovery scaffolding (docs/plan/03):
+/// CAI pre-filter pinpoints projects hosting the resource family, then a bounded
+/// per-project fan-out hydrates live state. Full CAI denial falls back to the
+/// CRM-resolved project list. Returns (projects, items, warnings); the caller
+/// applies its own client-side filtering/sorting and emits DiscoveryEvent::Done.
+///
+/// list_project is a factory returning a lazy future per project (created up
+/// front, awaited only after a semaphore permit is acquired — so the concurrency
+/// bound holds). Generic over the item type T so every adapter shares this path.
+pub(crate) async fn two_stage_discover<T, F, Fut>(
+    client: &GcpClient,
+    cai_base: &str,
+    scope: &ScopeTree,
+    asset_types: Vec<String>,
+    events: Option<&mpsc::Sender<DiscoveryEvent>>,
+    list_project: F,
+) -> (Vec<String>, Vec<T>, Vec<String>)
+where
+    T: Send,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = (Vec<T>, Vec<String>)> + Send,
+{
+    let mut warnings: Vec<String> = Vec::new();
+    let scope_projects = || {
+        scope
+            .projects
+            .iter()
+            .map(|p| p.project_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let all_project_roots = !scope.cai_roots.is_empty()
+        && scope
+            .cai_roots
+            .iter()
+            .all(|r| matches!(r, CaiScope::Project(_)));
+    let mut projects: Vec<String> = if all_project_roots || scope.cai_roots.is_empty() {
+        scope_projects()
+    } else {
+        let cai = CaiAdapter {
+            cai_base: Some(cai_base.to_string()),
+        };
+        let cf = CaiFilter {
+            asset_types: asset_types.clone(),
+            ..Default::default()
+        };
+        match cai.discover(client, scope, &cf, None).await {
+            Ok(batch) => {
+                if batch.warnings.len() >= scope.cai_roots.len() {
+                    warnings.push(format!(
+                        "CAI pre-filter unavailable ({} root(s) denied/disabled) — falling back to project fan-out",
+                        batch.warnings.len()
+                    ));
+                    scope_projects()
+                } else {
+                    warnings.extend(batch.warnings);
+                    batch
+                        .projects
+                        .into_iter()
+                        .filter(|p| p != "unknown")
+                        .collect()
+                }
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "CAI pre-filter: {e} — falling back to project fan-out"
+                ));
+                scope_projects()
+            }
+        }
+    };
+    projects.sort();
+    projects.dedup();
+    if let Some(tx) = events {
+        let _ = tx
+            .send(DiscoveryEvent::CaiPreFilter {
+                asset_types,
+                matched_projects: projects.len(),
+            })
+            .await;
+    }
+
+    let sem = Arc::new(Semaphore::new(DISCOVERY_CONCURRENCY));
+    let futs: Vec<_> = projects
+        .iter()
+        .map(|p| {
+            let sem = sem.clone();
+            let p = p.clone();
+            let fut = list_project(p.clone());
+            async move {
+                let _permit = sem.acquire().await.expect("semaphore closed");
+                let (items, warns) = fut.await;
+                if let Some(tx) = events {
+                    let _ = tx
+                        .send(DiscoveryEvent::Chunk {
+                            project: p.clone(),
+                            items: items.len(),
+                        })
+                        .await;
+                }
+                (items, warns)
+            }
+        })
+        .collect();
+    let mut items: Vec<T> = Vec::new();
+    for (mut res, warns) in join_all(futs).await {
+        items.append(&mut res);
+        warnings.extend(warns);
+    }
+    (projects, items, warnings)
 }
