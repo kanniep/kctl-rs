@@ -77,8 +77,11 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         None => default_scope(profile.as_ref()).await,
     };
 
+    let audit: kctl_gcp::client::AuditLog =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    app.audit = audit.clone();
     let tokens = Arc::new(TokenProvider::new());
-    let client = Arc::new(GcpClient::new(tokens, quota).await?);
+    let client = Arc::new(GcpClient::new(tokens, quota).await?.with_audit(audit));
     let (tx, mut rx) = mpsc::channel::<AppEvent>(256);
     let mut cancel = CancellationToken::new();
     if let Some(spec) = initial {

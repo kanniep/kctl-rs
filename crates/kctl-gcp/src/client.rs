@@ -73,6 +73,20 @@ impl RequestOpts {
 }
 
 /// Native GCP REST client (HTTP/2 + rustls). All reads and mutations go through it.
+/// One recorded API call for the TUI audit trail (method, URL, status, latency).
+#[derive(Clone, Debug)]
+pub struct AuditEntry {
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub ms: u64,
+}
+
+/// Shared, bounded ring of recent API calls; the TUI renders it in the drawer.
+pub type AuditLog = Arc<std::sync::Mutex<std::collections::VecDeque<AuditEntry>>>;
+
+const AUDIT_CAP: usize = 500;
+
 pub struct GcpClient {
     http: reqwest::Client,
     tokens: Arc<TokenProvider>,
@@ -81,6 +95,7 @@ pub struct GcpClient {
     retry_delays: Vec<Duration>,
     quota_delays: Vec<Duration>,
     request_sem: Arc<Semaphore>,
+    audit: Option<AuditLog>,
 }
 
 /// Install the ring crypto provider as the process-wide rustls default.
@@ -161,6 +176,7 @@ impl GcpClient {
             retry_delays: default_backoff(),
             quota_delays: quota_minute_backoff(),
             request_sem: Arc::new(Semaphore::new(max_conn)),
+            audit: None,
         })
     }
 
@@ -174,6 +190,28 @@ impl GcpClient {
     pub fn with_quota_delays(mut self, delays: Vec<Duration>) -> Self {
         self.quota_delays = delays;
         self
+    }
+
+    /// Attach a shared audit log; every API response is recorded into it.
+    pub fn with_audit(mut self, log: AuditLog) -> Self {
+        self.audit = Some(log);
+        self
+    }
+
+    fn record_audit(&self, method: &Method, url: &str, status: u16, ms: u64) {
+        if let Some(log) = &self.audit
+            && let Ok(mut q) = log.lock()
+        {
+            if q.len() >= AUDIT_CAP {
+                q.pop_front();
+            }
+            q.push_back(AuditEntry {
+                method: method.as_str().to_string(),
+                url: url.to_string(),
+                status,
+                ms,
+            });
+        }
     }
 
     pub fn quota_project(&self) -> Option<&str> {
@@ -217,11 +255,13 @@ impl GcpClient {
                 req = req.header("x-goog-user-project", qp);
             }
 
+            let started = std::time::Instant::now();
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => return Err(GcpApiError::transport(format!("{method} {url}: {e}"))),
             };
             let status = resp.status().as_u16();
+            self.record_audit(&method, url, status, started.elapsed().as_millis() as u64);
             if (200..300).contains(&status) {
                 let text = resp.text().await.unwrap_or_default();
                 if text.trim().is_empty() {
@@ -430,6 +470,28 @@ mod tests {
         ];
         assert_eq!(retry_info_delay(&details), Some(Duration::from_millis(250)));
         assert_eq!(retry_info_delay(&[json!({"@type": "other"})]), None);
+    }
+
+    #[tokio::test]
+    async fn audit_records_calls() {
+        let client = GcpClient::new(Arc::new(TokenProvider::new()), None)
+            .await
+            .unwrap();
+        let log: AuditLog = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let client = client.with_audit(log.clone());
+        client.record_audit(&Method::GET, "https://run.googleapis.com/v2/x", 200, 12);
+        client.record_audit(
+            &Method::POST,
+            "https://sqladmin.googleapis.com/v1/y",
+            403,
+            5,
+        );
+        let q = log.lock().unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].method, "GET");
+        assert_eq!(q[0].status, 200);
+        assert_eq!(q[1].method, "POST");
+        assert_eq!(q[1].status, 403);
     }
 
     #[test]

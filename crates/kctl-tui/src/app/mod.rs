@@ -32,6 +32,7 @@ use kctl_resources::{
 
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LOG_CAP: usize = 500;
+const RECENT_CAP: usize = 20;
 
 mod columns;
 mod filter;
@@ -130,6 +131,10 @@ pub struct App {
     pub layouts: Vec<(ViewKind, Vec<String>)>,
     /// Named scope bookmarks (`:bookmark <name>` / `:go <name>`); persisted to config.
     pub bookmarks: std::collections::BTreeMap<String, String>,
+    /// Recently visited scope strings (most recent first) for `:go` quick-jump.
+    pub recent: VecDeque<String>,
+    /// Shared API audit trail (rendered in the operations drawer).
+    pub audit: kctl_gcp::client::AuditLog,
     pub profile_name: String,
     pub quota_label: String,
 }
@@ -211,6 +216,8 @@ impl App {
             ops: vec![],
             log: VecDeque::new(),
             bookmarks: std::collections::BTreeMap::new(),
+            recent: VecDeque::new(),
+            audit: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
             loading: false,
             spinner: 0,
             status: String::new(),
@@ -231,6 +238,12 @@ impl App {
     pub fn set_scope(&mut self, spec: ScopeSpec) {
         self.generation += 1;
         self.scope_label = spec.label();
+        let s = scope_string(&spec);
+        self.recent.retain(|x| x != &s);
+        self.recent.push_front(s);
+        if self.recent.len() > RECENT_CAP {
+            self.recent.truncate(RECENT_CAP);
+        }
         self.spec = Some(spec);
         self.loading = true;
         self.rows.clear();
@@ -1087,15 +1100,25 @@ impl App {
         self.suggestions = command_suggestions(self.input.value());
         if let Some(rest) = self.input.value().trim_start().strip_prefix("go ") {
             let prefix = rest.trim_start();
-            self.suggestions = self
-                .bookmarks
-                .iter()
-                .filter(|(name, _)| name.starts_with(prefix))
-                .map(|(name, _)| Suggestion {
-                    text: format!("go {name}"),
-                    hint: "saved scope",
-                })
-                .collect();
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for (name, _) in self.bookmarks.iter().filter(|(n, _)| n.starts_with(prefix)) {
+                if seen.insert(format!("go {name}")) {
+                    out.push(Suggestion {
+                        text: format!("go {name}"),
+                        hint: "saved scope",
+                    });
+                }
+            }
+            for s in self.recent.iter().filter(|s| s.starts_with(prefix)) {
+                if seen.insert(format!("go {s}")) {
+                    out.push(Suggestion {
+                        text: format!("go {s}"),
+                        hint: "recent scope",
+                    });
+                }
+            }
+            self.suggestions = out;
         }
         self.suggestion_sel = 0;
     }
@@ -1239,16 +1262,15 @@ impl App {
             }
             Command::Go(name) => {
                 let name = name.trim();
-                match self.bookmarks.get(name) {
-                    Some(s) => match parse_command(&format!("scope {s}")) {
-                        Ok(Command::Scope(spec)) => Action::Reload(spec),
-                        _ => {
-                            self.status = format!("bookmark '{name}' is invalid");
-                            Action::Nothing
-                        }
-                    },
-                    None => {
-                        self.status = format!("no bookmark '{name}' — :bookmark <name> to save");
+                let target = self
+                    .bookmarks
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| name.to_string());
+                match parse_command(&format!("scope {target}")) {
+                    Ok(Command::Scope(spec)) => Action::Reload(spec),
+                    _ => {
+                        self.status = format!("no bookmark or scope '{name}'");
                         Action::Nothing
                     }
                 }
@@ -1364,6 +1386,32 @@ mod tests {
         app.input = Input::new("go pr".into());
         app.refresh_suggestions();
         assert!(app.suggestions.iter().any(|s| s.text == "go prod"));
+    }
+
+    #[test]
+    fn frecency_recent_scopes_and_go() {
+        let mut app = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Run);
+        app.set_scope(ScopeSpec {
+            org: Some("1".into()),
+            ..Default::default()
+        });
+        app.set_scope(ScopeSpec {
+            projects: vec!["proj-a".into()],
+            ..Default::default()
+        });
+        assert_eq!(app.recent.front().unwrap(), "proj/proj-a");
+        assert!(app.recent.contains(&"org/1".to_string()));
+        assert!(matches!(
+            app.execute_command(Command::Go("org/1".into())),
+            Action::Reload(_)
+        ));
+        app.input = Input::new("go org".into());
+        app.refresh_suggestions();
+        assert!(
+            app.suggestions
+                .iter()
+                .any(|s| s.text == "go org/1" && s.hint == "recent scope")
+        );
     }
 
     fn loaded_app() -> App {

@@ -19,7 +19,7 @@ expression: draw(&mut app)
 "│                 │t toggle/focus scope tree; arrows navigate; Enter rescopes                        │                 │"
 "│                 │:scope org/<id> | folder/<id> | proj/<id>[,<id>...]                               │                 │"
 "│                 │:profile <name> switch org profile                                                │                 │"
-"│                 │:bookmark <name> save scope; :go <name> jump (Tab completes)                      │                 │"
+"│                 │:bookmark <name> save scope; :go <name|scope> jump (Tab completes)                │                 │"
 "│                 │m cycle env-mode filter (ALL/alpha/beta/pro)                                      │                 │"
 "│                 │                                                                                  │                 │"
 "│                 │Resources                                                                         │                 │"

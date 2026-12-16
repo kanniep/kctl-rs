@@ -214,12 +214,29 @@ fn render_drawer(f: &mut Frame, area: Rect, app: &App) {
         }
         lines.push(Line::from(""));
     }
+    {
+        let q = app.audit.lock().unwrap();
+        if !q.is_empty() {
+            lines.push(Line::from(" API calls").bold());
+            for e in q.iter().rev().take(50) {
+                let color = if (200..300).contains(&e.status) {
+                    app.theme.ok
+                } else {
+                    app.theme.error
+                };
+                let target = e.url.split_once("://").map(|(_, r)| r).unwrap_or(&e.url);
+                let text = format!(" {} {} — {} ({}ms)", e.method, target, e.status, e.ms);
+                lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
+            }
+            lines.push(Line::from(""));
+        }
+    }
     lines.push(Line::from(" Log").bold());
     for msg in &app.log {
         lines.push(Line::from(msg.clone()));
     }
     let p = Paragraph::new(lines)
-        .block(Block::bordered().title(Line::from(" Operations & Log [o] ").bold()))
+        .block(Block::bordered().title(Line::from(" Operations, API & Log [o] ").bold()))
         .scroll((app.drawer_scroll, 0));
     f.render_widget(p, area);
 }
