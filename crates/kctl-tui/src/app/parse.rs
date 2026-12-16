@@ -19,6 +19,7 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
         "scope" => parse_scope_arg(rest).map(Command::Scope),
         "layout" => Ok(Command::Layout(rest.to_string())),
         "gcs" => Ok(Command::Gcs),
+        "agent" => Ok(Command::Agent),
         "bookmark" => Ok(Command::Bookmark(rest.to_string())),
         "go" => {
             if rest.is_empty() {
@@ -61,6 +62,7 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("bookmark", "save current scope as <name>", true),
     ("go", "jump to bookmark <name>", true),
     ("gcs", "Cloud Storage browser", false),
+    ("agent", "tool-calling agent", false),
     ("quit", "exit kctl", false),
 ];
 
@@ -319,7 +321,7 @@ mod suggestion_tests {
     #[test]
     fn empty_lists_all_commands() {
         let t = texts("");
-        assert_eq!(t.len(), 11);
+        assert_eq!(t.len(), 12);
         for c in ["cai", "run", "sql", "redis", "alloydb", "quit"] {
             assert!(t.iter().any(|x| x == c), "missing {c}");
         }
@@ -328,6 +330,7 @@ mod suggestion_tests {
         assert!(t.iter().any(|x| x == "bookmark "));
         assert!(t.iter().any(|x| x == "go "));
         assert!(t.iter().any(|x| x == "gcs"));
+        assert!(t.iter().any(|x| x == "agent"));
     }
 
     #[test]
@@ -346,6 +349,11 @@ mod suggestion_tests {
     #[test]
     fn gcs_command_parses() {
         assert_eq!(parse_command("gcs").unwrap(), Command::Gcs);
+    }
+
+    #[test]
+    fn agent_command_parses() {
+        assert_eq!(parse_command("agent").unwrap(), Command::Agent);
     }
 
     #[test]

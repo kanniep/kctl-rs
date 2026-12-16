@@ -23,6 +23,9 @@ pub enum AiError {
     /// The response could not be parsed.
     #[error("cannot parse AI response: {0}")]
     Parse(String),
+    /// The agent loop exceeded its turn budget.
+    #[error("agent exceeded turn limit ({0})")]
+    TurnLimit(usize),
 }
 
 impl AiError {

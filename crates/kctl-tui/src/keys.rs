@@ -56,6 +56,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if matches!(app.modal, Modal::Gcs(_)) {
         return handle_gcs_key(app, key);
     }
+    if matches!(app.modal, Modal::Agent(_)) {
+        return handle_agent_key(app, key);
+    }
     // Action modals capture keys first (form input / diff confirmation).
     match &mut app.modal {
         Modal::Form { kind, input, .. } => {
@@ -102,6 +105,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         Modal::Explain(_) => {}
         Modal::Xray(_) => {}
         Modal::Gcs(_) => {}
+        Modal::Agent(_) => {}
         Modal::None => {}
     }
 
@@ -278,6 +282,31 @@ fn handle_explain_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('k') | KeyCode::Up => app.explain_scroll(-1),
         KeyCode::PageDown => app.explain_scroll(10),
         KeyCode::PageUp => app.explain_scroll(-10),
+        _ => {}
+    }
+    Action::Nothing
+}
+
+fn handle_agent_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc => app.modal = Modal::None,
+        KeyCode::Enter => return app.agent_submit(),
+        KeyCode::Up => app.agent_scroll(-1),
+        KeyCode::Down => app.agent_scroll(1),
+        KeyCode::PageUp => app.agent_scroll(-10),
+        KeyCode::PageDown => app.agent_scroll(10),
+        KeyCode::Backspace => {
+            if let Modal::Agent(state) = &mut app.modal {
+                state.input.pop();
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Modal::Agent(state) = &mut app.modal
+                && !state.running
+            {
+                state.input.push(c);
+            }
+        }
         _ => {}
     }
     Action::Nothing
@@ -1114,6 +1143,25 @@ mod tests {
             Action::RefreshInvestigate
         ));
         press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn agent_modal_type_submit_and_close() {
+        let mut app = run_app();
+        app.open_agent();
+        assert!(matches!(app.modal, Modal::Agent(_)));
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('i'));
+        assert!(matches!(&app.modal, Modal::Agent(s) if s.input == "hi"));
+        let a = press(&mut app, KeyCode::Enter);
+        assert!(matches!(a, Action::RunAgent { question, .. } if question == "hi"));
+        assert!(
+            matches!(&app.modal, Modal::Agent(s) if s.running && s.input.is_empty() && s.transcript.len() == 1)
+        );
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(&app.modal, Modal::Agent(s) if s.input.is_empty()));
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.modal, Modal::None));
     }

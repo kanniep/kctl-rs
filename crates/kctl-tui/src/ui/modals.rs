@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::popup;
-use crate::app::{FormKind, GcsState, SPINNER, XrayKind, XrayState};
+use crate::app::{AgentEntry, FormKind, GcsState, SPINNER, XrayKind, XrayState};
 use crate::theme::Palette;
 use kctl_resources::{ChangeDisposition, NatSummary};
 
@@ -294,6 +294,91 @@ pub(super) fn render_xray(f: &mut Frame, area: Rect, state: &XrayState, theme: &
         .scroll((state.scroll, 0))
         .wrap(Wrap { trim: false });
     f.render_widget(p, inner);
+}
+
+pub(super) fn render_agent(
+    f: &mut Frame,
+    area: Rect,
+    state: &crate::app::AgentState,
+    theme: &Palette,
+) {
+    let rect = popup(area, 86, 86);
+    f.render_widget(Clear, rect);
+    let title = " Agent — Enter ask, j/k scroll, Esc close ";
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title(Line::from(title).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let parts = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).split(inner);
+    let mut lines: Vec<Line> = Vec::new();
+    if state.transcript.is_empty() {
+        lines.push(
+            Line::from(" Ask about your GCP estate, e.g. \"any open alerts in app-pro?\"").dim(),
+        );
+    }
+    for entry in &state.transcript {
+        match entry {
+            AgentEntry::User(t) => lines.push(Line::from(vec![
+                Span::styled(
+                    " you ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(t.clone()),
+            ])),
+            AgentEntry::Assistant(t) => lines.push(Line::from(vec![
+                Span::styled(
+                    " ai  ",
+                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(t.clone()),
+            ])),
+            AgentEntry::ToolCall { name, arguments } => lines.push(Line::from(vec![
+                Span::styled(" ->  ", Style::default().fg(theme.warn)),
+                Span::raw(format!("{name}({arguments})")),
+            ])),
+            AgentEntry::ToolResult {
+                name,
+                output,
+                blocked,
+            } => {
+                let (tag, color) = if *blocked {
+                    (" dry ", theme.warn)
+                } else {
+                    (" ok  ", theme.ok)
+                };
+                let preview: String = output.chars().take(200).collect();
+                lines.push(Line::from(vec![
+                    Span::styled(tag, Style::default().fg(color)),
+                    Span::raw(format!("{name}: {preview}")),
+                ]));
+            }
+            AgentEntry::Error(t) => lines.push(Line::from(vec![
+                Span::styled(" err ", Style::default().fg(theme.error)),
+                Span::raw(t.clone()),
+            ])),
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.scroll, 0))
+            .wrap(Wrap { trim: false }),
+        parts[0],
+    );
+    let status = if state.running {
+        format!(" {} thinking…", SPINNER[0])
+    } else {
+        " ready".to_string()
+    };
+    let input_line = Line::from(vec![
+        Span::styled(" > ", Style::default().fg(theme.accent)),
+        Span::raw(state.input.clone()),
+        Span::styled(status, Style::default().fg(theme.dim)),
+    ]);
+    let input_block = Block::bordered().border_style(Style::default().fg(theme.border));
+    f.render_widget(Paragraph::new(input_line).block(input_block), parts[1]);
 }
 
 pub(super) fn render_explain(

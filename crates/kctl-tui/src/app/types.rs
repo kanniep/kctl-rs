@@ -248,6 +248,21 @@ pub enum AppEvent {
         generation: u64,
         message: String,
     },
+    /// A streamed agent progress event (assistant text / tool call / result).
+    AgentProgress {
+        generation: u64,
+        progress: kctl_ai::AgentProgress,
+    },
+    /// The agent loop finished.
+    AgentDone {
+        generation: u64,
+        report: kctl_ai::AgentReport,
+    },
+    /// The agent loop failed.
+    AgentError {
+        generation: u64,
+        message: String,
+    },
     InvestigateData {
         generation: u64,
         data: Investigation,
@@ -296,6 +311,8 @@ pub enum Command {
     Go(String),
     /// Open the Cloud Storage browser (`:gcs`).
     Gcs,
+    /// Open the tool-calling agent modal (`:agent`).
+    Agent,
 }
 
 /// Side effects the event loop must perform after a key/command.
@@ -321,6 +338,11 @@ pub enum Action {
     AiExplain {
         facts: Box<Facts>,
         findings: Vec<Finding>,
+        generation: u64,
+    },
+    /// Run the tool-calling agent on a question (`:agent` modal Enter).
+    RunAgent {
+        question: String,
         generation: u64,
     },
     OpenInvestigate(ObsTarget),
@@ -440,6 +462,7 @@ pub enum Modal {
     Explain(Box<ExplainState>),
     Xray(Box<XrayState>),
     Gcs(Box<GcsState>),
+    Agent(Box<AgentState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,6 +543,53 @@ pub struct ExplainState {
     pub generation: u64,
     /// Optional AI narration (A key); None until requested.
     pub ai: Option<AiNarration>,
+}
+
+/// State of the tool-calling agent modal (`:agent`).
+#[derive(Debug, Clone)]
+pub struct AgentState {
+    /// Current question being typed.
+    pub input: String,
+    /// Conversation transcript (user / assistant / tool turns).
+    pub transcript: Vec<AgentEntry>,
+    /// True while an agent run is in flight.
+    pub running: bool,
+    /// Generation tag for stale-event rejection.
+    pub generation: u64,
+    /// Transcript scroll offset.
+    pub scroll: u16,
+}
+
+impl AgentState {
+    /// A fresh, idle agent modal.
+    pub fn new(generation: u64) -> Self {
+        Self {
+            input: String::new(),
+            transcript: Vec::new(),
+            running: false,
+            generation,
+            scroll: 0,
+        }
+    }
+}
+
+/// One transcript entry in the agent modal.
+#[derive(Debug, Clone)]
+pub enum AgentEntry {
+    /// The user question.
+    User(String),
+    /// Assistant prose.
+    Assistant(String),
+    /// A tool invocation requested by the model.
+    ToolCall { name: String, arguments: String },
+    /// A tool result (blocked = dry-run preview / denied).
+    ToolResult {
+        name: String,
+        output: String,
+        blocked: bool,
+    },
+    /// An error message.
+    Error(String),
 }
 
 impl ExplainState {

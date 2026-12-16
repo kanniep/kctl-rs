@@ -349,6 +349,58 @@ pub fn spawn_ai_explain(
     });
 }
 
+/// System prompt for the tool-calling agent.
+const AGENT_SYSTEM_PROMPT: &str = "You are kctl's operations agent. Investigate GCP resources by calling the provided read tools (list_alerts, list_traces, investigate_service). Mutating tools (scale_service) only produce dry-run previews and never execute; surface the preview and tell the user it requires --apply. Be concise: summarize findings, cite tool output, and recommend next steps. Do not invent data.";
+
+/// Spawn a tool-calling agent run, streaming progress to the TUI.
+pub fn spawn_agent(
+    ai: kctl_ai::Client,
+    gcp: Arc<GcpClient>,
+    question: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let messages = vec![
+            kctl_ai::Message::system(AGENT_SYSTEM_PROMPT),
+            kctl_ai::Message::user(question),
+        ];
+        let tools = kctl_ai::gcp_tools();
+        let mut exec = kctl_ai::GcpTools::new(gcp);
+        let progress_tx = tx.clone();
+        let result = kctl_ai::run_agent(
+            &ai,
+            messages,
+            &tools,
+            &mut exec,
+            kctl_ai::AgentOptions::default(),
+            move |p| {
+                if !cancel.is_cancelled() {
+                    let _ = progress_tx.try_send(AppEvent::AgentProgress {
+                        generation,
+                        progress: p,
+                    });
+                }
+            },
+        )
+        .await;
+        match result {
+            Ok(report) => {
+                let _ = tx.send(AppEvent::AgentDone { generation, report }).await;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(AppEvent::AgentError {
+                        generation,
+                        message: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
 /// Spawn an investigation gather (alerts + error groups + traces) for a resource.
 pub fn spawn_investigate(
     client: Arc<GcpClient>,

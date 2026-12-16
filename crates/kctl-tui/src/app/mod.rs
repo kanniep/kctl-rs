@@ -393,6 +393,57 @@ impl App {
                     });
                 }
             }
+            AppEvent::AgentProgress {
+                generation,
+                progress,
+            } => {
+                if let Modal::Agent(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    match progress {
+                        kctl_ai::AgentProgress::Assistant(text) => {
+                            if !text.is_empty() {
+                                state.transcript.push(AgentEntry::Assistant(text));
+                            }
+                        }
+                        kctl_ai::AgentProgress::ToolCall { name, arguments } => {
+                            state.transcript.push(AgentEntry::ToolCall {
+                                name,
+                                arguments: arguments.to_string(),
+                            });
+                        }
+                        kctl_ai::AgentProgress::ToolResult {
+                            name,
+                            output,
+                            blocked,
+                        } => {
+                            state.transcript.push(AgentEntry::ToolResult {
+                                name,
+                                output,
+                                blocked,
+                            });
+                        }
+                    }
+                }
+            }
+            AppEvent::AgentDone { generation, .. } => {
+                if let Modal::Agent(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.running = false;
+                }
+            }
+            AppEvent::AgentError {
+                generation,
+                message,
+            } => {
+                if let Modal::Agent(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.transcript.push(AgentEntry::Error(message));
+                    state.running = false;
+                }
+            }
             AppEvent::InvestigateData { generation, data } => {
                 if let Modal::Investigate(state) = &mut self.modal
                     && state.generation == generation
@@ -930,6 +981,39 @@ impl App {
     }
 
     /// Open the per-resource explain modal (X key): facts now, logs+alerts enrich async.
+    /// Open the tool-calling agent modal (`:agent`).
+    pub fn open_agent(&mut self) {
+        self.modal = Modal::Agent(Box::new(AgentState::new(self.generation)));
+    }
+
+    /// Submit the typed question to the agent (Enter in the agent modal).
+    pub fn agent_submit(&mut self) -> Action {
+        if let Modal::Agent(state) = &mut self.modal {
+            let question = state.input.trim().to_string();
+            if state.running || question.is_empty() {
+                return Action::Nothing;
+            }
+            state.input.clear();
+            state.transcript.push(AgentEntry::User(question.clone()));
+            state.running = true;
+            return Action::RunAgent {
+                question,
+                generation: state.generation,
+            };
+        }
+        Action::Nothing
+    }
+
+    /// Scroll the agent transcript.
+    pub fn agent_scroll(&mut self, delta: i32) {
+        if let Modal::Agent(state) = &mut self.modal {
+            let max = (state.transcript.len() as u16)
+                .saturating_mul(4)
+                .saturating_sub(1);
+            state.scroll = (state.scroll as i32 + delta).clamp(0, max as i32) as u16;
+        }
+    }
+
     pub fn open_explain(&mut self) -> Action {
         let (facts, target) = match self.current_row() {
             Some(Row::Run(r)) => (explain::facts_from_run(r), Some(target_from_run(r))),
@@ -1397,6 +1481,10 @@ impl App {
                     ..Default::default()
                 }));
                 Action::LoadGcsBuckets
+            }
+            Command::Agent => {
+                self.open_agent();
+                Action::Nothing
             }
             Command::Go(name) => {
                 let name = name.trim();
@@ -2026,6 +2114,72 @@ mod tests {
             }
             _ => panic!("expected nat modal"),
         }
+    }
+
+    #[test]
+    fn agent_modal_submit_and_progress_events() {
+        let mut app = loaded_app();
+        app.execute_command(Command::Agent);
+        assert!(matches!(app.modal, Modal::Agent(_)));
+        if let Modal::Agent(s) = &mut app.modal {
+            s.input = "any alerts?".into();
+        }
+        let g = app.generation;
+        assert!(matches!(
+            app.agent_submit(),
+            Action::RunAgent { question, generation } if question == "any alerts?" && generation == g
+        ));
+        app.apply(AppEvent::AgentProgress {
+            generation: g,
+            progress: kctl_ai::AgentProgress::Assistant("checking".into()),
+        });
+        app.apply(AppEvent::AgentProgress {
+            generation: g,
+            progress: kctl_ai::AgentProgress::ToolCall {
+                name: "list_alerts".into(),
+                arguments: json!({"project":"p"}),
+            },
+        });
+        app.apply(AppEvent::AgentProgress {
+            generation: g,
+            progress: kctl_ai::AgentProgress::ToolResult {
+                name: "list_alerts".into(),
+                output: "{}".into(),
+                blocked: false,
+            },
+        });
+        app.apply(AppEvent::AgentDone {
+            generation: g,
+            report: kctl_ai::AgentReport {
+                final_text: "checking".into(),
+                turns: 1,
+                actions: vec![],
+            },
+        });
+        match &app.modal {
+            Modal::Agent(s) => {
+                assert!(!s.running);
+                assert_eq!(s.transcript.len(), 4);
+                assert!(matches!(s.transcript[0], AgentEntry::User(_)));
+                assert!(matches!(
+                    s.transcript[3],
+                    AgentEntry::ToolResult { blocked: false, .. }
+                ));
+            }
+            _ => panic!("expected agent modal"),
+        }
+        app.apply(AppEvent::AgentError {
+            generation: g + 99,
+            message: "stale".into(),
+        });
+        assert!(matches!(&app.modal, Modal::Agent(s) if s.transcript.len() == 4));
+        app.apply(AppEvent::AgentError {
+            generation: g,
+            message: "boom".into(),
+        });
+        assert!(
+            matches!(&app.modal, Modal::Agent(s) if matches!(s.transcript.last(), Some(AgentEntry::Error(m)) if m == "boom"))
+        );
     }
 
     #[test]

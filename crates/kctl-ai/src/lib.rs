@@ -5,22 +5,31 @@
 //! stack as the rest of kctl, so it works with OpenAI, Gemini's OpenAI-compatible
 //! endpoint, Ollama, vLLM, Vertex AI, or any local server.
 //!
-//! Two layers:
+//! Layers:
 //! - provider::Client: chat + streaming chat against an OpenAI-compatible API.
-//! - types: Message, ToolDef, ToolCall, ChatResponse — the shape a future
-//!   tool-calling agent needs. ToolDef::mutating marks write-actions that an
-//!   agent must gate behind --apply + explicit confirmation.
+//! - types: Message, ToolDef, ToolCall, ChatResponse — the tool-calling wire
+//!   shape. ToolDef::mutating marks write-actions gated behind --apply.
+//! - agent::run_agent: a generic tool-calling loop over any ToolExecutor.
+//! - tools::GcpTools: read tools + dry-run mutating previews over kctl-gcp.
 //!
-//! explain is the first concrete application: narrating deterministic
-//! kctl-resources findings. Prompts are redacted via kctl-core::redact before
-//! leaving the process.
+//! explain narrates deterministic kctl-resources findings. Prompts and tool
+//! output are redacted via kctl-core::redact before leaving the process.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+pub mod agent;
 pub mod error;
 pub mod explain;
 pub mod provider;
 pub mod stream;
+pub mod tools;
 pub mod types;
 
+pub use agent::{
+    AgentOptions, AgentProgress, AgentReport, ExecutedAction, ToolExecutor, ToolOutcome, run_agent,
+};
 pub use error::AiError;
 pub use provider::Client;
+pub use tools::{GcpTools, gcp_tools};
 pub use types::{ChatResponse, Message, Role, ToolCall, ToolDef};

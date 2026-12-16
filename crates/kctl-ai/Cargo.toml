@@ -9,7 +9,9 @@ description = "Provider-agnostic LLM client and agent-ready tool-calling types f
 
 [dependencies]
 kctl-core = { workspace = true }
+kctl-gcp = { workspace = true }
 kctl-resources = { workspace = true }
+jiff = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 webpki-root-certs = { workspace = true }

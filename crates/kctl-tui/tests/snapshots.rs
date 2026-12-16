@@ -471,6 +471,48 @@ fn explain_modal_snapshot() {
     insta::assert_snapshot!(draw(&mut app));
 }
 
+#[test]
+fn agent_modal_snapshot() {
+    let mut app = run_app();
+    app.open_agent();
+    let generation = app.generation;
+    app.apply(AppEvent::AgentProgress {
+        generation,
+        progress: kctl_ai::AgentProgress::Assistant("Checking alerts for app-pro.".into()),
+    });
+    app.apply(AppEvent::AgentProgress {
+        generation,
+        progress: kctl_ai::AgentProgress::ToolCall {
+            name: "list_alerts".into(),
+            arguments: json!({"project":"app-pro"}),
+        },
+    });
+    app.apply(AppEvent::AgentProgress {
+        generation,
+        progress: kctl_ai::AgentProgress::ToolResult {
+            name: "list_alerts".into(),
+            output: "{\"alerts\":[]}".into(),
+            blocked: false,
+        },
+    });
+    app.apply(AppEvent::AgentProgress {
+        generation,
+        progress: kctl_ai::AgentProgress::ToolResult {
+            name: "scale_service".into(),
+            output: "{\"dry_run\":true}".into(),
+            blocked: true,
+        },
+    });
+    if let kctl_tui::app::Modal::Agent(s) = &mut app.modal {
+        s.input = "scale api to min 1".into();
+        s.transcript.insert(
+            0,
+            kctl_tui::app::AgentEntry::User("any alerts in app-pro?".into()),
+        );
+    }
+    insta::assert_snapshot!(draw(&mut app));
+}
+
 #[tokio::test]
 async fn run_refuses_non_tty() {
     assert!(

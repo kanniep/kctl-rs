@@ -60,7 +60,8 @@ impl Client {
     }
 
     fn body(&self, messages: &[Message], tools: &[ToolDef], stream: bool) -> Value {
-        let mut body = json!({ "model": self.model, "messages": messages, "stream": stream });
+        let mut body =
+            json!({ "model": self.model, "messages": messages_json(messages), "stream": stream });
         if !tools.is_empty() {
             let defs: Vec<Value> = tools
                 .iter()
@@ -205,4 +206,37 @@ fn parse_chat_response(text: &str) -> Result<ChatResponse, AiError> {
 
 fn truncate(s: &str) -> String {
     s.chars().take(500).collect()
+}
+
+/// Serialize messages to the OpenAI wire shape. Assistant tool_calls use
+/// {id, type:function, function:{name, arguments-as-json-string}}; tool results
+/// carry tool_call_id.
+fn messages_json(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut v = json!({ "role": m.role, "content": m.content });
+            if let Some(id) = &m.tool_call_id {
+                v["tool_call_id"] = json!(id);
+            }
+            if !m.tool_calls.is_empty() {
+                v["tool_calls"] = Value::Array(
+                    m.tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments.to_string(),
+                                }
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            v
+        })
+        .collect()
 }

@@ -460,6 +460,30 @@ where
                     });
                 }
             },
+            Action::RunAgent {
+                question,
+                generation,
+            } => match kctl_ai::Client::new(&app.ai) {
+                Ok(ai) => worker::spawn_agent(
+                    ai,
+                    client.clone(),
+                    question,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                ),
+                Err(e) => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(AppEvent::AgentError {
+                                generation,
+                                message: e.to_string(),
+                            })
+                            .await;
+                    });
+                }
+            },
             Action::OpenInvestigate(target) => {
                 let range = match &app.modal {
                     Modal::Investigate(s) => s.range,
