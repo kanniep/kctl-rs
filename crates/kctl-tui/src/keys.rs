@@ -71,6 +71,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     // Command/filter input modes capture all keys next.
     match app.input_mode {
         InputMode::Command | InputMode::Filter => {
+            let is_command = app.input_mode == InputMode::Command;
             match key.code {
                 KeyCode::Esc => {
                     if app.input_mode == InputMode::Filter {
@@ -78,11 +79,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                         app.input.reset();
                         app.recompute_filtered();
                     }
+                    app.suggestions.clear();
                     app.input_mode = InputMode::Normal;
                 }
                 KeyCode::Enter => {
                     let value = app.input.value_and_reset();
                     let was_command = app.input_mode == InputMode::Command;
+                    app.suggestions.clear();
                     app.input_mode = InputMode::Normal;
                     if was_command {
                         match parse_command(&value) {
@@ -91,11 +94,23 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                         }
                     }
                 }
+                KeyCode::Tab if is_command => app.accept_suggestion(),
+                KeyCode::Up if is_command => {
+                    app.suggestion_sel = app.suggestion_sel.saturating_sub(1);
+                }
+                KeyCode::Down if is_command => {
+                    if !app.suggestions.is_empty() {
+                        app.suggestion_sel =
+                            (app.suggestion_sel + 1).min(app.suggestions.len() - 1);
+                    }
+                }
                 _ => {
                     app.input.handle_event(&Event::Key(key));
                     if app.input_mode == InputMode::Filter {
                         app.filter_text = app.input.value().to_string();
                         app.recompute_filtered();
+                    } else {
+                        app.refresh_suggestions();
                     }
                 }
             }
@@ -120,6 +135,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char(':') => {
             app.input_mode = InputMode::Command;
             app.input.reset();
+            app.refresh_suggestions();
         }
         KeyCode::Char('/') => {
             app.input_mode = InputMode::Filter;
@@ -549,6 +565,27 @@ mod tests {
             press(&mut app, KeyCode::Enter),
             Action::SwitchView(ViewKind::Sql)
         ));
+    }
+
+    #[test]
+    fn command_tab_completes_and_arrows_select() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char(':'));
+        assert!(!app.suggestions.is_empty()); // ':' lists all commands
+        for c in "sc".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.suggestions.len(), 1); // scope
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.value(), "scope ");
+        assert_eq!(app.suggestions.len(), 3); // scope kinds
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.suggestion_sel, 1);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.value(), "scope folder/");
+        assert!(app.suggestions.is_empty()); // ids are free-form
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.suggestion_sel, 0);
     }
 
     #[test]

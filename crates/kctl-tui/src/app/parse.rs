@@ -30,6 +30,102 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
     }
 }
 
+/// A command-palette completion candidate (pure data; rendered by the TUI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    /// Full input text inserted when this candidate is accepted.
+    pub text: String,
+    /// Short description shown beside the candidate.
+    pub hint: &'static str,
+}
+
+/// Canonical palette commands: (command, hint, takes_argument).
+const COMMANDS: &[(&str, &str, bool)] = &[
+    ("cai", "resource explorer (assets)", false),
+    ("run", "Cloud Run services", false),
+    ("sql", "Cloud SQL instances", false),
+    ("redis", "Memorystore Redis", false),
+    ("alloydb", "AlloyDB clusters", false),
+    ("scope", "org/<id> | folder/<id> | proj/<id>", true),
+    ("profile", "profile <name>", true),
+    ("quit", "exit kctl", false),
+];
+
+/// Aliases accepted by parse_command, mapped to their canonical command.
+const ALIASES: &[(&str, &str)] = &[
+    ("resources", "cai"),
+    ("assets", "cai"),
+    ("q", "quit"),
+    ("exit", "quit"),
+];
+
+/// Scope argument kinds: (prefix, hint).
+const SCOPE_KINDS: &[(&str, &str)] = &[
+    ("org/", "organization id"),
+    ("folder/", "folder id(s), comma-separated"),
+    ("proj/", "project id(s), comma-separated"),
+];
+
+fn canonical(head: &str) -> Option<&'static str> {
+    if let Some((c, _, _)) = COMMANDS.iter().find(|(c, _, _)| *c == head) {
+        return Some(c);
+    }
+    ALIASES.iter().find(|(a, _)| *a == head).map(|(_, c)| *c)
+}
+
+/// Live command-palette suggestions for the current input (pure, unit-testable).
+///
+/// While typing the command head, prefix-matches canonical commands and their
+/// aliases. Once the head is complete (scope / profile), suggests argument
+/// forms. Returns an empty vec when nothing can be completed (free-form ids).
+pub fn command_suggestions(input: &str) -> Vec<Suggestion> {
+    let trimmed = input.trim_start();
+    let (head, rest) = match trimmed.split_once(' ') {
+        Some((h, r)) => (h, Some(r)),
+        None => (trimmed, None),
+    };
+    let head = head.to_ascii_lowercase();
+
+    if let Some(rest) = rest {
+        return match canonical(&head) {
+            Some("scope") => {
+                let rest = rest.trim_start();
+                if rest.contains('/') {
+                    return vec![];
+                }
+                SCOPE_KINDS
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(rest))
+                    .map(|(k, hint)| Suggestion {
+                        text: format!("scope {k}"),
+                        hint,
+                    })
+                    .collect()
+            }
+            _ => vec![],
+        };
+    }
+
+    let mut out: Vec<Suggestion> = Vec::new();
+    for (cmd, hint, takes_arg) in COMMANDS {
+        let matched = cmd.starts_with(&head)
+            || ALIASES
+                .iter()
+                .any(|(a, c)| c == cmd && a.starts_with(&head));
+        if matched {
+            out.push(Suggestion {
+                text: if *takes_arg {
+                    format!("{cmd} ")
+                } else {
+                    (*cmd).to_string()
+                },
+                hint,
+            });
+        }
+    }
+    out
+}
+
 fn parse_scope_arg(rest: &str) -> Result<ScopeSpec, String> {
     let (kind, ids) = rest
         .split_once('/')
@@ -193,5 +289,66 @@ mod proptests {
             let m = parse_scale_form(&format!("{lo} {hi}")).unwrap();
             prop_assert_eq!(m, RunMutation::Scale { min: Some(lo), max: Some(hi) });
         }
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn texts(input: &str) -> Vec<String> {
+        command_suggestions(input)
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    }
+
+    #[test]
+    fn empty_lists_all_commands() {
+        let t = texts("");
+        assert_eq!(t.len(), 8);
+        for c in ["cai", "run", "sql", "redis", "alloydb", "quit"] {
+            assert!(t.iter().any(|x| x == c), "missing {c}");
+        }
+        assert!(t.iter().any(|x| x == "scope "));
+        assert!(t.iter().any(|x| x == "profile "));
+    }
+
+    #[test]
+    fn prefix_matches_head_and_aliases() {
+        assert_eq!(texts("sc"), vec!["scope "]);
+        let s = texts("s");
+        assert!(s.contains(&"sql".to_string()) && s.contains(&"scope ".to_string()));
+        assert_eq!(texts("q"), vec!["quit"]);
+        let r = texts("r");
+        assert!(r.contains(&"run".to_string()) && r.contains(&"redis".to_string()));
+        assert!(r.contains(&"cai".to_string())); // resources alias
+        assert_eq!(texts("SC"), vec!["scope "]); // case-insensitive
+        assert!(texts("zzz").is_empty());
+    }
+
+    #[test]
+    fn scope_argument_completion() {
+        assert_eq!(
+            texts("scope "),
+            vec!["scope org/", "scope folder/", "scope proj/"]
+        );
+        assert_eq!(texts("scope o"), vec!["scope org/"]);
+        assert_eq!(texts("scope f"), vec!["scope folder/"]);
+        assert_eq!(texts("scope p"), vec!["scope proj/"]);
+        assert!(texts("scope org/").is_empty()); // typing ids
+        assert!(texts("scope org/123").is_empty());
+    }
+
+    #[test]
+    fn freeform_args_have_no_completion() {
+        assert!(texts("profile ").is_empty());
+        assert!(texts("profile acme").is_empty());
+        assert!(texts("cai ").is_empty());
+    }
+
+    #[test]
+    fn leading_whitespace_ignored() {
+        assert_eq!(texts("  sc"), vec!["scope "]);
     }
 }

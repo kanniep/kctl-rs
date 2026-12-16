@@ -94,6 +94,10 @@ pub struct App {
     pub table_state: TableState,
     pub input: Input,
     pub input_mode: InputMode,
+    /// Live command-palette completions for the current : input.
+    pub suggestions: Vec<Suggestion>,
+    /// Highlighted index into suggestions (Tab accepts, arrows move).
+    pub suggestion_sel: usize,
     pub modal: Modal,
     pub inspector: Option<Value>,
     pub inspector_title: String,
@@ -140,6 +144,8 @@ impl App {
             table_state: TableState::default(),
             input: Input::default(),
             input_mode: InputMode::Normal,
+            suggestions: vec![],
+            suggestion_sel: 0,
             modal: Modal::None,
             inspector: None,
             inspector_title: String::new(),
@@ -885,6 +891,21 @@ impl App {
             } else {
                 self.modal = Modal::None;
             }
+        }
+    }
+
+    /// Recompute command-palette suggestions from the current input.
+    pub fn refresh_suggestions(&mut self) {
+        self.suggestions = command_suggestions(self.input.value());
+        self.suggestion_sel = 0;
+    }
+
+    /// Accept the highlighted suggestion, replacing the input and re-completing.
+    pub fn accept_suggestion(&mut self) {
+        if let Some(s) = self.suggestions.get(self.suggestion_sel) {
+            let text = s.text.clone();
+            self.input = Input::new(text);
+            self.refresh_suggestions();
         }
     }
 

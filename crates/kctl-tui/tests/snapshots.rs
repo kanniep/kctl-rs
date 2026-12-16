@@ -445,6 +445,15 @@ fn command_input_snapshot() {
 }
 
 #[test]
+fn command_suggestions_snapshot() {
+    let mut app = run_app();
+    app.input_mode = InputMode::Command;
+    app.refresh_suggestions();
+    app.suggestion_sel = 1;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
 fn filter_input_snapshot() {
     let mut app = run_app();
     app.input_mode = InputMode::Filter;
