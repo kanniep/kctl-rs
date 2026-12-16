@@ -105,6 +105,20 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
             app.view.label()
         )),
     ];
+    if !app.view_history.is_empty() {
+        let trail: Vec<&str> = app
+            .view_history
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|v| v.label())
+            .collect();
+        spans.push(Span::styled(
+            format!("│ {} › {} ", trail.join(" › "), app.view.label()),
+            Style::default().fg(app.theme.dim),
+        ));
+    }
     if app.loading {
         spans.push(Span::styled(
             format!("{} {} ", SPINNER[app.spinner], app.status),
@@ -164,7 +178,17 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         app.filter_text.clone()
     };
-    let title = format!(" {} — /: {} ", app.view.label(), filter);
+    let mut title = format!(" {} — /: {} ", app.view.label(), filter);
+    if let Some((k, d)) = app.sort {
+        title.push_str(&format!(
+            "· sort:{}{} ",
+            k.label(),
+            if d { "↓" } else { "↑" }
+        ));
+    }
+    if !app.view_history.is_empty() {
+        title.push_str("· [-] back ");
+    }
     let run_view = app.view == ViewKind::Run;
     let ma_view = app.view.service().is_some();
     let (header, widths): (Row, Vec<Constraint>) = if run_view {
@@ -577,7 +601,7 @@ fn render_diff(
 fn render_help(f: &mut Frame, area: Rect) {
     let rect = popup(area, 70, 76);
     f.render_widget(Clear, rect);
-    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n  : palette - Tab completes, Up/Down select, Enter runs\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter: text, ~fuzzy, a|b, key=val, min>0, label:k=v; Esc clears\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nInvestigation (run/sql/redis/alloydb views)\n  I root-cause cockpit: error groups + alerts + slow traces\n  Tab errors/alerts/traces; Enter drill (trace waterfall + logs)\n  [ ] range; r refresh; Esc back/close. Works without tracing.\n\nDiagnose\n  X per-resource explain: ranked findings from config + logs + alerts\n  j/k scroll; r refresh; Esc close\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  --readonly / defaults.readonly disables all mutations\n  q quit   ? this help";
+    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n  : palette - Tab completes, Up/Down select, Enter runs\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter: text, ~fuzzy, a|b, key=val, min>0, label:k=v; Esc clears\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  S cycle sort column/direction; - back to previous view\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nInvestigation (run/sql/redis/alloydb views)\n  I root-cause cockpit: error groups + alerts + slow traces\n  Tab errors/alerts/traces; Enter drill (trace waterfall + logs)\n  [ ] range; r refresh; Esc back/close. Works without tracing.\n\nDiagnose\n  X per-resource explain: ranked findings from config + logs + alerts\n  j/k scroll; r refresh; Esc close\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  --readonly / defaults.readonly disables all mutations\n  q quit   ? this help";
     let p = Paragraph::new(text)
         .block(Block::bordered().title(Line::from(" Keybindings — Esc to close ").bold()))
         .wrap(Wrap { trim: true });

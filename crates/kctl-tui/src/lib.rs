@@ -326,11 +326,25 @@ where
         match action {
             Action::Reload(_) => reload_current(app, client, mode_map, tx, cancel),
             Action::SwitchView(view) => {
+                if app.view != view {
+                    app.view_history.push(app.view);
+                    if app.view_history.len() > 32 {
+                        app.view_history.remove(0);
+                    }
+                }
                 app.view = view;
                 if app.spec.is_some() {
                     reload_current(app, client, mode_map, tx, cancel);
                 } else {
                     app.status = "set a scope first: :scope org/<id>".into();
+                }
+            }
+            Action::PrevView => {
+                if let Some(prev) = app.view_history.pop() {
+                    app.view = prev;
+                    if app.spec.is_some() {
+                        reload_current(app, client, mode_map, tx, cancel);
+                    }
                 }
             }
             Action::Apply { mutation, targets } => match (mutation, targets) {

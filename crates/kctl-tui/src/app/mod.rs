@@ -116,10 +116,51 @@ pub struct App {
     pub should_quit: bool,
     /// Read-only mode: mutation entry points are blocked.
     pub readonly: bool,
+    /// Active table sort: (column, descending).
+    pub sort: Option<(SortKey, bool)>,
+    /// Previous views for '-' back navigation (most recent last).
+    pub view_history: Vec<ViewKind>,
     /// Semantic color palette (skin) used by all renderers.
     pub theme: crate::theme::Palette,
     pub profile_name: String,
     pub quota_label: String,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortVal {
+    Text(String),
+    Num(i64),
+}
+
+fn sort_value(row: &Row, key: SortKey) -> SortVal {
+    match key {
+        SortKey::Name => SortVal::Text(row.name().to_lowercase()),
+        SortKey::Project => SortVal::Text(row.project().to_lowercase()),
+        SortKey::Location => SortVal::Text(row.location().to_lowercase()),
+        SortKey::State => SortVal::Text(row.state().to_lowercase()),
+        SortKey::Min => SortVal::Num(row.run().and_then(|r| r.min_instances).unwrap_or(i64::MAX)),
+        SortKey::Max => SortVal::Num(row.run().and_then(|r| r.max_instances).unwrap_or(i64::MAX)),
+    }
+}
+
+fn sort_sequence(is_run: bool) -> Vec<(SortKey, bool)> {
+    let mut v = vec![
+        (SortKey::Name, false),
+        (SortKey::Name, true),
+        (SortKey::Project, false),
+        (SortKey::Project, true),
+        (SortKey::State, false),
+        (SortKey::State, true),
+    ];
+    if is_run {
+        v.extend([
+            (SortKey::Min, false),
+            (SortKey::Min, true),
+            (SortKey::Max, false),
+            (SortKey::Max, true),
+        ]);
+    }
+    v
 }
 
 impl App {
@@ -167,6 +208,8 @@ impl App {
             help_open: false,
             should_quit: false,
             readonly: false,
+            sort: None,
+            view_history: vec![],
             theme: crate::theme::Palette::default(),
             profile_name,
             quota_label,
@@ -421,6 +464,7 @@ impl App {
             f
         };
         self.filtered = filtered;
+        self.apply_sort();
         self.filter_base = text;
         self.filter_mode = mode;
         let len = self.filtered.len();
@@ -995,6 +1039,38 @@ impl App {
             self.input = Input::new(text);
             self.refresh_suggestions();
         }
+    }
+
+    /// Cycle the table sort column/direction (S key); wraps back to none.
+    pub fn cycle_sort(&mut self) {
+        let seq = sort_sequence(self.view == ViewKind::Run);
+        self.sort = match self.sort {
+            None => seq.first().copied(),
+            Some(cur) => match seq.iter().position(|&s| s == cur) {
+                Some(i) if i + 1 < seq.len() => Some(seq[i + 1]),
+                _ => None,
+            },
+        };
+        self.apply_sort();
+        self.table_state.select(if self.filtered.is_empty() {
+            None
+        } else {
+            Some(0)
+        });
+        self.status = match self.sort {
+            Some((k, d)) => format!("sort: {} {}", k.label(), if d { "desc" } else { "asc" }),
+            None => "sort: none".into(),
+        };
+    }
+
+    /// Reorder the filtered indices by the active sort (stable).
+    pub fn apply_sort(&mut self) {
+        let Some((key, desc)) = self.sort else { return };
+        let rows = &self.rows;
+        self.filtered.sort_by(|&a, &b| {
+            let ord = sort_value(&rows[a], key).cmp(&sort_value(&rows[b], key));
+            if desc { ord.reverse() } else { ord }
+        });
     }
 
     pub fn execute_command(&mut self, cmd: Command) -> Action {

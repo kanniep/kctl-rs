@@ -146,6 +146,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             app.input.reset();
         }
         KeyCode::Char('?') => app.help_open = true,
+        KeyCode::Char('S') => app.cycle_sort(),
+        KeyCode::Char('-') => {
+            if app.view_history.is_empty() {
+                app.status = "no previous view".into();
+            } else {
+                return Action::PrevView;
+            }
+        }
         KeyCode::Char('t') => {
             app.tree_visible = !app.tree_visible;
             app.focus = if app.tree_visible {
@@ -582,6 +590,21 @@ mod tests {
         assert!(matches!(
             press(&mut app, KeyCode::Enter),
             Action::SwitchView(ViewKind::Sql)
+        ));
+    }
+
+    #[test]
+    fn sort_and_prev_view() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.sort.is_some());
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.sort.unwrap().1); // second press = desc
+        app.view_history.push(ViewKind::Cai);
+        app.view = ViewKind::Run;
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('-')),
+            Action::PrevView
         ));
     }
 

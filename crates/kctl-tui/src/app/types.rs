@@ -59,6 +59,30 @@ pub enum InputMode {
     Filter,
 }
 
+/// Column a table sort targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Project,
+    Location,
+    State,
+    Min,
+    Max,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Project => "project",
+            Self::Location => "location",
+            Self::State => "state",
+            Self::Min => "min",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// One table row: a CAI asset or a maintenance resource.
 #[derive(Debug, Clone)]
 pub enum Row {
@@ -233,6 +257,7 @@ pub enum Action {
     Nothing,
     Reload(ScopeSpec),
     SwitchView(ViewKind),
+    PrevView,
     LoadProfile(String),
     Apply {
         mutation: AnyMutation,
