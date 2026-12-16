@@ -1,0 +1,442 @@
+//! Core TUI state types: rows, views, events, actions, and modal state.
+
+use super::*;
+
+/// Resource views. CAI + maintenance live in M2; Cloud Run lands in M3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewKind {
+    #[default]
+    Cai,
+    Run,
+    Sql,
+    Redis,
+    AlloyDb,
+}
+
+impl ViewKind {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "cai" | "resources" | "assets" => Ok(Self::Cai),
+            "run" | "cloudrun" => Ok(Self::Run),
+            "sql" | "cloudsql" => Ok(Self::Sql),
+            "redis" | "memorystore" => Ok(Self::Redis),
+            "alloydb" => Ok(Self::AlloyDb),
+            other => anyhow::bail!("unknown view {other:?} (cai|run|sql|redis|alloydb)"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cai => "CAI Resources",
+            Self::Run => "Cloud Run",
+            Self::Sql => "Cloud SQL",
+            Self::Redis => "Memorystore Redis",
+            Self::AlloyDb => "AlloyDB",
+        }
+    }
+
+    pub fn service(self) -> Option<ServiceKind> {
+        match self {
+            Self::Sql => Some(ServiceKind::Sql),
+            Self::Redis => Some(ServiceKind::Redis),
+            Self::AlloyDb => Some(ServiceKind::AlloyDb),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Tree,
+    Table,
+    Inspector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Command,
+    Filter,
+}
+
+/// One table row: a CAI asset or a maintenance resource.
+#[derive(Debug, Clone)]
+pub enum Row {
+    Cai(CaiAsset),
+    Ma(MaResource),
+    Run(RunResource),
+}
+
+impl Row {
+    pub fn project(&self) -> &str {
+        match self {
+            Self::Cai(a) => &a.project,
+            Self::Ma(r) => &r.project,
+            Self::Run(r) => &r.project,
+        }
+    }
+    pub fn location(&self) -> &str {
+        match self {
+            Self::Cai(a) => &a.location,
+            Self::Ma(r) => &r.location,
+            Self::Run(r) => &r.location,
+        }
+    }
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Cai(a) => &a.name,
+            Self::Ma(r) => &r.name,
+            Self::Run(r) => &r.name,
+        }
+    }
+    pub fn raw(&self) -> &Value {
+        match self {
+            Self::Cai(a) => &a.raw,
+            Self::Ma(r) => &r.raw,
+            Self::Run(r) => &r.raw,
+        }
+    }
+    pub fn full_name(&self) -> String {
+        match self {
+            Self::Cai(a) => a.full_name.clone(),
+            Self::Ma(r) => r.full_name.clone(),
+            Self::Run(r) => r.full_name.clone(),
+        }
+    }
+    pub fn resource_id(&self) -> ResourceId {
+        match self {
+            Self::Cai(a) => kctl_resources::ResourceSummary::resource_id(a),
+            Self::Ma(r) => kctl_resources::ResourceSummary::resource_id(r),
+            Self::Run(r) => kctl_resources::ResourceSummary::resource_id(r),
+        }
+    }
+    pub fn type_label(&self) -> String {
+        match self {
+            Self::Cai(a) => short_type(&a.asset_type),
+            Self::Ma(r) => r.service.label().to_string(),
+            Self::Run(r) => format!("run/{}", r.kind.label()),
+        }
+    }
+    pub fn state(&self) -> String {
+        match self {
+            Self::Cai(a) => a.state.clone(),
+            Self::Ma(r) => r.status.clone(),
+            Self::Run(r) => r.status_display(),
+        }
+    }
+    pub fn ma(&self) -> Option<&MaResource> {
+        match self {
+            Self::Ma(r) => Some(r),
+            _ => None,
+        }
+    }
+    pub fn run(&self) -> Option<&RunResource> {
+        match self {
+            Self::Run(r) => Some(r),
+            _ => None,
+        }
+    }
+    pub fn mode(&self, map: &BTreeMap<String, String>) -> Option<String> {
+        infer_mode(self.project(), map)
+    }
+    pub(crate) fn haystack(&self) -> String {
+        match self {
+            Self::Cai(a) => format!(
+                "{} {} {} {} {} {} {}",
+                a.name,
+                a.display_name,
+                a.full_name,
+                a.asset_type,
+                a.project,
+                a.location,
+                a.labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+            .to_lowercase(),
+            Self::Ma(r) => format!(
+                "{} {} {} {} {} {} {}",
+                r.name,
+                r.full_name,
+                r.project,
+                r.location,
+                r.status,
+                r.current_version.clone().unwrap_or_default(),
+                r.window_display()
+            )
+            .to_lowercase(),
+            Self::Run(r) => r.haystack(),
+        }
+    }
+}
+
+/// Events delivered by background workers (gen-tagged against stale loads).
+#[derive(Debug)]
+pub enum AppEvent {
+    ScopeResolved {
+        generation: u64,
+        tree: ScopeTree,
+    },
+    DiscoveryChunk {
+        generation: u64,
+        root: String,
+        added: usize,
+    },
+    DiscoveryDone {
+        generation: u64,
+        rows: Vec<Row>,
+        warnings: Vec<String>,
+    },
+    Operation(OperationEvent),
+    MonitorData {
+        generation: u64,
+        metrics: Vec<MetricSeries>,
+        logs: Vec<LogEntry>,
+    },
+    InvestigateData {
+        generation: u64,
+        data: Investigation,
+    },
+    InvestigateDrillData {
+        generation: u64,
+        drill: InvestigateDrill,
+    },
+    ApplyDone {
+        generation: u64,
+        report: BatchMutationReport,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+    Log(String),
+}
+
+/// Parsed :command palette input.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Quit,
+    View(ViewKind),
+    Scope(ScopeSpec),
+    Profile(String),
+}
+
+/// Side effects the event loop must perform after a key/command.
+#[derive(Debug)]
+pub enum Action {
+    Nothing,
+    Reload(ScopeSpec),
+    SwitchView(ViewKind),
+    LoadProfile(String),
+    Apply {
+        mutation: AnyMutation,
+        targets: AnyTargets,
+    },
+    OpenMonitor(ObsTarget),
+    RefreshMonitor,
+    OpenInvestigate(ObsTarget),
+    RefreshInvestigate,
+    DrillTrace {
+        project: String,
+        trace_id: String,
+    },
+    DrillGroupLogs {
+        name: String,
+    },
+}
+
+/// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.
+#[derive(Debug, Clone)]
+pub enum AnyMutation {
+    Ma(MaMutation),
+    Run(RunMutation),
+}
+
+/// Mutation targets paired with their mutation family.
+#[derive(Debug, Clone)]
+pub enum AnyTargets {
+    Ma(Vec<MaResource>),
+    Run(Vec<RunResource>),
+}
+
+impl AnyTargets {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Ma(v) => v.len(),
+            Self::Run(v) => v.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn projects(&self) -> Vec<&str> {
+        match self {
+            Self::Ma(v) => v.iter().map(|t| t.project.as_str()).collect(),
+            Self::Run(v) => v.iter().map(|t| t.project.as_str()).collect(),
+        }
+    }
+    /// Multi-project pro-mode mutations require typing "apply" to confirm.
+    pub(crate) fn needs_typed_confirm(&self, mode_map: &BTreeMap<String, String>) -> bool {
+        let projects = self.projects();
+        let distinct: HashSet<&str> = projects.iter().copied().collect();
+        distinct.len() > 1
+            && projects
+                .iter()
+                .any(|p| infer_mode(p, mode_map).as_deref() == Some("pro"))
+    }
+}
+
+/// Live LRO state for the operations drawer.
+#[derive(Debug, Clone)]
+pub struct OpState {
+    pub op_key: String,
+    pub phase: String,
+    pub status: Option<String>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Action modal: input form -> dry-run diff preview -> explicit confirm.
+#[derive(Debug)]
+pub enum Modal {
+    None,
+    Form {
+        kind: FormKind,
+        input: Input,
+        hint: String,
+    },
+    Diff {
+        plan: Vec<PlannedChange>,
+        mutation: AnyMutation,
+        targets: AnyTargets,
+        need_typed_confirm: bool,
+        confirm: Input,
+    },
+    NatAudit {
+        summary: NatSummary,
+    },
+    Monitor(Box<MonitorState>),
+    Investigate(Box<InvestigateState>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    Window,
+    Reschedule,
+    Deny,
+    Scale,
+}
+
+/// Which pane of the monitoring drill-down is focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorTab {
+    Metrics,
+    Logs,
+}
+
+/// Live observability drill-down for one resource (metrics charts + log tail).
+#[derive(Debug)]
+pub struct MonitorState {
+    pub target: ObsTarget,
+    pub tab: MonitorTab,
+    pub range: Range,
+    pub metrics: Vec<MetricSeries>,
+    pub logs: Vec<LogEntry>,
+    pub metric_sel: usize,
+    pub log_scroll: u16,
+    pub severity: Option<String>,
+    pub loading: bool,
+    pub generation: u64,
+    pub next_refresh: Instant,
+    pub error: Option<String>,
+}
+
+impl MonitorState {
+    pub fn new(target: ObsTarget, generation: u64) -> Self {
+        Self {
+            target,
+            tab: MonitorTab::Metrics,
+            range: Range::H1,
+            metrics: vec![],
+            logs: vec![],
+            metric_sel: 0,
+            log_scroll: 0,
+            severity: None,
+            loading: true,
+            generation,
+            next_refresh: Instant::now(),
+            error: None,
+        }
+    }
+}
+
+/// Which board of the investigation pane is focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvestigateTab {
+    Errors,
+    Alerts,
+    Traces,
+}
+
+/// A drill-down from the investigation board (trace waterfall or group logs).
+#[derive(Debug, Clone)]
+pub enum InvestigateDrill {
+    Trace {
+        detail: TraceDetail,
+        logs: Vec<LogEntry>,
+    },
+    GroupLogs {
+        name: String,
+        logs: Vec<LogEntry>,
+    },
+}
+
+/// Root-cause investigation drill-down for one resource (error-group board centerpiece).
+#[derive(Debug)]
+pub struct InvestigateState {
+    pub target: ObsTarget,
+    pub range: Range,
+    pub tab: InvestigateTab,
+    pub data: Option<Investigation>,
+    pub sel: usize,
+    pub drill: Option<InvestigateDrill>,
+    pub drill_scroll: u16,
+    pub loading: bool,
+    pub generation: u64,
+    pub next_refresh: Instant,
+}
+
+impl InvestigateState {
+    pub fn new(target: ObsTarget, generation: u64) -> Self {
+        Self {
+            target,
+            range: Range::H1,
+            tab: InvestigateTab::Errors,
+            data: None,
+            sel: 0,
+            drill: None,
+            drill_scroll: 0,
+            loading: true,
+            generation,
+            next_refresh: Instant::now(),
+        }
+    }
+    pub(crate) fn list_len(&self) -> usize {
+        match (&self.data, self.tab) {
+            (Some(d), InvestigateTab::Errors) => d.error_groups.len(),
+            (Some(d), InvestigateTab::Alerts) => d.alerts.len(),
+            (Some(d), InvestigateTab::Traces) => d.traces.len(),
+            _ => 0,
+        }
+    }
+}
+
+/// run.googleapis.com/Service -> run/Service (compact column).
+pub fn short_type(asset_type: &str) -> String {
+    match asset_type.split_once(".googleapis.com/") {
+        Some((svc, kind)) => format!("{svc}/{kind}"),
+        None => asset_type.to_string(),
+    }
+}
