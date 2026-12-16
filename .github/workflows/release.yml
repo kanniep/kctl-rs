@@ -11,7 +11,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  gate:
+    uses: ./.github/workflows/quality-gate.yml
+    secrets: inherit
+
   build:
+    needs: gate
     strategy:
       fail-fast: false
       matrix:

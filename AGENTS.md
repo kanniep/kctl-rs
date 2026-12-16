@@ -43,3 +43,17 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+### Pre-release gate (local + CI)
+Run the unified gate before tagging a release — it must exit 0:
+```bash
+scripts/quality-gate.sh
+```
+Required: `fmt --check`, `clippy -D warnings`, `cargo test --workspace`,
+`cargo llvm-cov --fail-under-lines 80`, `cargo deny check`
+(advisories/licenses/bans/sources), and the zero-org-branding grep.
+`cargo audit` and `gitleaks` also run when installed.
+
+CI mirrors this in `.github/workflows/quality-gate.yml` (reusable). `release.yml`
+calls it as a `gate` job that `build` (and thus `release`) `needs`, so a `v*` tag
+cannot publish unless tests, formatting, coverage, and every security scan pass.
