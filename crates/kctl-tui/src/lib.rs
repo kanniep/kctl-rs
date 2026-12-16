@@ -305,9 +305,9 @@ where
                 }
                 // Auto-refresh the monitoring pane on its polling deadline.
                 if let Modal::Monitor(s) = &mut app.modal
-                    && !s.loading && Instant::now() >= s.next_refresh {
+                    && !s.loading && !s.paused && Instant::now() >= s.next_refresh {
                         s.loading = true;
-                        s.next_refresh = Instant::now() + Duration::from_secs(15);
+                        s.next_refresh = Instant::now() + Duration::from_secs(s.refresh_secs);
                         worker::spawn_monitor(
                             client.clone(), s.target.clone(), s.range, s.severity.clone(),
                             s.generation, tx.clone(), cancel.child_token(),
@@ -315,9 +315,9 @@ where
                     }
                 // Auto-refresh the investigation board (not while a drill is open).
                 if let Modal::Investigate(s) = &mut app.modal
-                    && !s.loading && s.drill.is_none() && Instant::now() >= s.next_refresh {
+                    && !s.loading && !s.paused && s.drill.is_none() && Instant::now() >= s.next_refresh {
                         s.loading = true;
-                        s.next_refresh = Instant::now() + Duration::from_secs(30);
+                        s.next_refresh = Instant::now() + Duration::from_secs(s.refresh_secs);
                         worker::spawn_investigate(
                             client.clone(), s.target.clone(), s.range,
                             s.generation, tx.clone(), cancel.child_token(),

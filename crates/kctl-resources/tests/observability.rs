@@ -101,8 +101,12 @@ fn range_math_and_cycle() {
     assert_eq!(Range::H1.seconds(), 3600);
     assert_eq!(Range::D7.alignment(), "3600s");
     assert_eq!(Range::H1.next(), Range::H6);
-    assert_eq!(Range::D7.next(), Range::H1);
-    assert_eq!(Range::H1.prev(), Range::D7);
+    assert_eq!(Range::D7.next(), Range::D30);
+    assert_eq!(Range::D30.next(), Range::H1);
+    assert_eq!(Range::H1.prev(), Range::D30);
+    assert_eq!(Range::D30.prev(), Range::D7);
+    assert_eq!(Range::D30.seconds(), 2_592_000);
+    assert_eq!(Range::parse("30d").unwrap(), Range::D30);
 }
 
 #[test]

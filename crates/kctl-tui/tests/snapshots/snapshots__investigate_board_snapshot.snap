@@ -5,7 +5,7 @@ expression: draw(&mut app)
 " kctl  0.1.0 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ view: Cloud Run 3 resources │ 3/3 shown │ 0 sel        "
 "┌ Scope [t] ─────────────────┐┌ Cloud Run — /: - ──────────────────────────────────────────────────────────────────────┐"
 "│▼ o┌ Investigate: app-pro/api — 1h  [Tab] errors/alerts/traces  [Enter] drill  [/] range  [r] refresh  [Esc] back ┐   │"
-"│  ▶│ 2 error groups (Error Reporting) • 1 open alerts • 1 traces                                                  │   │"
+"│  ▶│ 2 error groups (Error Reporting) • 1 open alerts • 1 traces • auto-refresh 30s ([R] rate, [p] pause)         │   │"
 "│   │ [*] Errors   [ ] Alerts   [ ] Traces                                                                         │   │"
 "│   │┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐│   │"
 "│   ││  #    Count    Trend        Services           Src    Error                                                ││   │"

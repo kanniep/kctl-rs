@@ -326,7 +326,7 @@ impl App {
                     state.logs = logs;
                     state.loading = false;
                     state.error = None;
-                    state.next_refresh = Instant::now() + Duration::from_secs(15);
+                    state.next_refresh = Instant::now() + Duration::from_secs(state.refresh_secs);
                     if state.metric_sel >= state.metrics.len() {
                         state.metric_sel = state.metrics.len().saturating_sub(1);
                     }
@@ -349,7 +349,7 @@ impl App {
                 {
                     state.data = Some(data);
                     state.loading = false;
-                    state.next_refresh = Instant::now() + Duration::from_secs(30);
+                    state.next_refresh = Instant::now() + Duration::from_secs(state.refresh_secs);
                     let n = state.list_len();
                     if state.sel >= n {
                         state.sel = n.saturating_sub(1);
@@ -924,6 +924,52 @@ impl App {
             return Action::RefreshMonitor;
         }
         Action::Nothing
+    }
+
+    /// Pause/resume monitor auto-refresh (p). Resuming refreshes immediately.
+    pub fn monitor_toggle_pause(&mut self) {
+        if let Modal::Monitor(s) = &mut self.modal {
+            s.paused = !s.paused;
+            if !s.paused {
+                s.next_refresh = Instant::now();
+            }
+        }
+    }
+
+    /// Cycle monitor auto-refresh rate 5/15/30/60s (R).
+    pub fn monitor_cycle_refresh(&mut self) {
+        if let Modal::Monitor(s) = &mut self.modal {
+            s.refresh_secs = match s.refresh_secs {
+                5 => 15,
+                15 => 30,
+                30 => 60,
+                _ => 5,
+            };
+            s.next_refresh = Instant::now() + Duration::from_secs(s.refresh_secs);
+        }
+    }
+
+    /// Pause/resume investigation auto-refresh (p).
+    pub fn investigate_toggle_pause(&mut self) {
+        if let Modal::Investigate(s) = &mut self.modal {
+            s.paused = !s.paused;
+            if !s.paused {
+                s.next_refresh = Instant::now();
+            }
+        }
+    }
+
+    /// Cycle investigation auto-refresh rate 5/15/30/60s (R).
+    pub fn investigate_cycle_refresh(&mut self) {
+        if let Modal::Investigate(s) = &mut self.modal {
+            s.refresh_secs = match s.refresh_secs {
+                5 => 15,
+                15 => 30,
+                30 => 60,
+                _ => 5,
+            };
+            s.next_refresh = Instant::now() + Duration::from_secs(s.refresh_secs);
+        }
     }
 
     /// Open the investigation cockpit for the current resource (I key).
@@ -1722,6 +1768,38 @@ mod tests {
         assert!(
             matches!(&app.modal, Modal::Monitor(s) if s.severity.as_deref() == Some("WARNING"))
         );
+    }
+
+    #[test]
+    fn monitor_pause_and_refresh_rate() {
+        let mut app = run_app(&["app-pro"]);
+        app.open_monitor();
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.refresh_secs == 15 && !s.paused));
+        app.monitor_toggle_pause();
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.paused));
+        app.monitor_toggle_pause();
+        assert!(matches!(&app.modal, Modal::Monitor(s) if !s.paused));
+        // cycle 15 -> 30 -> 60 -> 5 -> 15
+        app.monitor_cycle_refresh();
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.refresh_secs == 30));
+        app.monitor_cycle_refresh();
+        app.monitor_cycle_refresh();
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.refresh_secs == 5));
+        app.monitor_cycle_refresh();
+        assert!(matches!(&app.modal, Modal::Monitor(s) if s.refresh_secs == 15));
+    }
+
+    #[test]
+    fn investigate_pause_and_refresh_rate() {
+        let mut app = run_app(&["app-pro"]);
+        app.open_investigate();
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.refresh_secs == 30 && !s.paused));
+        app.investigate_toggle_pause();
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.paused));
+        app.investigate_toggle_pause();
+        assert!(matches!(&app.modal, Modal::Investigate(s) if !s.paused));
+        app.investigate_cycle_refresh();
+        assert!(matches!(&app.modal, Modal::Investigate(s) if s.refresh_secs == 60));
     }
 
     #[test]

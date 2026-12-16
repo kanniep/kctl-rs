@@ -268,6 +268,7 @@ pub enum Range {
     H6,
     D1,
     D7,
+    D30,
 }
 
 impl Range {
@@ -277,6 +278,7 @@ impl Range {
             Self::H6 => 21_600,
             Self::D1 => 86_400,
             Self::D7 => 604_800,
+            Self::D30 => 2_592_000,
         }
     }
     pub fn alignment(self) -> &'static str {
@@ -285,6 +287,7 @@ impl Range {
             Self::H6 => "300s",
             Self::D1 => "600s",
             Self::D7 => "3600s",
+            Self::D30 => "86400s",
         }
     }
     pub fn label(self) -> &'static str {
@@ -293,6 +296,7 @@ impl Range {
             Self::H6 => "6h",
             Self::D1 => "24h",
             Self::D7 => "7d",
+            Self::D30 => "30d",
         }
     }
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -301,7 +305,8 @@ impl Range {
             "6h" | "h6" => Ok(Self::H6),
             "24h" | "1d" | "d1" => Ok(Self::D1),
             "7d" | "d7" => Ok(Self::D7),
-            other => Err(format!("invalid range {other:?} (1h|6h|24h|7d)")),
+            "30d" | "d30" => Ok(Self::D30),
+            other => Err(format!("invalid range {other:?} (1h|6h|24h|7d|30d)")),
         }
     }
     pub fn next(self) -> Self {
@@ -309,15 +314,17 @@ impl Range {
             Self::H1 => Self::H6,
             Self::H6 => Self::D1,
             Self::D1 => Self::D7,
-            Self::D7 => Self::H1,
+            Self::D7 => Self::D30,
+            Self::D30 => Self::H1,
         }
     }
     pub fn prev(self) -> Self {
         match self {
-            Self::H1 => Self::D7,
+            Self::H1 => Self::D30,
             Self::H6 => Self::H1,
             Self::D1 => Self::H6,
             Self::D7 => Self::D1,
+            Self::D30 => Self::D7,
         }
     }
 }

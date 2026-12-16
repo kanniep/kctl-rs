@@ -5,7 +5,7 @@ expression: draw(&mut app)
 " kctl  0.1.0 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ view: Cloud Run 3 resources │ 3/3 shown │ 0 sel        "
 "┌ Scope [t] ─────────────────┐┌ Cloud Run — /: - ──────────────────────────────────────────────────────────────────────┐"
 "│▼ o┌ Monitor: app-pro/api — 1h [Tab] metrics/logs  [/] range  [r] refresh  [s] severity  [Esc] close ─────────────┐   │"
-"│  ▶│ 2 metrics • 2 log entries • severity: ALL • auto-refresh 15s                                                 │   │"
+"│  ▶│ 2 metrics • 2 log entries • severity: ALL • auto-refresh 15s ([R] rate, [p] pause)                           │   │"
 "│   │┌ Requests: 3.00req ──────────────────────────────────┐┌ CPU: 0.50% ─────────────────────────────────────────┐│   │"
 "│   ││5.0│                        ⡜⢢                       ││0.5│                                               ⢠⠊││   │"
 "│   ││   │                       ⡸  ⠑⡄                     ││   │                                             ⢀⠔⠁ ││   │"

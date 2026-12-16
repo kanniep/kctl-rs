@@ -109,11 +109,17 @@ pub(super) fn render_monitor(
     let status = if state.loading {
         format!(" {} loading…", SPINNER[0])
     } else {
+        let refresh = if state.paused {
+            "paused ([p] resume)".to_string()
+        } else {
+            format!("{}s ([R] rate, [p] pause)", state.refresh_secs)
+        };
         format!(
-            " {} metrics • {} log entries • severity: {} • auto-refresh 15s",
+            " {} metrics • {} log entries • severity: {} • auto-refresh {}",
             state.metrics.len(),
             state.logs.len(),
-            state.severity.as_deref().unwrap_or("ALL")
+            state.severity.as_deref().unwrap_or("ALL"),
+            refresh
         )
     };
     f.render_widget(Paragraph::new(Line::from(status).dim()), parts[0]);

@@ -400,6 +400,8 @@ pub struct MonitorState {
     pub loading: bool,
     pub generation: u64,
     pub next_refresh: Instant,
+    pub refresh_secs: u64,
+    pub paused: bool,
     pub error: Option<String>,
 }
 
@@ -417,6 +419,8 @@ impl MonitorState {
             loading: true,
             generation,
             next_refresh: Instant::now(),
+            refresh_secs: 15,
+            paused: false,
             error: None,
         }
     }
@@ -489,6 +493,8 @@ pub struct InvestigateState {
     pub loading: bool,
     pub generation: u64,
     pub next_refresh: Instant,
+    pub refresh_secs: u64,
+    pub paused: bool,
 }
 
 impl InvestigateState {
@@ -504,6 +510,8 @@ impl InvestigateState {
             loading: true,
             generation,
             next_refresh: Instant::now(),
+            refresh_secs: 30,
+            paused: false,
         }
     }
     pub(crate) fn list_len(&self) -> usize {

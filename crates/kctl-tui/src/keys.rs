@@ -286,6 +286,14 @@ fn handle_investigate_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char(']') => app.investigate_range(true),
         KeyCode::Char('[') => app.investigate_range(false),
         KeyCode::Char('r') => app.investigate_refresh(),
+        KeyCode::Char('p') => {
+            app.investigate_toggle_pause();
+            Action::Nothing
+        }
+        KeyCode::Char('R') => {
+            app.investigate_cycle_refresh();
+            Action::Nothing
+        }
         KeyCode::Enter => app.investigate_enter(),
         KeyCode::Char('j') | KeyCode::Down => {
             app.investigate_nav(1);
@@ -321,6 +329,14 @@ fn handle_monitor_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('[') => app.monitor_range(false),
         KeyCode::Char('r') => app.monitor_refresh(),
         KeyCode::Char('s') => app.monitor_cycle_severity(),
+        KeyCode::Char('p') => {
+            app.monitor_toggle_pause();
+            Action::Nothing
+        }
+        KeyCode::Char('R') => {
+            app.monitor_cycle_refresh();
+            Action::Nothing
+        }
         KeyCode::Char('j') | KeyCode::Down => {
             app.monitor_nav(1);
             Action::Nothing

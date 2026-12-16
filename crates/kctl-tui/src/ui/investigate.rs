@@ -146,22 +146,30 @@ pub(super) fn render_investigate(
     ])
     .split(inner);
     let status = match &state.data {
-        Some(d) => format!(
-            " {} error groups ({}) • {} open alerts • {} traces{}",
-            d.error_groups.len(),
-            if d.error_reporting_available {
-                "Error Reporting"
+        Some(d) => {
+            let refresh = if state.paused {
+                "paused ([p] resume)".to_string()
             } else {
-                "log fallback"
-            },
-            d.alerts.len(),
-            d.traces.len(),
-            if d.tracing_available {
-                ""
-            } else {
-                " • tracing not enabled"
-            }
-        ),
+                format!("{}s ([R] rate, [p] pause)", state.refresh_secs)
+            };
+            format!(
+                " {} error groups ({}) • {} open alerts • {} traces{} • auto-refresh {}",
+                d.error_groups.len(),
+                if d.error_reporting_available {
+                    "Error Reporting"
+                } else {
+                    "log fallback"
+                },
+                d.alerts.len(),
+                d.traces.len(),
+                if d.tracing_available {
+                    ""
+                } else {
+                    " • tracing not enabled"
+                },
+                refresh
+            )
+        }
         None => " loading…".to_string(),
     };
     f.render_widget(Paragraph::new(Line::from(status).dim()), parts[0]);
