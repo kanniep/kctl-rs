@@ -42,7 +42,7 @@ Running `kctl` on a TTY opens the interactive explorer. Keys are view-guarded wh
 | --- | --- |
 | 1 / 2 / 3 / 4 / 5 | CAI / Cloud Run / SQL / Redis / AlloyDB view |
 | : | command palette |
-| / | live filter |
+| / | live filter (text, `~fuzzy`, `a\|b`, `key=val`, `min>0`, `label:k=v`) |
 | ? | help overlay |
 | t | toggle scope tree |
 | o | toggle background LRO ops drawer |
@@ -58,6 +58,7 @@ Running `kctl` on a TTY opens the interactive explorer. Keys are view-guarded wh
 | n | NAT port capacity audit | Run |
 | M | monitoring drill-down (metrics + logs) | Run |
 | I | investigate drill-down (alerts/errors/traces) | Run |
+| X | explain resource: ranked findings (why unhealthy) | all views |
 | w | set maintenance window | SQL/Redis/AlloyDB |
 | u | apply latest maintenance version | SQL/Redis/AlloyDB |
 | r | reschedule maintenance | SQL/Redis/AlloyDB |
@@ -65,7 +66,7 @@ Running `kctl` on a TTY opens the interactive explorer. Keys are view-guarded wh
 
 **Command palette** (`:`): `cai` / `run` / `sql` / `redis` / `alloydb` switch views; `scope org/<id>`, `scope folder/<id,...>`, `scope proj/<id,...>` change scope; `profile <name>` switch profile; `q` quit. As you type, matching commands appear in a live suggestion list: **Tab** completes the highlighted entry, **Up/Down** move the selection, **Enter** runs it (e.g. `:sc` Tab -> `scope `, then `o` Tab -> `scope org/`).
 
-**Modals**: Enter confirms, Esc cancels (forms and dry-run diffs). Investigate: Tab cycles board/drill, `[` / `]` shrink/grow the time range, `r` refreshes. Monitor: Tab toggles metrics/logs.
+**Modals**: Enter confirms, Esc cancels (forms and dry-run diffs). Investigate: Tab cycles board/drill, `[` / `]` shrink/grow the time range, `r` refreshes. Monitor: Tab toggles metrics/logs. Explain (`X`): severity-ranked findings with recommendations, `r` refreshes logs+alerts, `j`/`k` scroll.
 
 ## Demo
 
@@ -75,6 +76,8 @@ Launch the explorer (requires an interactive TTY and GCP credentials via ADC or 
 kctl                 # interactive TUI across your default scope
 kctl --org 123456    # scope to an organization
 kctl -p app-pro      # scope to a project
+kctl tui --snapshot --view run   # render one frame headlessly (no TTY; demos/CI)
+kctl --readonly      # explore without any mutation capability
 ```
 
 A real rendered Cloud Run frame (captured headlessly via ratatui's TestBackend; border glyphs ASCII-normalized for the README):
@@ -91,7 +94,17 @@ A real rendered Cloud Run frame (captured headlessly via ratatui's TestBackend; 
  [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit
 ```
 
-All mutations are dry-run by default: the TUI shows a field-level diff preview and requires explicit confirmation; the CLI requires `--apply` / `--yes`.
+All mutations are dry-run by default: the TUI shows a field-level diff preview and requires explicit confirmation; the CLI requires `--apply` / `--yes`. **Read-only mode** (`--readonly` flag or `defaults.readonly = true` in config) disables every mutation in both the TUI and CLI. Credentials are redacted from the inspector and log tails (`[REDACTED]`).
+
+### Diagnose from the CLI
+
+```sh
+kctl gcp explain -p app-pro --service run        # ranked findings per Cloud Run resource
+kctl gcp explain -p app-pro --service sql --resource ledger --json
+kctl gcp investigate -p app-pro                  # fleet error-group triage
+kctl gcp metrics -p app-pro                      # curated dashboards
+kctl gcp logs -p app-pro                         # recent logs
+```
 
 ## Architecture & Implementation Plan
 
