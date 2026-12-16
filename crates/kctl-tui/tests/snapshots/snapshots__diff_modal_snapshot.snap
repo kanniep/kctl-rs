@@ -41,4 +41,4 @@ expression: draw(&mut app)
 "│                            ││                                                                                        │"
 "│                            ││                                                                                        │"
 "└────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────┘"
-" [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [I] invest  [Space] sel  [Enter] ins"
+" [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [I] invest  [X] explain  [Space] sel"

@@ -7,6 +7,7 @@ use kctl_gcp::monitoring::Alert;
 use kctl_gcp::trace::{TraceDetail, TraceSpan, TraceSummary};
 use kctl_resources::CaiAdapter;
 use kctl_resources::cloudrun::{RunMutation, parse_run_job, parse_run_service};
+use kctl_resources::explain::{Finding, Severity};
 use kctl_resources::investigate::{GroupSource, Investigation, TriageGroup};
 use kctl_resources::maintenance::{MaMutation, parse_sql_instance};
 use kctl_resources::observability::{MetricPoint, MetricSeries};
@@ -425,6 +426,41 @@ fn investigate_board_snapshot() {
 #[test]
 fn investigate_drill_snapshot() {
     let mut app = investigate_app(true);
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn explain_modal_snapshot() {
+    let mut app = run_app();
+    app.open_explain();
+    let generation = app.generation;
+    let findings = vec![
+        Finding {
+            severity: Severity::Critical,
+            code: "run.not_ready",
+            title: "No ready revision".into(),
+            detail: "latest_ready_revision is empty — service cannot serve traffic".into(),
+            recommendation: "Inspect the latest revision status and ERROR logs".into(),
+        },
+        Finding {
+            severity: Severity::Warning,
+            code: "run.min_zero",
+            title: "Min instances = 0".into(),
+            detail: "scale-to-zero enabled; cold starts expected on idle".into(),
+            recommendation: "Set min >= 1 for latency-sensitive services".into(),
+        },
+        Finding {
+            severity: Severity::Info,
+            code: "run.public_ingress",
+            title: "Public ingress".into(),
+            detail: "ingress = all (internet-facing)".into(),
+            recommendation: "Restrict ingress if the service is internal-only".into(),
+        },
+    ];
+    app.apply(AppEvent::ExplainData {
+        generation,
+        findings,
+    });
     insta::assert_snapshot!(draw(&mut app));
 }
 

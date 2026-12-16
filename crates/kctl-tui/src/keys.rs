@@ -22,6 +22,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if matches!(app.modal, Modal::Investigate(_)) {
         return handle_investigate_key(app, key);
     }
+    if matches!(app.modal, Modal::Explain(_)) {
+        return handle_explain_key(app, key);
+    }
     // Action modals capture keys first (form input / diff confirmation).
     match &mut app.modal {
         Modal::Form { kind, input, .. } => {
@@ -65,6 +68,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         }
         Modal::Monitor(_) => {}
         Modal::Investigate(_) => {}
+        Modal::Explain(_) => {}
         Modal::None => {}
     }
 
@@ -173,6 +177,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('n') => app.open_nat(),
         KeyCode::Char('M') => return app.open_monitor(),
         KeyCode::Char('I') => return app.open_investigate(),
+        KeyCode::Char('X') => return app.open_explain(),
         KeyCode::Char('1') => return Action::SwitchView(ViewKind::Cai),
         KeyCode::Char('2') => return Action::SwitchView(ViewKind::Run),
         KeyCode::Char('3') => return Action::SwitchView(ViewKind::Sql),
@@ -216,6 +221,19 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 app.status = format!("id: {}", row.full_name());
             }
         }
+        _ => {}
+    }
+    Action::Nothing
+}
+
+fn handle_explain_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+        KeyCode::Char('r') => return app.explain_refresh(),
+        KeyCode::Char('j') | KeyCode::Down => app.explain_scroll(1),
+        KeyCode::Char('k') | KeyCode::Up => app.explain_scroll(-1),
+        KeyCode::PageDown => app.explain_scroll(10),
+        KeyCode::PageUp => app.explain_scroll(-10),
         _ => {}
     }
     Action::Nothing
@@ -565,6 +583,16 @@ mod tests {
             press(&mut app, KeyCode::Enter),
             Action::SwitchView(ViewKind::Sql)
         ));
+    }
+
+    #[test]
+    fn explain_key_opens_modal() {
+        let mut app = cai_app();
+        press(&mut app, KeyCode::Char('X'));
+        assert!(matches!(app.modal, Modal::Explain(_)));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]

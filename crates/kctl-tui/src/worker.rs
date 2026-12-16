@@ -268,6 +268,39 @@ pub fn spawn_monitor(
     });
 }
 
+/// Spawn a per-resource explain gather (logs + alerts -> ranked findings).
+pub fn spawn_explain(
+    client: Arc<GcpClient>,
+    facts: kctl_resources::explain::Facts,
+    target: kctl_resources::observability::ObsTarget,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let (mon_base, log_base) = kctl_resources::observability::default_bases();
+        let (logs, alerts) = tokio::join!(
+            kctl_resources::observability::fetch_logs(&client, &log_base, &target, None, None, 200),
+            kctl_gcp::monitoring::list_alerts(&client, &mon_base, &target.project, None, 100),
+        );
+        if cancel.is_cancelled() {
+            return;
+        }
+        let findings = kctl_resources::explain::explain(
+            &facts,
+            &logs.unwrap_or_default(),
+            &alerts.unwrap_or_default(),
+            None,
+        );
+        let _ = tx
+            .send(AppEvent::ExplainData {
+                generation,
+                findings,
+            })
+            .await;
+    });
+}
+
 /// Spawn an investigation gather (alerts + error groups + traces) for a resource.
 pub fn spawn_investigate(
     client: Arc<GcpClient>,

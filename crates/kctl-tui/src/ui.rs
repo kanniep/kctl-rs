@@ -76,6 +76,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::NatAudit { summary } => render_nat(f, area, summary),
         Modal::Monitor(state) => render_monitor(f, area, state),
         Modal::Investigate(state) => render_investigate(f, area, state),
+        Modal::Explain(state) => render_explain(f, area, state),
     }
     if app.help_open {
         render_help(f, area);
@@ -421,9 +422,9 @@ fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
 
 fn render_hints(f: &mut Frame, area: Rect, app: &App) {
     let text = if app.view == ViewKind::Run {
-        " [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [X] explain  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
     } else if app.view.service().is_some() {
-        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [I] invest  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [I] invest  [X] explain  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
     } else {
         " [:] cmd  [/] filter  [t] tree  [Space] select  [Enter] inspect  [m] mode  [o] log  [R] refresh  [?] help  [q] quit"
     };
@@ -560,7 +561,7 @@ fn render_diff(
 fn render_help(f: &mut Frame, area: Rect) {
     let rect = popup(area, 70, 76);
     f.render_widget(Clear, rect);
-    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n  : palette - Tab completes, Up/Down select, Enter runs\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nInvestigation (run/sql/redis/alloydb views)\n  I root-cause cockpit: error groups + alerts + slow traces\n  Tab errors/alerts/traces; Enter drill (trace waterfall + logs)\n  [ ] range; r refresh; Esc back/close. Works without tracing.\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  --readonly / defaults.readonly disables all mutations\n  q quit   ? this help";
+    let text = "Views\n  1 CAI resources   2 Cloud Run   3 Cloud SQL\n  4 Memorystore Redis   5 AlloyDB\n  :cai / :run / :sql / :redis / :alloydb\n  : palette - Tab completes, Up/Down select, Enter runs\n\nScope\n  t toggle/focus scope tree; arrows navigate; Enter rescopes\n  :scope org/<id> | folder/<id> | proj/<id>[,<id>...]\n  :profile <name> switch org profile\n  m cycle env-mode filter (ALL/alpha/beta/pro)\n\nResources\n  / live filter; Esc clears; Enter locks\n  j/k g/G PgUp/PgDn navigate; Space select; Ctrl-a select all\n  Enter inspect raw JSON (arrows scroll, Esc close); y show id\n\nCloud Run (:run view)\n  s scale min/max instances (MIN [MAX], - skips a field)\n  n NAT port capacity audit (production projects)\n\nMaintenance (sql/redis/alloydb views)\n  w set window (DAY HOUR [TRACK])   u apply latest maintenance\n  r reschedule (SQL/Redis)   D deny period (AlloyDB)\n  every action previews a dry-run diff; Enter confirms\n  multi-project pro mutations require typing apply\n\nMonitoring (run/sql/redis/alloydb views)\n  M metrics + logs drill-down for the selected resource\n  Tab metrics/logs; [ ] range 1h/6h/24h/7d; r refresh; s severity\n  j/k navigate charts/logs; Esc close\n\nInvestigation (run/sql/redis/alloydb views)\n  I root-cause cockpit: error groups + alerts + slow traces\n  Tab errors/alerts/traces; Enter drill (trace waterfall + logs)\n  [ ] range; r refresh; Esc back/close. Works without tracing.\n\nDiagnose\n  X per-resource explain: ranked findings from config + logs + alerts\n  j/k scroll; r refresh; Esc close\n\nOperations\n  o toggle operations & log drawer (live LRO tracking)\n  R / Ctrl-R refresh discovery + scope\n  --readonly / defaults.readonly disables all mutations\n  q quit   ? this help";
     let p = Paragraph::new(text)
         .block(Block::bordered().title(Line::from(" Keybindings — Esc to close ").bold()))
         .wrap(Wrap { trim: true });
@@ -687,6 +688,73 @@ fn render_metric_chart(
                 ]),
         );
     f.render_widget(chart, area);
+}
+
+fn render_explain(f: &mut Frame, area: Rect, state: &crate::app::ExplainState) {
+    let rect = popup(area, 86, 82);
+    f.render_widget(Clear, rect);
+    let title = format!(
+        " Explain: {} — [r] refresh  [j/k] scroll  [Esc] close ",
+        state.title
+    );
+    let block = Block::bordered()
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Line::from(title).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(inner);
+    let (crit, warn, info) =
+        state
+            .findings
+            .iter()
+            .fold((0, 0, 0), |(c, w, i), fnd| match fnd.severity {
+                kctl_resources::explain::Severity::Critical => (c + 1, w, i),
+                kctl_resources::explain::Severity::Warning => (c, w + 1, i),
+                kctl_resources::explain::Severity::Info => (c, w, i + 1),
+            });
+    let status = if state.loading {
+        format!(" {} gathering logs + alerts…", SPINNER[0])
+    } else {
+        format!(
+            " {} findings — {} critical / {} warning / {} info",
+            state.findings.len(),
+            crit,
+            warn,
+            info
+        )
+    };
+    f.render_widget(Paragraph::new(Line::from(status).dim()), parts[0]);
+    let mut lines: Vec<Line> = Vec::new();
+    if state.findings.is_empty() {
+        lines.push(Line::from("no findings — resource looks healthy").dim());
+    }
+    for fnd in &state.findings {
+        let (label, color) = match fnd.severity {
+            kctl_resources::explain::Severity::Critical => ("CRITICAL", Color::Red),
+            kctl_resources::explain::Severity::Warning => ("WARNING", Color::Yellow),
+            kctl_resources::explain::Severity::Info => ("INFO", Color::Cyan),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {label:8} "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                fnd.title.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(format!("          {}", fnd.detail)).dim());
+        lines.push(Line::from(Span::styled(
+            format!("          → {}", fnd.recommendation),
+            Style::default().fg(Color::Green),
+        )));
+        lines.push(Line::from(""));
+    }
+    let p = Paragraph::new(lines)
+        .scroll((state.scroll, 0))
+        .wrap(Wrap { trim: true });
+    f.render_widget(p, parts[1]);
 }
 
 fn render_monitor(f: &mut Frame, area: Rect, state: &crate::app::MonitorState) {

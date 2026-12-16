@@ -58,6 +58,8 @@ pub enum GcpCommand {
     Traces(crate::commands::investigate::TracesArgs),
     /// One trace waterfall (+ correlated logs with --logs).
     Trace(crate::commands::investigate::TraceArgs),
+    /// Per-resource findings: why it is broken / what to know (read-only).
+    Explain(crate::commands::explain::ExplainArgs),
 }
 
 #[derive(Subcommand)]

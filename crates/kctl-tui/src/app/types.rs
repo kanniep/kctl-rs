@@ -195,6 +195,10 @@ pub enum AppEvent {
         metrics: Vec<MetricSeries>,
         logs: Vec<LogEntry>,
     },
+    ExplainData {
+        generation: u64,
+        findings: Vec<Finding>,
+    },
     InvestigateData {
         generation: u64,
         data: Investigation,
@@ -236,6 +240,11 @@ pub enum Action {
     },
     OpenMonitor(ObsTarget),
     RefreshMonitor,
+    OpenExplain {
+        facts: Box<Facts>,
+        target: ObsTarget,
+    },
+    RefreshExplain,
     OpenInvestigate(ObsTarget),
     RefreshInvestigate,
     DrillTrace {
@@ -319,6 +328,7 @@ pub enum Modal {
     },
     Monitor(Box<MonitorState>),
     Investigate(Box<InvestigateState>),
+    Explain(Box<ExplainState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +378,39 @@ impl MonitorState {
             generation,
             next_refresh: Instant::now(),
             error: None,
+        }
+    }
+}
+
+/// Per-resource diagnostic findings (X key): pure explain() over facts + logs + alerts.
+#[derive(Debug)]
+pub struct ExplainState {
+    pub title: String,
+    pub facts: Facts,
+    pub target: Option<ObsTarget>,
+    pub findings: Vec<Finding>,
+    pub scroll: u16,
+    pub loading: bool,
+    pub generation: u64,
+}
+
+impl ExplainState {
+    pub fn new(
+        facts: Facts,
+        target: Option<ObsTarget>,
+        findings: Vec<Finding>,
+        generation: u64,
+    ) -> Self {
+        let title = format!("{}/{}", facts.kind, facts.name);
+        let loading = target.is_some();
+        Self {
+            title,
+            facts,
+            target,
+            findings,
+            scroll: 0,
+            loading,
+            generation,
         }
     }
 }

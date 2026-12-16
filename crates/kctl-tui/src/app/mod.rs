@@ -19,6 +19,7 @@ use kctl_gcp::logging::LogEntry;
 use kctl_gcp::lro::OperationEvent;
 use kctl_gcp::trace::TraceDetail;
 use kctl_resources::cloudrun::{self, CloudRunAdapter, NatSummary, RunMutation, RunResource};
+use kctl_resources::explain::{self, Facts, Finding};
 use kctl_resources::investigate::Investigation;
 use kctl_resources::maintenance::{self, MaMutation};
 use kctl_resources::observability::{
@@ -272,6 +273,17 @@ impl App {
                         if state.metric_sel >= state.metrics.len() {
                             state.metric_sel = state.metrics.len().saturating_sub(1);
                         }
+                    }
+                }
+            }
+            AppEvent::ExplainData {
+                generation,
+                findings,
+            } => {
+                if let Modal::Explain(state) = &mut self.modal {
+                    if state.generation == generation {
+                        state.findings = findings;
+                        state.loading = false;
                     }
                 }
             }
@@ -748,6 +760,50 @@ impl App {
         let generation = self.generation;
         self.modal = Modal::Monitor(Box::new(MonitorState::new(target.clone(), generation)));
         Action::OpenMonitor(target)
+    }
+
+    /// Open the per-resource explain modal (X key): facts now, logs+alerts enrich async.
+    pub fn open_explain(&mut self) -> Action {
+        let (facts, target) = match self.current_row() {
+            Some(Row::Run(r)) => (explain::facts_from_run(r), Some(target_from_run(r))),
+            Some(Row::Ma(r)) => (explain::facts_from_ma(r), Some(target_from_ma(r))),
+            Some(Row::Cai(a)) => (explain::facts_from_cai(a), None),
+            None => return Action::Nothing,
+        };
+        let findings = explain::explain(&facts, &[], &[], None);
+        let generation = self.generation;
+        self.modal = Modal::Explain(Box::new(ExplainState::new(
+            facts.clone(),
+            target.clone(),
+            findings,
+            generation,
+        )));
+        match target {
+            Some(t) => Action::OpenExplain {
+                facts: Box::new(facts),
+                target: t,
+            },
+            None => Action::Nothing,
+        }
+    }
+
+    pub fn explain_scroll(&mut self, delta: i32) {
+        if let Modal::Explain(s) = &mut self.modal {
+            let max = (s.findings.len() as u16)
+                .saturating_mul(6)
+                .saturating_sub(1);
+            s.scroll = (s.scroll as i32 + delta).clamp(0, max as i32) as u16;
+        }
+    }
+
+    pub fn explain_refresh(&mut self) -> Action {
+        if let Modal::Explain(s) = &mut self.modal {
+            if s.target.is_some() {
+                s.loading = true;
+                return Action::RefreshExplain;
+            }
+        }
+        Action::Nothing
     }
 
     pub fn monitor_toggle_tab(&mut self) {

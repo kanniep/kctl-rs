@@ -276,6 +276,30 @@ async fn event_loop(
                     );
                 }
             }
+            Action::OpenExplain { facts, target } => {
+                worker::spawn_explain(
+                    client.clone(),
+                    *facts,
+                    target,
+                    app.generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::RefreshExplain => {
+                if let Modal::Explain(s) = &app.modal {
+                    if let Some(t) = &s.target {
+                        worker::spawn_explain(
+                            client.clone(),
+                            s.facts.clone(),
+                            t.clone(),
+                            s.generation,
+                            tx.clone(),
+                            cancel.child_token(),
+                        );
+                    }
+                }
+            }
             Action::OpenInvestigate(target) => {
                 let range = match &app.modal {
                     Modal::Investigate(s) => s.range,

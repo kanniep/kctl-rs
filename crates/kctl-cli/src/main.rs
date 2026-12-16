@@ -266,6 +266,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 commands::investigate::run_trace(args, cli.quota_project.as_deref()).await?;
                 Ok(ExitCode::SUCCESS)
             }
+            GcpCommand::Explain(args) => {
+                commands::explain::run_explain(args, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
         },
         Some(Command::Config { cmd }) => commands::config_cmd::dispatch(cmd).await,
         Some(Command::Update(args)) => {
