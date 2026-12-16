@@ -359,6 +359,8 @@ mod tests {
         assert_eq!(read_disk_cache(&dir, "stale").await, None);
     }
 
+    // Unix-only: fakes gcloud with a /bin/sh script + chmod + ':' PATH separator.
+    #[cfg(unix)]
     #[tokio::test]
     async fn gcloud_config_and_token_paths() {
         let tmp = tempfile::tempdir().unwrap();
