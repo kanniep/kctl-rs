@@ -4,6 +4,24 @@ TUI-first (`k9s`-style) multi-scope cloud & platform operations explorer and CLI
 
 Manage, inspect, and safely update cloud resources across **Organization**, **Folder(s)**, or **Project(s)** from a single ~6–8 MB native binary with `<5 ms` cold startup, zero runtime dependencies, and zero hardcoded organization branding.
 
+## Install
+
+Prebuilt binaries for **macOS** (Intel / Apple Silicon) and **Linux** (x86_64 / arm64) — no Rust toolchain required.
+
+**One-liner (macOS / Linux):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kanniep/kctl-rs/main/install.sh | sh
+```
+
+Installs `kctl` to `~/.local/bin` (override with `KCTL_INSTALL_DIR`), verifies the SHA-256 checksum, and can pin a release with `KCTL_VERSION=v0.1.0`. Make sure `~/.local/bin` is on your `PATH`.
+
+**Manual download:** grab the archive for your platform from [Releases](https://github.com/kanniep/kctl-rs/releases/latest) — `kctl-darwin-arm64`, `kctl-darwin-amd64`, `kctl-linux-amd64`, `kctl-linux-arm64` — verify against `SHA256SUMS.txt`, extract, and place `kctl` on your `PATH`.
+
+**Stay current:** `kctl update` self-updates to the latest release (atomic, SHA-256-verified).
+
+**From source** (Rust 1.88+): `cargo install --path crates/kctl-cli`.
+
 ## Highlights
 
 - **Multi-Scope by Default:** Every view and command operates seamlessly across `--org <id>`, `--folder <id,...>`, `-p/--project <id,...>`, or `-f/--projects-file <path>`—combining Cloud Asset Inventory (CAI) streaming search with Cloud Resource Manager (CRM v3) hierarchy resolution.
