@@ -2,7 +2,7 @@
 
 ## 1. Unified `ResourceAdapter` Trait (`kctl-resources`)
 
-> **Implementation note (M2):** the three maintenance adapters ship as one unified `MaintenanceAdapter { service: ServiceKind, endpoints: Option<MaEndpoints> }` (constructors `::sql()` / `::redis()` / `::alloydb()`) sharing the discovery/plan/apply engine in `kctl_resources::maintenance` — DRY across SQL/Redis/AlloyDB. `CaiAdapter` (M1) is the read-only universal explorer. `CloudRunAdapter` (M3, `kctl_resources::cloudrun`) follows the same trait with etag-safe fetch-modify-patch + v2 LRO and a Python-parity NAT audit engine.
+> **Implementation note (M2):** the three maintenance adapters ship as one unified `MaintenanceAdapter { service: ServiceKind, endpoints: Option<MaEndpoints> }` (constructors `::sql()` / `::redis()` / `::alloydb()`) sharing the discovery/plan/apply engine in `kctl_resources::maintenance` — DRY across SQL/Redis/AlloyDB. `CaiAdapter` (M1) is the read-only universal explorer. `CloudRunAdapter` (M3, `kctl_resources::cloudrun`) follows the same trait with etag-safe fetch-modify-patch + v2 LRO and a Python-parity NAT audit engine. All adapters share `adapter::two_stage_discover<T>` (CAI pre-filter + bounded `DISCOVERY_CONCURRENCY` fan-out + fallback), each keeping its own client-side filtering. The TUI state machine is split across `kctl_tui::app::{types,parse,mod}` (mod.rs re-exports preserve public paths).
 
 Every resource family implements a shared async adapter contract so both the `k9s`-style TUI and scriptable CLI subcommands get multi-scope discovery, deep inspection, dry-run diffing, and concurrent LRO updates without duplicated glue.
 
