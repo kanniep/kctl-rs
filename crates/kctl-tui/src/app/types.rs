@@ -251,6 +251,20 @@ pub enum AppEvent {
         message: String,
     },
     Log(String),
+    GcsBuckets {
+        generation: u64,
+        buckets: Vec<Bucket>,
+    },
+    GcsObjects {
+        generation: u64,
+        bucket: String,
+        prefix: String,
+        listing: GcsListing,
+    },
+    GcsDownload {
+        generation: u64,
+        result: Result<String, String>,
+    },
 }
 
 /// Parsed :command palette input.
@@ -266,6 +280,8 @@ pub enum Command {
     Bookmark(String),
     /// Jump to a saved bookmark scope (`:go <name>`).
     Go(String),
+    /// Open the Cloud Storage browser (`:gcs`).
+    Gcs,
 }
 
 /// Side effects the event loop must perform after a key/command.
@@ -300,6 +316,18 @@ pub enum Action {
     SaveLayouts(std::collections::BTreeMap<String, Vec<String>>),
     /// Persist named scope bookmarks to config (name -> scope string).
     SaveBookmarks(std::collections::BTreeMap<String, String>),
+    /// Load buckets for the GCS browser.
+    LoadGcsBuckets,
+    /// Load one folder level of a bucket.
+    LoadGcsObjects {
+        bucket: String,
+        prefix: String,
+    },
+    /// Download an object to the local downloads dir.
+    DownloadGcs {
+        bucket: String,
+        object: String,
+    },
 }
 
 /// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.
@@ -353,6 +381,21 @@ pub struct OpState {
     pub error: Option<String>,
 }
 
+/// Cloud Storage browser state: bucket list, then folder-aware object listing.
+#[derive(Debug, Clone, Default)]
+pub struct GcsState {
+    pub generation: u64,
+    pub buckets: Vec<Bucket>,
+    /// `None` = bucket list; `Some` = objects in `bucket` under `prefix`.
+    pub listing: Option<GcsListing>,
+    pub bucket: String,
+    pub prefix: String,
+    pub selected: usize,
+    pub scroll: usize,
+    pub loading: bool,
+    pub note: Option<String>,
+}
+
 /// Action modal: input form -> dry-run diff preview -> explicit confirm.
 #[derive(Debug)]
 pub enum Modal {
@@ -376,6 +419,7 @@ pub enum Modal {
     Investigate(Box<InvestigateState>),
     Explain(Box<ExplainState>),
     Xray(Box<XrayState>),
+    Gcs(Box<GcsState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

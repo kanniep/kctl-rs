@@ -7,9 +7,92 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::popup;
-use crate::app::{FormKind, SPINNER, XrayKind, XrayState};
+use crate::app::{FormKind, GcsState, SPINNER, XrayKind, XrayState};
 use crate::theme::Palette;
 use kctl_resources::{ChangeDisposition, NatSummary};
+
+pub(super) fn render_gcs(f: &mut Frame, area: Rect, state: &GcsState, theme: &Palette) {
+    let rect = popup(area, 80, 90);
+    f.render_widget(Clear, rect);
+    let title = if state.listing.is_none() {
+        " Cloud Storage — Enter open, j/k move, Esc close ".to_string()
+    } else {
+        format!(
+            " {}/{} — Enter open, Backspace up, d download, Esc close ",
+            state.bucket, state.prefix
+        )
+    };
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title(Line::from(title).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let style_for = |idx: usize, color: ratatui::style::Color| -> Style {
+        if idx == state.selected {
+            Style::default().fg(color).add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().fg(color)
+        }
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    let mut idx = 0usize;
+    match &state.listing {
+        None => {
+            for b in &state.buckets {
+                lines.push(Line::from(Span::styled(
+                    format!("{}  {}  {}", b.name, b.location, b.storage_class),
+                    style_for(idx, theme.accent),
+                )));
+                idx += 1;
+            }
+        }
+        Some(l) => {
+            for p in &l.prefixes {
+                lines.push(Line::from(Span::styled(
+                    format!("[+] {p}"),
+                    style_for(idx, theme.info),
+                )));
+                idx += 1;
+            }
+            for o in &l.objects {
+                lines.push(Line::from(Span::styled(
+                    format!("{}  {} B  {}", o.name, o.size, o.updated),
+                    style_for(idx, theme.fg),
+                )));
+                idx += 1;
+            }
+        }
+    }
+    if state.loading {
+        lines.push(Line::from(Span::styled(
+            "loading…",
+            Style::default().fg(theme.info),
+        )));
+    }
+    if let Some(note) = &state.note {
+        lines.push(Line::from(Span::styled(
+            note.clone(),
+            Style::default().fg(theme.info),
+        )));
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(empty)",
+            Style::default().fg(theme.info),
+        )));
+    }
+    let height = inner.height as usize;
+    let scroll = if height > 0 && state.selected >= height {
+        (state.selected - height + 1) as u16
+    } else {
+        0
+    };
+    let p = Paragraph::new(lines)
+        .scroll((scroll, 0))
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, inner);
+}
 
 pub(super) fn render_form(
     f: &mut Frame,

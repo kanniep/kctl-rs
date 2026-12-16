@@ -38,7 +38,7 @@ expression: draw(&mut app)
 "││ profile       profile <name>                                   │                                                    │"
 "││ bookmark      save current scope as <name>                     │                                                    │"
 "││ go            jump to bookmark <name>                          │                                                    │"
-"││ quit          exit kctl                                        │                                                    │"
+"││ gcs           Cloud Storage browser                            │                                                    │"
 "└└────────────────────────────────────────────────────────────────┘────────────────────────────────────────────────────┘"
 ":█                                                                                                                      "
 " [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [X] explain  [Space] sel  [Enter] inspect  [o] ops  ["

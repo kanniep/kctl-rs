@@ -19,7 +19,7 @@ mod help;
 mod modals;
 mod table;
 use help::render_help;
-use modals::{render_diff, render_explain, render_form, render_nat, render_xray};
+use modals::{render_diff, render_explain, render_form, render_gcs, render_nat, render_xray};
 use table::render_table;
 
 /// Draw one frame.
@@ -88,6 +88,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::Investigate(state) => render_investigate(f, area, state, &app.theme),
         Modal::Explain(state) => render_explain(f, area, state, &app.theme),
         Modal::Xray(state) => render_xray(f, area, state, &app.theme),
+        Modal::Gcs(state) => render_gcs(f, area, state, &app.theme),
     }
     if app.help_open {
         render_help(f, area);

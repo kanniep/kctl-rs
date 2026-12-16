@@ -14,6 +14,7 @@ pub mod logging;
 pub mod lro;
 pub mod monitoring;
 pub mod scope;
+pub mod storage;
 pub mod trace;
 
 pub use auth::TokenProvider;

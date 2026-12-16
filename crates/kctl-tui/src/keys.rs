@@ -53,6 +53,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if matches!(app.modal, Modal::Xray(_)) {
         return handle_xray_key(app, key);
     }
+    if matches!(app.modal, Modal::Gcs(_)) {
+        return handle_gcs_key(app, key);
+    }
     // Action modals capture keys first (form input / diff confirmation).
     match &mut app.modal {
         Modal::Form { kind, input, .. } => {
@@ -98,6 +101,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         Modal::Investigate(_) => {}
         Modal::Explain(_) => {}
         Modal::Xray(_) => {}
+        Modal::Gcs(_) => {}
         Modal::None => {}
     }
 
@@ -388,6 +392,138 @@ fn xray_scroll(app: &mut App, delta: i32) {
     }
 }
 
+/// Keys for the Cloud Storage browser: navigate buckets/folders, drill in,
+/// go up, view object metadata, and download.
+fn handle_gcs_key(app: &mut App, key: KeyEvent) -> Action {
+    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+        app.modal = Modal::None;
+        return Action::Nothing;
+    }
+    let Modal::Gcs(state) = &mut app.modal else {
+        return Action::Nothing;
+    };
+    let (count, is_objects) = match &state.listing {
+        None => (state.buckets.len(), false),
+        Some(l) => (l.prefixes.len() + l.objects.len(), true),
+    };
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            if count > 0 {
+                state.selected = (state.selected + 1).min(count - 1);
+            }
+            Action::Nothing
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.selected = state.selected.saturating_sub(1);
+            Action::Nothing
+        }
+        KeyCode::Enter => {
+            if state.loading {
+                return Action::Nothing;
+            }
+            if !is_objects {
+                let bucket = state.buckets.get(state.selected).map(|b| b.name.clone());
+                if let Some(bucket) = bucket {
+                    state.loading = true;
+                    state.note = None;
+                    return Action::LoadGcsObjects {
+                        bucket,
+                        prefix: String::new(),
+                    };
+                }
+                return Action::Nothing;
+            }
+            let (folder, obj) = {
+                let l = state.listing.as_ref().unwrap();
+                if state.selected < l.prefixes.len() {
+                    (Some(l.prefixes[state.selected].clone()), None)
+                } else {
+                    (
+                        None,
+                        Some(l.objects[state.selected - l.prefixes.len()].clone()),
+                    )
+                }
+            };
+            if let Some(prefix) = folder {
+                let bucket = state.bucket.clone();
+                state.loading = true;
+                return Action::LoadGcsObjects { bucket, prefix };
+            }
+            if let Some(obj) = obj {
+                state.note = Some(format!(
+                    "{}  {} bytes  {}  {}",
+                    obj.name, obj.size, obj.content_type, obj.updated
+                ));
+            }
+            Action::Nothing
+        }
+        KeyCode::Backspace => {
+            if !is_objects || state.loading {
+                return Action::Nothing;
+            }
+            if state.prefix.is_empty() {
+                state.listing = None;
+                state.bucket = String::new();
+                state.selected = 0;
+                state.note = None;
+                Action::Nothing
+            } else {
+                let parent = parent_prefix(&state.prefix);
+                let bucket = state.bucket.clone();
+                state.loading = true;
+                Action::LoadGcsObjects {
+                    bucket,
+                    prefix: parent,
+                }
+            }
+        }
+        KeyCode::Char('d') => {
+            if !is_objects || state.loading {
+                return Action::Nothing;
+            }
+            let object = {
+                let l = state.listing.as_ref().unwrap();
+                if state.selected >= l.prefixes.len() {
+                    Some(l.objects[state.selected - l.prefixes.len()].name.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(object) = object {
+                let bucket = state.bucket.clone();
+                state.loading = true;
+                state.note = Some(format!("downloading {object}…"));
+                return Action::DownloadGcs { bucket, object };
+            }
+            Action::Nothing
+        }
+        KeyCode::Char('r') => {
+            if state.loading {
+                return Action::Nothing;
+            }
+            state.loading = true;
+            if is_objects {
+                Action::LoadGcsObjects {
+                    bucket: state.bucket.clone(),
+                    prefix: state.prefix.clone(),
+                }
+            } else {
+                Action::LoadGcsBuckets
+            }
+        }
+        _ => Action::Nothing,
+    }
+}
+
+/// Parent of a GCS prefix: `a/b/` -> `a/`, `a/` -> ``.
+fn parent_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(i) => format!("{}/", &trimmed[..i]),
+        None => String::new(),
+    }
+}
+
 fn reload(app: &App) -> Action {
     match app.spec.clone() {
         Some(spec) => Action::Reload(spec),
@@ -453,14 +589,68 @@ fn nav_edge(app: &mut App, top: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{AppEvent, Row};
+    use crate::app::{AppEvent, GcsState, Row};
     use crossterm::event::KeyEventState;
     use kctl_core::config::default_mode_map;
     use kctl_core::scope::ScopeSpec;
+    use kctl_gcp::storage::{Bucket, GcsListing, GcsObject};
     use kctl_resources::CaiAdapter;
     use kctl_resources::cloudrun::parse_run_service;
     use kctl_resources::maintenance::parse_sql_instance;
     use serde_json::json;
+
+    #[test]
+    fn gcs_keys_drill_and_download() {
+        let mut app = App::new(
+            "acme".into(),
+            "ops".into(),
+            default_mode_map(),
+            ViewKind::Cai,
+        );
+        app.modal = Modal::Gcs(Box::new(GcsState {
+            generation: app.generation,
+            buckets: vec![Bucket {
+                name: "b1".into(),
+                location: "US".into(),
+                storage_class: "STANDARD".into(),
+                time_created: String::new(),
+            }],
+            ..Default::default()
+        }));
+        let a = press(&mut app, KeyCode::Enter);
+        assert!(matches!(a, Action::LoadGcsObjects { bucket, .. } if bucket == "b1"));
+        if let Modal::Gcs(s) = &mut app.modal {
+            s.loading = false;
+            s.bucket = "b1".into();
+            s.listing = Some(GcsListing {
+                prefixes: vec!["logs/".into()],
+                objects: vec![GcsObject {
+                    name: "b1/a.txt".into(),
+                    size: 3,
+                    updated: String::new(),
+                    content_type: "text/plain".into(),
+                }],
+            });
+            s.selected = 1;
+        }
+        let a = press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(a, Action::DownloadGcs { object, .. } if object == "b1/a.txt"));
+        if let Modal::Gcs(s) = &mut app.modal {
+            s.loading = false;
+            s.prefix = String::new();
+        }
+        let _ = press(&mut app, KeyCode::Backspace);
+        assert!(matches!(&app.modal, Modal::Gcs(s) if s.listing.is_none()));
+        let _ = press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn parent_prefix_strips_last_segment() {
+        assert_eq!(parent_prefix("a/b/"), "a/");
+        assert_eq!(parent_prefix("a/"), "");
+        assert_eq!(parent_prefix(""), "");
+    }
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))

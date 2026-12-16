@@ -512,6 +512,58 @@ where
                     }
                 });
             }
+            Action::LoadGcsBuckets => {
+                let project = app.spec.as_ref().and_then(|s| s.projects.first()).cloned();
+                match project {
+                    Some(project) => {
+                        let generation = match &app.modal {
+                            Modal::Gcs(s) => s.generation,
+                            _ => app.generation,
+                        };
+                        worker::spawn_gcs_buckets(
+                            client.clone(),
+                            project,
+                            generation,
+                            tx.clone(),
+                            cancel.child_token(),
+                        );
+                    }
+                    None => {
+                        app.status = "gcs needs a project scope (:scope proj/<id>)".into();
+                        if let Modal::Gcs(s) = &mut app.modal {
+                            s.loading = false;
+                        }
+                    }
+                }
+            }
+            Action::LoadGcsObjects { bucket, prefix } => {
+                let generation = match &app.modal {
+                    Modal::Gcs(s) => s.generation,
+                    _ => app.generation,
+                };
+                worker::spawn_gcs_objects(
+                    client.clone(),
+                    bucket,
+                    prefix,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::DownloadGcs { bucket, object } => {
+                let generation = match &app.modal {
+                    Modal::Gcs(s) => s.generation,
+                    _ => app.generation,
+                };
+                worker::spawn_gcs_download(
+                    client.clone(),
+                    bucket,
+                    object,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
             Action::Nothing => {}
         }
         if app.should_quit {

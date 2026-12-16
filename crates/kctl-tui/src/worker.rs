@@ -336,6 +336,106 @@ pub fn spawn_investigate(
 }
 
 /// Spawn a trace drill: span waterfall + logs correlated by trace id.
+/// Spawn a GCS bucket listing for a project.
+pub fn spawn_gcs_buckets(
+    client: Arc<GcpClient>,
+    project: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let buckets = kctl_gcp::storage::list_buckets(
+            &client,
+            &kctl_gcp::storage::storage_api_base(),
+            &project,
+        )
+        .await
+        .unwrap_or_default();
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::GcsBuckets {
+                generation,
+                buckets,
+            })
+            .await;
+    });
+}
+
+/// Spawn one folder level of a GCS bucket.
+pub fn spawn_gcs_objects(
+    client: Arc<GcpClient>,
+    bucket: String,
+    prefix: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let listing = kctl_gcp::storage::list_objects(
+            &client,
+            &kctl_gcp::storage::storage_api_base(),
+            &bucket,
+            &prefix,
+        )
+        .await
+        .unwrap_or_default();
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::GcsObjects {
+                generation,
+                bucket,
+                prefix,
+                listing,
+            })
+            .await;
+    });
+}
+
+/// Download a GCS object to the local downloads dir.
+pub fn spawn_gcs_download(
+    client: Arc<GcpClient>,
+    bucket: String,
+    object: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let result = async {
+            let bytes = kctl_gcp::storage::download_object(
+                &client,
+                &kctl_gcp::storage::storage_api_base(),
+                &bucket,
+                &object,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let dir = std::env::var("KCTL_DOWNLOAD_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir().join("kctl-downloads"));
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            let fname = object.rsplit('/').next().unwrap_or("object");
+            let path = dir.join(fname);
+            tokio::fs::write(&path, &bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<String, String>(path.display().to_string())
+        }
+        .await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx.send(AppEvent::GcsDownload { generation, result }).await;
+    });
+}
+
 pub fn spawn_drill_trace(
     client: Arc<GcpClient>,
     project: String,

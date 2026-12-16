@@ -306,6 +306,74 @@ impl GcpClient {
         unreachable!("retry loop always returns")
     }
 
+    /// Like [`Self::request`] but returns the raw response body (media downloads).
+    pub async fn request_bytes(
+        &self,
+        method: Method,
+        url: &str,
+        opts: RequestOpts,
+    ) -> Result<Vec<u8>, GcpApiError> {
+        let mut force_refresh = false;
+        let mut refreshed = false;
+        for attempt in 0..=self.max_retries {
+            let token = self
+                .tokens
+                .token(force_refresh)
+                .await
+                .map_err(|e| GcpApiError::transport(format!("auth: {e}")))?;
+            force_refresh = false;
+            let permit = self
+                .request_sem
+                .acquire()
+                .await
+                .expect("client semaphore closed");
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(token)
+                .timeout(opts.timeout.unwrap_or(DEFAULT_READ_TIMEOUT));
+            if !opts.params.is_empty() {
+                req = req.query(&opts.params);
+            }
+            if let Some(qp) = &self.quota_project {
+                req = req.header("x-goog-user-project", qp);
+            }
+            let started = std::time::Instant::now();
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => return Err(GcpApiError::transport(format!("{method} {url}: {e}"))),
+            };
+            let status = resp.status().as_u16();
+            self.record_audit(&method, url, status, started.elapsed().as_millis() as u64);
+            if (200..300).contains(&status) {
+                return resp
+                    .bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|e| GcpApiError::transport(format!("read body: {e}")));
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if status == 401 && !refreshed {
+                refreshed = true;
+                force_refresh = true;
+                continue;
+            }
+            if RETRYABLE_STATUSES.contains(&status) && attempt < self.max_retries {
+                let err = GcpApiError::from_body(status, &text, self.quota_project.clone());
+                let delay = self.retry_delay(attempt, &err);
+                drop(permit);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(GcpApiError::from_body(
+                status,
+                &text,
+                self.quota_project.clone(),
+            ));
+        }
+        unreachable!("retry loop always returns")
+    }
+
     fn retry_delay(&self, attempt: usize, err: &GcpApiError) -> Duration {
         if let Some(d) = retry_info_delay(&err.details) {
             return d;

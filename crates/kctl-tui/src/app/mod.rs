@@ -17,6 +17,7 @@ use kctl_core::config::infer_mode;
 use kctl_core::scope::{HierarchyNode, NodeKind, ScopeSpec, ScopeTree};
 use kctl_gcp::logging::LogEntry;
 use kctl_gcp::lro::OperationEvent;
+use kctl_gcp::storage::{Bucket, GcsListing};
 use kctl_gcp::trace::TraceDetail;
 use kctl_resources::cloudrun::{self, CloudRunAdapter, NatSummary, RunMutation, RunResource};
 use kctl_resources::explain::{self, Facts, Finding};
@@ -379,6 +380,48 @@ impl App {
                     state.drill = Some(drill);
                     state.drill_scroll = 0;
                     state.loading = false;
+                }
+            }
+            AppEvent::GcsBuckets {
+                generation,
+                buckets,
+            } => {
+                if let Modal::Gcs(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.buckets = buckets;
+                    state.loading = false;
+                    state.selected = 0;
+                    state.scroll = 0;
+                }
+            }
+            AppEvent::GcsObjects {
+                generation,
+                bucket,
+                prefix,
+                listing,
+            } => {
+                if let Modal::Gcs(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.bucket = bucket;
+                    state.prefix = prefix;
+                    state.listing = Some(listing);
+                    state.loading = false;
+                    state.selected = 0;
+                    state.scroll = 0;
+                    state.note = None;
+                }
+            }
+            AppEvent::GcsDownload { generation, result } => {
+                if let Modal::Gcs(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.loading = false;
+                    state.note = Some(match result {
+                        Ok(path) => format!("downloaded → {path}"),
+                        Err(e) => format!("download failed: {e}"),
+                    });
                 }
             }
             AppEvent::Error {
@@ -1286,6 +1329,14 @@ impl App {
                     }
                 }
             }
+            Command::Gcs => {
+                self.modal = Modal::Gcs(Box::new(GcsState {
+                    generation: self.generation,
+                    loading: true,
+                    ..Default::default()
+                }));
+                Action::LoadGcsBuckets
+            }
             Command::Go(name) => {
                 let name = name.trim();
                 let target = self
@@ -1742,6 +1793,57 @@ mod tests {
             "labels": {"env": "pro"},
             "template": {"scaling": {"minInstanceCount": min, "maxInstanceCount": 10}}
         })
+    }
+
+    #[test]
+    fn gcs_browser_open_load_and_download() {
+        let mut app = App::new(
+            "acme".into(),
+            "ops".into(),
+            default_mode_map(),
+            ViewKind::Cai,
+        );
+        app.set_scope(ScopeSpec {
+            projects: vec!["p".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            app.execute_command(Command::Gcs),
+            Action::LoadGcsBuckets
+        ));
+        assert!(matches!(app.modal, Modal::Gcs(_)));
+        let g = app.generation;
+        app.apply(AppEvent::GcsBuckets {
+            generation: g,
+            buckets: vec![Bucket {
+                name: "b1".into(),
+                location: "US".into(),
+                storage_class: "STANDARD".into(),
+                time_created: String::new(),
+            }],
+        });
+        app.apply(AppEvent::GcsObjects {
+            generation: g,
+            bucket: "b1".into(),
+            prefix: String::new(),
+            listing: GcsListing {
+                prefixes: vec!["logs/".into()],
+                objects: vec![],
+            },
+        });
+        app.apply(AppEvent::GcsDownload {
+            generation: g,
+            result: Ok("/tmp/x".into()),
+        });
+        if let Modal::Gcs(s) = &app.modal {
+            assert!(!s.loading);
+            assert_eq!(s.buckets.len(), 1);
+            assert!(s.listing.is_some());
+            assert_eq!(s.bucket, "b1");
+            assert!(s.note.as_deref().unwrap().contains("downloaded"));
+        } else {
+            panic!("expected gcs modal");
+        }
     }
 
     fn run_app(projects: &[&str]) -> App {
