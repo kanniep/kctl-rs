@@ -1102,6 +1102,37 @@ impl App {
         }
     }
 
+    /// Serialize per-view layouts for config persistence (view key -> column keys).
+    pub fn layouts_to_config(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.layouts
+            .iter()
+            .map(|(v, keys)| (v.key().to_string(), keys.clone()))
+            .collect()
+    }
+
+    /// Load persisted layouts, keeping only known views and valid column keys.
+    pub fn load_layouts(&mut self, map: &std::collections::BTreeMap<String, Vec<String>>) {
+        for (k, keys) in map {
+            let Ok(view) = ViewKind::parse(k) else {
+                continue;
+            };
+            let defaults = default_columns(view);
+            let valid: Vec<String> = keys
+                .iter()
+                .filter(|key| defaults.iter().any(|c| c.key == key.as_str()))
+                .cloned()
+                .collect();
+            if valid.is_empty() {
+                continue;
+            }
+            if let Some(entry) = self.layouts.iter_mut().find(|(v, _)| *v == view) {
+                entry.1 = valid;
+            } else {
+                self.layouts.push((view, valid));
+            }
+        }
+    }
+
     pub fn execute_command(&mut self, cmd: Command) -> Action {
         match cmd {
             Command::Quit => {
@@ -1120,7 +1151,7 @@ impl App {
                     }
                     Err(e) => self.status = e,
                 }
-                Action::Nothing
+                Action::SaveLayouts(self.layouts_to_config())
             }
         }
     }
@@ -1184,6 +1215,25 @@ mod tests {
         .iter()
         .map(|v| Row::Cai(CaiAdapter::normalize(v)))
         .collect()
+    }
+
+    #[test]
+    fn layout_config_roundtrip_and_validation() {
+        let mut app = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Run);
+        app.set_layout(vec!["name".into(), "min".into(), "status".into()]);
+        let map = app.layouts_to_config();
+        assert_eq!(map.get("run").unwrap(), &vec!["name", "min", "status"]);
+        let mut app2 = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Run);
+        app2.load_layouts(&map);
+        let keys: Vec<&str> = app2.active_columns().iter().map(|c| c.key).collect();
+        assert_eq!(keys, vec!["name", "min", "status"]);
+        // Unknown view + invalid keys are ignored; prior valid layout preserved.
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert("nope".to_string(), vec!["name".to_string()]);
+        bad.insert("run".to_string(), vec!["bogus".to_string()]);
+        app2.load_layouts(&bad);
+        let keys: Vec<&str> = app2.active_columns().iter().map(|c| c.key).collect();
+        assert_eq!(keys, vec!["name", "min", "status"]);
     }
 
     fn loaded_app() -> App {

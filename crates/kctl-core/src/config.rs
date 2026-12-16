@@ -47,6 +47,8 @@ pub struct Defaults {
     pub readonly: bool,
     /// TUI skin name (classic | catppuccin | dracula); KCTL_SKIN env overrides.
     pub skin: Option<String>,
+    /// Persisted per-view TUI column layouts (view key -> ordered column keys).
+    pub layouts: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Defaults {
@@ -59,6 +61,7 @@ impl Default for Defaults {
             profile: None,
             readonly: false,
             skin: None,
+            layouts: BTreeMap::new(),
         }
     }
 }
@@ -226,7 +229,11 @@ pub async fn write_config_to(dir: &Path, cfg: &Config) -> Result<PathBuf, CoreEr
     fs::create_dir_all(dir).await?;
     let raw = toml::to_string_pretty(cfg)
         .map_err(|e| CoreError::Config(format!("cannot serialize config: {e}")))?;
-    fs::write(&path, raw).await?;
+    // Atomic: write a sibling temp file then rename over the target so a crash
+    // never leaves a half-written config (sofka atomicfile lesson).
+    let tmp = dir.join(".config.toml.tmp");
+    fs::write(&tmp, raw).await?;
+    fs::rename(&tmp, &path).await?;
     Ok(path)
 }
 
@@ -326,6 +333,24 @@ mod tests {
         assert!(cfg.defaults.update_check);
         assert_eq!(cfg.defaults.report_dir, "./reports");
         assert!(cfg.defaults.quota_project.is_none());
+    }
+
+    #[tokio::test]
+    async fn layouts_persist_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        assert!(cfg.defaults.layouts.is_empty());
+        cfg.defaults
+            .layouts
+            .insert("run".into(), vec!["name".into(), "status".into()]);
+        write_config_to(dir.path(), &cfg).await.unwrap();
+        let loaded = load_config_from(dir.path()).await.unwrap();
+        assert_eq!(
+            loaded.defaults.layouts.get("run").unwrap(),
+            &vec!["name", "status"]
+        );
+        // Atomic write leaves no temp file behind.
+        assert!(!dir.path().join(".config.toml.tmp").exists());
     }
 
     #[tokio::test]

@@ -35,6 +35,17 @@ impl ViewKind {
         }
     }
 
+    /// Stable lowercase key for config/serialization (inverse of parse).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cai => "cai",
+            Self::Run => "run",
+            Self::Sql => "sql",
+            Self::Redis => "redis",
+            Self::AlloyDb => "alloydb",
+        }
+    }
+
     pub fn service(self) -> Option<ServiceKind> {
         match self {
             Self::Sql => Some(ServiceKind::Sql),
@@ -281,6 +292,8 @@ pub enum Action {
     DrillGroupLogs {
         name: String,
     },
+    /// Persist per-view column layouts to config (view key -> column keys).
+    SaveLayouts(std::collections::BTreeMap<String, Vec<String>>),
 }
 
 /// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.

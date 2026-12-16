@@ -70,6 +70,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         Some(s) => theme::Palette::by_name(s),
         None => theme::Palette::from_env(),
     };
+    app.load_layouts(&cfg.defaults.layouts);
     let initial = match opts.scope {
         Some(spec) => Some(spec),
         None => default_scope(profile.as_ref()).await,
@@ -246,6 +247,7 @@ pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Resu
         Some(s) => theme::Palette::by_name(s),
         None => theme::Palette::from_env(),
     };
+    app.load_layouts(&cfg.defaults.layouts);
     if let Some(spec) = opts.scope {
         app.set_scope(spec);
     }
@@ -490,6 +492,15 @@ where
                 }
                 Err(e) => app.status = format!("profile error: {e}"),
             },
+            Action::SaveLayouts(layouts) => {
+                // Best-effort persistence off the event loop (async, current-thread).
+                tokio::spawn(async move {
+                    if let Ok(mut cfg) = kctl_core::config::load_config().await {
+                        cfg.defaults.layouts = layouts;
+                        let _ = kctl_core::config::write_config(&cfg).await;
+                    }
+                });
+            }
             Action::Nothing => {}
         }
         if app.should_quit {
