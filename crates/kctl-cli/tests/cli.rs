@@ -1080,3 +1080,61 @@ async fn trace_waterfall_with_correlated_logs_json() {
     assert_eq!(v["trace"]["spans"][0]["span_id"], "1"); // sorted by start
     assert_eq!(v["correlated_logs"][0]["message"], "db failed");
 }
+
+#[tokio::test]
+async fn alerts_lists_open_incidents_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v3/projects/app-pro"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "projectId": "app-pro", "name": "projects/1234", "displayName": "App", "state": "ACTIVE"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mon/projects/app-pro/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"alerts": [
+            {"name": "projects/app-pro/alertPolicies/p/alerts/a", "state": "OPEN", "policyName": "High latency", "conditionName": "latency > 1s", "startTime": "2026-12-20T02:00:00Z"}
+        ]})))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    cmd.env("KCTL_CRM_ENDPOINT", server.uri())
+        .env("KCTL_MONITORING_ENDPOINT", format!("{}/mon", server.uri()))
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args(["gcp", "alerts", "--project", "app-pro", "--json"]);
+    let out = cmd.assert().success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["state"], "OPEN");
+    assert_eq!(v["alerts"][0]["policy_name"], "High latency");
+    assert_eq!(v["alerts"][0]["state"], "OPEN");
+}
+
+#[tokio::test]
+async fn trace_renders_waterfall_json() {
+    let server = MockServer::start().await;
+    let tid = "0123456789abcdef0123456789abcdef";
+    Mock::given(method("GET"))
+        .and(path(format!("/trace/projects/app-pro/traces/{tid}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "traceId": tid,
+            "spans": [{"spanId": "1", "name": "/api", "startTime": "2026-12-20T02:00:00Z", "endTime": "2026-12-20T02:00:02Z"}]
+        })))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    cmd.env("KCTL_TRACE_ENDPOINT", format!("{}/trace", server.uri()))
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token")
+        .env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .args(["gcp", "trace", "app-pro", tid, "--json"]);
+    let out = cmd.assert().success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["trace"]["trace_id"], tid);
+    assert_eq!(v["trace"]["spans"].as_array().unwrap().len(), 1);
+    assert_eq!(v["correlated_logs"].as_array().unwrap().len(), 0);
+}

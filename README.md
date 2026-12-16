@@ -17,6 +17,82 @@ Manage, inspect, and safely update cloud resources across **Organization**, **Fo
   - **AlloyDB (`v1`):** Cluster/instance discovery, maintenance windows, deny periods, and `LATEST` maintenance upgrades.
 - **Profile-Driven Portability:** Zero org-specific naming, emails, or project IDs in source code. Conventions live exclusively in `~/.config/kctl/profiles/<profile>.toml`.
 
+## TUI Keybindings
+
+Running `kctl` on a TTY opens the interactive explorer. Keys are view-guarded where noted; press `?` in-app for the same reference.
+
+**Navigation & selection**
+
+| Key | Action |
+| --- | --- |
+| j / Down | cursor down |
+| k / Up | cursor up |
+| g / G | jump to top / bottom |
+| PgDn / PgUp | move +/- 10 rows |
+| Left / Right | collapse / expand tree node (tree focus) |
+| Enter | tree: load selected scope; table: open inspector |
+| Esc | close inspector, or clear selection & ops drawer |
+| Space | toggle row selection (table) |
+| Ctrl-a | select all filtered rows |
+| y | yank resource id to the status bar |
+
+**Views & panels**
+
+| Key | Action |
+| --- | --- |
+| 1 / 2 / 3 / 4 / 5 | CAI / Cloud Run / SQL / Redis / AlloyDB view |
+| : | command palette |
+| / | live filter |
+| ? | help overlay |
+| t | toggle scope tree |
+| o | toggle background LRO ops drawer |
+| m | cycle mode filter (pro/stg/dev) |
+| R or Ctrl-r | reload current scope |
+| q | quit |
+
+**Actions** (guarded by view)
+
+| Key | Action | View |
+| --- | --- | --- |
+| s | scale min/max instances | Run |
+| n | NAT port capacity audit | Run |
+| M | monitoring drill-down (metrics + logs) | Run |
+| I | investigate drill-down (alerts/errors/traces) | Run |
+| w | set maintenance window | SQL/Redis/AlloyDB |
+| u | apply latest maintenance version | SQL/Redis/AlloyDB |
+| r | reschedule maintenance | SQL/Redis/AlloyDB |
+| D | set deny period | SQL/Redis/AlloyDB |
+
+**Command palette** (`:`): `cai` / `run` / `sql` / `redis` / `alloydb` switch views; `scope org/<id>`, `scope folder/<id,...>`, `scope proj/<id,...>` change scope; `profile <name>` switch profile; `q` quit.
+
+**Modals**: Enter confirms, Esc cancels (forms and dry-run diffs). Investigate: Tab cycles board/drill, `[` / `]` shrink/grow the time range, `r` refreshes. Monitor: Tab toggles metrics/logs.
+
+## Demo
+
+Launch the explorer (requires an interactive TTY and GCP credentials via ADC or `CLOUDSDK_AUTH_ACCESS_TOKEN`):
+
+```sh
+kctl                 # interactive TUI across your default scope
+kctl --org 123456    # scope to an organization
+kctl -p app-pro      # scope to a project
+```
+
+A real rendered Cloud Run frame (captured headlessly via ratatui's TestBackend; border glyphs ASCII-normalized for the README):
+
+```text
+ kctl  0.1.0 | profile: acme | quota: ops-alpha | scope: org/1 | view: Cloud Run  3 resources | 3/3 shown | 0 sel
++-- Scope [t] ----------------++-- Cloud Run -- /: - -----------------------------------------------------+
+|v org/1                     ||  SEL  PROJECT  LOCATION KIND     NAME         MIN     MAX     INGRESS      STATUS      |
+|  > Production              ||> [ ]  app-pro  asia-sou Service  api          2       10      INGRESS_TRAF READY       |
+|                            ||  [ ]  app-pro  asia-sou Service  web          5       10      INGRESS_TRAF READY       |
+|                            ||  [ ]  app-pro  asia-sou Job      nightly      1 (job) -       -            READY       |
+:                            ::                                                                              :
++----------------------------++------------------------------------------------------------------------------+
+ [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit
+```
+
+All mutations are dry-run by default: the TUI shows a field-level diff preview and requires explicit confirmation; the CLI requires `--apply` / `--yes`.
+
 ## Architecture & Implementation Plan
 
 Read `docs/plan/` in order before implementing:
