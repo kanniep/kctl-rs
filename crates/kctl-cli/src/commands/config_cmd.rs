@@ -20,7 +20,7 @@ pub enum ConfigCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Set a config key (defaults.* or artifact_registry.*).
+    /// Set a config key (defaults.*, defaults.ai.*, or artifact_registry.*).
     Set {
         /// Dotted key, e.g. defaults.quota_project.
         key: String,
@@ -94,14 +94,56 @@ fn set_key(cfg: &mut config::Config, key: &str, value: &str) -> anyhow::Result<(
         anyhow::anyhow!(
             "unknown config key {key:?}; valid keys: defaults.quota_project, defaults.region, \
              defaults.report_dir, defaults.update_check, defaults.profile, \
+             defaults.ai.* (enabled, base_url, model, api_key_env, auth, backend, \
+             vertex_project, vertex_location, timeout_secs, max_turns, max_output_tokens, \
+             context_window, mask_keep_turns, compaction, reasoning_effort), \
              artifact_registry.index_url, artifact_registry.binary_project, \
              artifact_registry.binary_location, artifact_registry.binary_repo"
         )
     };
+    let opt = || Some(value.to_string());
+    if let Some(sub) = key.strip_prefix("defaults.ai.") {
+        let ai = &mut cfg.defaults.ai;
+        let bool_err = || anyhow::anyhow!("defaults.ai.{sub} expects true/false, got {value:?}");
+        let num_err = || anyhow::anyhow!("defaults.ai.{sub} expects a number, got {value:?}");
+        match sub {
+            "enabled" => ai.enabled = value.parse().map_err(|_| bool_err())?,
+            "base_url" => ai.base_url = value.to_string(),
+            "model" => ai.model = value.to_string(),
+            "api_key_env" => ai.api_key_env = value.to_string(),
+            "auth" => {
+                ai.auth = match value {
+                    "api-key" => config::AiAuthMode::ApiKey,
+                    "gcp-adc" => config::AiAuthMode::GcpAdc,
+                    "none" => config::AiAuthMode::None,
+                    _ => {
+                        anyhow::bail!(
+                            "defaults.ai.auth expects api-key | gcp-adc | none, got {value:?}"
+                        )
+                    }
+                };
+            }
+            "backend" => {
+                ai.backend = if value == "auto" { None } else { opt() };
+            }
+            "vertex_project" => ai.vertex_project = opt(),
+            "vertex_location" => ai.vertex_location = value.to_string(),
+            "timeout_secs" => ai.timeout_secs = value.parse().map_err(|_| num_err())?,
+            "max_turns" => ai.max_turns = value.parse().map_err(|_| num_err())?,
+            "max_output_tokens" => ai.max_output_tokens = value.parse().map_err(|_| num_err())?,
+            "context_window" => ai.context_window = value.parse().map_err(|_| num_err())?,
+            "mask_keep_turns" => ai.mask_keep_turns = value.parse().map_err(|_| num_err())?,
+            "compaction" => ai.compaction = value.parse().map_err(|_| bool_err())?,
+            "reasoning_effort" => {
+                ai.reasoning_effort = if value == "none" { None } else { opt() };
+            }
+            _ => return Err(invalid()),
+        }
+        return Ok(());
+    }
     let Some((section, field)) = key.split_once('.') else {
         return Err(invalid());
     };
-    let opt = || Some(value.to_string());
     match (section, field) {
         ("defaults", "quota_project") => cfg.defaults.quota_project = opt(),
         ("defaults", "region") => cfg.defaults.region = opt(),

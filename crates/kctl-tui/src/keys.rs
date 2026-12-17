@@ -108,6 +108,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
         app.explain_scroll(delta);
         return Action::Nothing;
     }
+    if matches!(app.modal, Modal::Agent(_)) {
+        app.agent_scroll(delta);
+        return Action::Nothing;
+    }
     if !matches!(app.modal, Modal::None) {
         return Action::Nothing;
     }
@@ -893,26 +897,31 @@ fn handle_scope_picker_key(app: &mut App, key: KeyEvent) -> Action {
 }
 
 fn handle_agent_key(app: &mut App, key: KeyEvent) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Esc => app.modal = Modal::None,
+        KeyCode::Esc => return app.close_agent(),
+        KeyCode::Char('c') if ctrl => {
+            if matches!(&app.modal, Modal::Agent(s) if s.running) {
+                return app.agent_cancel_turn();
+            }
+            return app.close_agent();
+        }
+        KeyCode::Char('l') if ctrl => return app.agent_clear(),
+        KeyCode::Char('p') if ctrl => return app.agent_review_proposal(),
+        KeyCode::Char('n') if ctrl => app.agent_cycle_proposal(),
+        KeyCode::Tab => app.agent_cycle_proposal(),
         KeyCode::Enter => return app.agent_submit(),
         KeyCode::Up => app.agent_scroll(-1),
         KeyCode::Down => app.agent_scroll(1),
         KeyCode::PageUp => app.agent_scroll(-10),
         KeyCode::PageDown => app.agent_scroll(10),
-        KeyCode::Backspace => {
-            if let Modal::Agent(state) = &mut app.modal {
-                state.input.pop();
-            }
-        }
-        KeyCode::Char(c) => {
+        _ => {
             if let Modal::Agent(state) = &mut app.modal
                 && !state.running
             {
-                state.input.push(c);
+                state.input.handle_event(&Event::Key(key));
             }
         }
-        _ => {}
     }
     Action::Nothing
 }
@@ -2182,15 +2191,16 @@ mod tests {
         assert!(matches!(app.modal, Modal::Agent(_)));
         press(&mut app, KeyCode::Char('h'));
         press(&mut app, KeyCode::Char('i'));
-        assert!(matches!(&app.modal, Modal::Agent(s) if s.input == "hi"));
+        assert!(matches!(&app.modal, Modal::Agent(s) if s.input.value() == "hi"));
         let a = press(&mut app, KeyCode::Enter);
         assert!(matches!(a, Action::RunAgent { question, .. } if question == "hi"));
         assert!(
-            matches!(&app.modal, Modal::Agent(s) if s.running && s.input.is_empty() && s.transcript.len() == 1)
+            matches!(&app.modal, Modal::Agent(s) if s.running && s.input.value().is_empty() && s.transcript.len() == 1)
         );
         press(&mut app, KeyCode::Char('x'));
-        assert!(matches!(&app.modal, Modal::Agent(s) if s.input.is_empty()));
-        press(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.modal, Modal::Agent(s) if s.input.value().is_empty()));
+        let close_action = press(&mut app, KeyCode::Esc);
+        assert!(matches!(close_action, Action::CancelAgent));
         assert!(matches!(app.modal, Modal::None));
     }
 }

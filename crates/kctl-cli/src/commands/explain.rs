@@ -48,7 +48,14 @@ pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Resu
 
     let ai_client = if args.ai {
         let cfg = kctl_core::config::load_config().await?;
-        Some(kctl_ai::Client::new(&cfg.defaults.ai)?)
+        Some(
+            kctl_ai::Client::build(
+                &cfg.defaults.ai,
+                Some(client.tokens()),
+                client.quota_project(),
+            )
+            .await?,
+        )
     } else {
         None
     };

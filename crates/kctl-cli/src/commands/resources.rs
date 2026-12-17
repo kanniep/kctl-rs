@@ -60,6 +60,8 @@ pub enum GcpCommand {
     Trace(crate::commands::investigate::TraceArgs),
     /// Per-resource findings: why it is broken / what to know (read-only).
     Explain(crate::commands::explain::ExplainArgs),
+    /// Multi-scope tool-calling operations & investigation agent (read-only / dry-run).
+    Agent(crate::commands::agent::AgentArgs),
 }
 
 #[derive(Subcommand)]

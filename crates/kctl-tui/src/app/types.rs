@@ -478,6 +478,7 @@ pub enum AppEvent {
     AgentDone {
         generation: u64,
         report: kctl_ai::AgentReport,
+        proposals: Vec<kctl_ai::StagedProposal>,
     },
     /// The agent loop failed.
     AgentError {
@@ -581,8 +582,12 @@ pub enum Action {
     /// Run the tool-calling agent on a question (`:agent` modal Enter).
     RunAgent {
         question: String,
+        messages: Vec<kctl_ai::Message>,
+        context: Box<kctl_ai::AgentContext>,
         generation: u64,
     },
+    /// Cancel an in-flight agent turn (Ctrl-C / Esc).
+    CancelAgent,
     OpenInvestigate(ObsTarget),
     RefreshInvestigate,
     DrillTrace {
@@ -970,15 +975,27 @@ pub struct ExplainState {
 /// State of the tool-calling agent modal (`:agent`).
 #[derive(Debug, Clone)]
 pub struct AgentState {
-    /// Current question being typed.
-    pub input: String,
+    /// Current question being typed (full cursor movement via `tui_input`).
+    pub input: Input,
     /// Conversation transcript (user / assistant / tool turns).
     pub transcript: Vec<AgentEntry>,
+    /// Multi-turn LLM message history preserved across turns in this session.
+    pub history: Vec<kctl_ai::Message>,
+    /// Staged dry-run mutation proposals produced by tools in this session.
+    pub proposals: Vec<kctl_ai::StagedProposal>,
+    /// Selected proposal index for `Ctrl-P` diff review (`Tab` cycles).
+    pub selected_proposal: usize,
+    /// Live token-streaming buffer for the active assistant turn.
+    pub streaming: String,
+    /// Cumulative token usage across turns in this session.
+    pub usage: kctl_ai::Usage,
     /// True while an agent run is in flight.
     pub running: bool,
+    /// True while pinned to the bottom of the transcript (auto-scroll).
+    pub follow: bool,
     /// Generation tag for stale-event rejection.
     pub generation: u64,
-    /// Transcript scroll offset.
+    /// Transcript scroll offset (used when `follow` is false).
     pub scroll: u16,
 }
 
@@ -986,12 +1003,32 @@ impl AgentState {
     /// A fresh, idle agent modal.
     pub fn new(generation: u64) -> Self {
         Self {
-            input: String::new(),
+            input: Input::default(),
             transcript: Vec::new(),
+            history: Vec::new(),
+            proposals: Vec::new(),
+            selected_proposal: 0,
+            streaming: String::new(),
+            usage: kctl_ai::Usage::default(),
             running: false,
+            follow: true,
             generation,
             scroll: 0,
         }
+    }
+
+    /// Clear conversation history, staged proposals, and streaming buffers.
+    pub fn clear(&mut self) {
+        self.input.reset();
+        self.transcript.clear();
+        self.history.clear();
+        self.proposals.clear();
+        self.selected_proposal = 0;
+        self.streaming.clear();
+        self.usage = kctl_ai::Usage::default();
+        self.running = false;
+        self.follow = true;
+        self.scroll = 0;
     }
 }
 
@@ -1012,6 +1049,8 @@ pub enum AgentEntry {
     },
     /// An error message.
     Error(String),
+    /// A context-management note (observation masking / history compaction).
+    Note(String),
 }
 
 impl ExplainState {

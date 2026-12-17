@@ -87,12 +87,27 @@ impl Default for UiConfig {
     }
 }
 
-/// `[defaults.ai]` — LLM narration and (future) agent settings.
+/// Authentication scheme for `[defaults.ai]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiAuthMode {
+    /// Read bearer key from `api_key_env` (omits header if unset/empty, so local servers work).
+    #[default]
+    #[serde(alias = "api_key")]
+    ApiKey,
+    /// Authenticate via GCP Application Default Credentials (`TokenProvider`) for Vertex AI.
+    #[serde(alias = "gcp_adc", alias = "vertex")]
+    GcpAdc,
+    /// Explicitly omit `Authorization` (Ollama, vLLM, LM Studio).
+    None,
+}
+
+/// `[defaults.ai]` — LLM narration and operations agent settings.
 ///
 /// The API key is read from `api_key_env` at call time and never persisted.
-/// `base_url` may point at OpenAI, Gemini's OpenAI-compatible endpoint, Ollama,
-/// vLLM, or any local server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `base_url` may point at OpenAI, Gemini's OpenAI-compatible endpoint, Vertex AI,
+/// Ollama, vLLM, or any local server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
     /// Master switch for AI narration / agent features.
@@ -105,6 +120,30 @@ pub struct AiConfig {
     pub api_key_env: String,
     /// Per-request timeout in seconds.
     pub timeout_secs: u64,
+    /// Authentication mode (`api-key` | `gcp-adc` | `none`).
+    pub auth: AiAuthMode,
+    /// Optional GCP project for Vertex AI OpenAI-compatible endpoints (`auth = "gcp-adc"`).
+    pub vertex_project: Option<String>,
+    /// Vertex AI location (`"global"` by default, or regional such as `"us-central1"`).
+    pub vertex_location: String,
+    /// Maximum tool-calling turns per agent query.
+    pub max_turns: usize,
+    /// Optional reasoning depth (`"minimal"` | `"low"` | `"medium"` | `"high"`).
+    pub reasoning_effort: Option<String>,
+    /// Wire protocol backend: "openai" (chat completions, default), "responses"
+    /// (native OpenAI Responses API), or "anthropic" (native Messages API).
+    /// None auto-detects Anthropic from claude-* models / anthropic.com URLs.
+    pub backend: Option<String>,
+    /// Maximum output tokens per model turn (required by Anthropic; sent as
+    /// max_output_tokens on the Responses API).
+    pub max_output_tokens: u64,
+    /// Assumed model context window in tokens for observation masking and
+    /// history compaction (0 disables context management).
+    pub context_window: usize,
+    /// Recent tool-calling turns whose outputs are never masked.
+    pub mask_keep_turns: usize,
+    /// Enable rolling observation masking + history compaction.
+    pub compaction: bool,
 }
 
 impl Default for AiConfig {
@@ -115,6 +154,61 @@ impl Default for AiConfig {
             model: "gpt-4o-mini".into(),
             api_key_env: "OPENAI_API_KEY".into(),
             timeout_secs: 60,
+            auth: AiAuthMode::ApiKey,
+            vertex_project: None,
+            vertex_location: "global".into(),
+            max_turns: 12,
+            reasoning_effort: None,
+            backend: None,
+            max_output_tokens: 8192,
+            context_window: 131_072,
+            mask_keep_turns: 4,
+            compaction: true,
+        }
+    }
+}
+
+impl AiConfig {
+    /// Build the Vertex AI OpenAI-compatible base URL for a project and location.
+    pub fn vertex_openapi_url(project: &str, location: &str) -> String {
+        let loc = if location.trim().is_empty() {
+            "global"
+        } else {
+            location.trim()
+        };
+        if loc == "global" {
+            format!(
+                "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi"
+            )
+        } else {
+            format!(
+                "https://{loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{loc}/endpoints/openapi"
+            )
+        }
+    }
+
+    /// Resolve the effective base URL, auto-constructing the Vertex AI OpenAI
+    /// endpoint when `auth == GcpAdc` and `base_url` is unset, `"vertex"`, or
+    /// still at the stock OpenAI default.
+    pub fn resolve_base_url(&self, fallback_project: Option<&str>) -> Result<String, String> {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        let needs_vertex_url = self.auth == AiAuthMode::GcpAdc
+            && (trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("vertex")
+                || trimmed == "https://api.openai.com/v1");
+        if needs_vertex_url {
+            let project = self
+                .vertex_project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| fallback_project.map(str::trim).filter(|s| !s.is_empty()))
+                .ok_or_else(|| {
+                    "Vertex AI (auth = gcp-adc) requires defaults.ai.vertex_project, defaults.quota_project, or an active project scope".to_string()
+                })?;
+            Ok(Self::vertex_openapi_url(project, &self.vertex_location))
+        } else {
+            Ok(trimmed.to_string())
         }
     }
 }

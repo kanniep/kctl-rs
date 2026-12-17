@@ -1301,3 +1301,113 @@ async fn investigate_run_table_renders() {
     .success()
     .stdout(predicates::str::contains("app-pro/api"));
 }
+
+// ---- M7: AI Operations Agent CLI (kctl gcp agent) ---------------------------------------
+
+#[test]
+fn agent_when_ai_disabled_fails_with_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = kctl();
+    cmd.env("KCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("KCTL_CACHE_DIR", tmp.path().join("cache"))
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "test-token");
+    cmd.args(["gcp", "agent", "-p", "app-pro", "check open alerts"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("disabled"));
+}
+
+#[tokio::test]
+async fn agent_json_streams_tool_calls_and_stages_dry_run_proposal() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/mon/projects/app-pro/alerts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"alerts": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/run/projects/app-pro/locations/asia-southeast1/services/api",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(run_fixture()))
+        .mount(&server)
+        .await;
+
+    // First LLM call streams two parallel tool calls via SSE; second streams final prose.
+    let sse_turn1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_alerts\",\"arguments\":\"{\\\"project\\\":\\\"app-pro\\\"}\"}},",
+        "{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"scale_service\",\"arguments\":\"{\\\"project\\\":\\\"app-pro\\\",\\\"location\\\":\\\"asia-southeast1\\\",\\\"service\\\":\\\"api\\\",\\\"min_instances\\\":4}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":30,\"total_tokens\":110}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let sse_turn2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"No firing alerts. \"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Staged min=4 dry-run.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":20,\"total_tokens\":140}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/llm/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_turn1),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/llm/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_turn2),
+        )
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[defaults.ai]\nenabled = true\nbase_url = \"{}/llm/v1\"\nmodel = \"test-model\"\nauth = \"none\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = kctl();
+    inv_env(&mut cmd, &server, &tmp);
+    let out = cmd
+        .args([
+            "gcp",
+            "agent",
+            "-p",
+            "app-pro",
+            "--json",
+            "check alerts and scale api to min 4",
+        ])
+        .assert()
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["final_text"], "No firing alerts. Staged min=4 dry-run.");
+    assert_eq!(v["turns"], 1);
+    assert_eq!(v["usage"]["total_tokens"], 250);
+    assert_eq!(v["actions"].as_array().unwrap().len(), 2);
+    assert_eq!(v["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(v["proposals"][0]["tool"], "scale_service");
+
+    // Human (non-JSON) mode streams tokens directly to stdout without duplication.
+    let human = {
+        let mut c = kctl();
+        inv_env(&mut c, &server, &tmp);
+        c.args(["gcp", "agent", "-p", "app-pro", "summarize"])
+            .assert()
+            .success()
+    };
+    let stdout = String::from_utf8_lossy(&human.get_output().stdout);
+    assert_eq!(stdout.trim(), "No firing alerts. Staged min=4 dry-run.");
+}

@@ -19,17 +19,24 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod agent;
+pub mod anthropic;
 pub mod error;
 pub mod explain;
 pub mod provider;
+pub mod responses;
+pub mod schema;
 pub mod stream;
 pub mod tools;
 pub mod types;
 
 pub use agent::{
-    AgentOptions, AgentProgress, AgentReport, ExecutedAction, ToolExecutor, ToolOutcome, run_agent,
+    AgentOptions, AgentProgress, AgentReport, ExecutedAction, ToolExecutor, ToolOutcome,
+    estimate_tokens, mask_tool_outputs, run_agent, spotlight_nonce, wrap_untrusted,
 };
 pub use error::AiError;
-pub use provider::Client;
-pub use tools::{GcpTools, gcp_tools};
-pub use types::{ChatResponse, Message, Role, ToolCall, ToolDef};
+pub use provider::{Backend, Client, content_stream, content_stream_with};
+pub use tools::{
+    AgentContext, GcpTools, SelectedResourceContext, StagedPayload, StagedProposal,
+    build_system_prompt, cap_tool_output, gcp_tools,
+};
+pub use types::{ChatResponse, Message, Role, ToolCall, ToolDef, Usage};
