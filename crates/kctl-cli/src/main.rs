@@ -145,9 +145,11 @@ async fn launch_tui(
     view: Option<String>,
     scope: &kctl_core::scope::ScopeArgs,
     readonly: bool,
+    quota_project: Option<String>,
     snapshot: bool,
 ) -> anyhow::Result<ExitCode> {
-    let has_scope = scope.org.is_some()
+    let has_scope = scope.accessible
+        || scope.org.is_some()
         || !scope.folder.is_empty()
         || !scope.project.is_empty()
         || scope.projects_file.is_some();
@@ -166,6 +168,7 @@ async fn launch_tui(
                 scope: spec,
                 view,
                 readonly,
+                quota_project,
             },
             120,
             40,
@@ -179,6 +182,7 @@ async fn launch_tui(
         scope: spec,
         view,
         readonly,
+        quota_project,
     })
     .await;
     TUI_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -201,6 +205,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     None,
                     &kctl_core::scope::ScopeArgs::default(),
                     cli.readonly,
+                    cli.quota_project,
                     false,
                 )
                 .await
@@ -219,7 +224,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 eprintln!("kctl tui requires an interactive TTY (or use --snapshot)");
                 return Ok(ExitCode::from(2));
             }
-            launch_tui(view, &scope, cli.readonly, snapshot).await
+            launch_tui(view, &scope, cli.readonly, cli.quota_project, snapshot).await
         }
         Some(Command::Gcp { cmd }) => match cmd {
             GcpCommand::Resources { cmd } => match cmd {

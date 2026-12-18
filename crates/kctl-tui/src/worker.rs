@@ -21,6 +21,31 @@ use kctl_resources::{
 
 use crate::app::{AppEvent, Row, ViewKind};
 
+/// Spawn an accessible-scope search for the interactive scope picker modal.
+pub fn spawn_accessible_scopes(
+    client: Arc<GcpClient>,
+    mode_map: BTreeMap<String, String>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let res = ScopeResolver::new(&client)
+            .resolve(&ScopeSpec::accessible(), &mode_map)
+            .await
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::AccessibleScopesLoaded {
+                generation,
+                tree: res,
+            })
+            .await;
+    });
+}
+
 /// Spawn a scope+discovery load for the active view.
 pub fn spawn_load(
     client: Arc<GcpClient>,
@@ -232,6 +257,69 @@ pub fn spawn_apply_run(
 }
 
 /// Spawn a monitoring fetch (curated metrics + log tail) for one resource.
+/// Fetch or incrementally tail Cloud Logging entries for the full-screen logs view.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_logs(
+    client: Arc<GcpClient>,
+    target: kctl_resources::observability::ObsTarget,
+    severity: Option<String>,
+    since: Option<String>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let (_, log_base) = kctl_resources::observability::default_bases();
+        let mut filter =
+            kctl_resources::observability::log_filter(&target, severity.as_deref(), None);
+        let append = since.is_some();
+        let poll_ts = jiff::Timestamp::now().to_string();
+        if let Some(ts) = since {
+            filter.push_str(&format!(" AND timestamp>\"{ts}\""));
+        } else {
+            // Bound initial query to the last 24h so Cloud Logging does not
+            // scan the full 30-day retention window (~5s -> <300ms).
+            let start = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24);
+            filter.push_str(&format!(" AND timestamp>=\"{start}\""));
+        }
+        let (order, limit) = if append {
+            ("timestamp asc", 100)
+        } else {
+            ("timestamp desc", 200)
+        };
+        let res = kctl_gcp::logging::list_entries(
+            &client,
+            &log_base,
+            &target.project,
+            &filter,
+            order,
+            limit,
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let (entries, error) = match res {
+            Ok(mut v) => {
+                if !append {
+                    v.reverse(); // chronological oldest -> newest for tailing
+                }
+                (v, None)
+            }
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
+        let _ = tx
+            .send(AppEvent::LogsLoaded {
+                generation,
+                append,
+                entries,
+                poll_ts,
+                error,
+            })
+            .await;
+    });
+}
+
 pub fn spawn_monitor(
     client: Arc<GcpClient>,
     target: kctl_resources::observability::ObsTarget,

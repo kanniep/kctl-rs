@@ -3,7 +3,7 @@ source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
 " kctl  0.1.0 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ view: Cloud Run 3 resources │ 3/3 shown │ 0 sel        "
-"┌ Scope [t] ─────────────────┐┌ Cloud Run — /: - ──────────────────────────────────────────────────────────────────────┐"
+"┌ Scope [t] ─────────────────┐┌ Cloud Run — /: - · auto-compact ───────────────────────────────────────────────────────┐"
 "│▼ o┌ Investigate: app-pro/api — 1h  [Tab] errors/alerts/traces  [Enter] drill  [P] pulse  [/] range  [r] refresh  ┐   │"
 "│  ▶│┌ Drill-down — Esc back ─────────────────────────────────────────────────────────────────────────────────────┐│   │"
 "│   ││ Trace abc123 — 2 spans                                                                                     ││   │"
@@ -41,4 +41,4 @@ expression: draw(&mut app)
 "│   │└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│   │"
 "│   └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘   │"
 "└────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────┘"
-" [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [X] explain  [Space] sel  [Enter] inspect  [o] ops  ["
+" [:] cmd  [/] filter  [Enter] detail  [l] logs  [C] cols  [s] scale  [n] nat  [M] mon  [o] TUI log  [?] help  [q] quit  "

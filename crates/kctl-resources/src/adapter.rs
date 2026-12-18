@@ -105,7 +105,69 @@ pub trait ResourceAdapter: Send + Sync {
 }
 
 /// Bounded concurrency for the per-project live-hydration fan-out.
-pub(crate) const DISCOVERY_CONCURRENCY: usize = 8;
+pub(crate) const DISCOVERY_CONCURRENCY: usize = 16;
+
+/// Run a scope-level CAI `searchAllResources?readMask=*` pre-filter when the scope
+/// has Org/Folder roots and the roots haven't been marked denied earlier in this
+/// session. Returns `Some(batch)` on success, or `None` (with any non-fatal warning)
+/// when callers should fall back to direct per-project fan-out.
+pub(crate) async fn cai_prefilter(
+    client: &GcpClient,
+    cai_base: &str,
+    scope: &ScopeTree,
+    asset_types: &[String],
+) -> (Option<DiscoveryBatch<crate::cai::CaiAsset>>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let all_project_roots = !scope.cai_roots.is_empty()
+        && scope
+            .cai_roots
+            .iter()
+            .all(|r| matches!(r, CaiScope::Project(_)));
+    if all_project_roots || scope.cai_roots.is_empty() {
+        return (None, warnings);
+    }
+    if scope
+        .cai_roots
+        .iter()
+        .all(|r| client.is_cai_denied(&r.as_path()))
+    {
+        return (None, warnings);
+    }
+
+    let cai = CaiAdapter {
+        cai_base: Some(cai_base.to_string()),
+    };
+    let cf = CaiFilter {
+        asset_types: asset_types.to_vec(),
+        ..Default::default()
+    };
+    match cai.discover(client, scope, &cf, None).await {
+        Ok(batch) => {
+            if batch.warnings.len() >= scope.cai_roots.len() {
+                for r in &scope.cai_roots {
+                    client.mark_cai_denied(&r.as_path());
+                }
+                warnings.push(format!(
+                    "CAI pre-filter unavailable ({} root(s) denied/disabled) — falling back to project fan-out",
+                    batch.warnings.len()
+                ));
+                (None, warnings)
+            } else {
+                warnings.extend(batch.warnings.clone());
+                (Some(batch), warnings)
+            }
+        }
+        Err(e) => {
+            for r in &scope.cai_roots {
+                client.mark_cai_denied(&r.as_path());
+            }
+            warnings.push(format!(
+                "CAI pre-filter: {e} — falling back to project fan-out"
+            ));
+            (None, warnings)
+        }
+    }
+}
 
 /// Shared two-stage multi-scope discovery scaffolding (docs/plan/03):
 /// CAI pre-filter pinpoints projects hosting the resource family, then a bounded
@@ -129,7 +191,6 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = (Vec<T>, Vec<String>)> + Send,
 {
-    let mut warnings: Vec<String> = Vec::new();
     let scope_projects = || {
         scope
             .projects
@@ -137,45 +198,14 @@ where
             .map(|p| p.project_id.clone())
             .collect::<Vec<_>>()
     };
-    let all_project_roots = !scope.cai_roots.is_empty()
-        && scope
-            .cai_roots
-            .iter()
-            .all(|r| matches!(r, CaiScope::Project(_)));
-    let mut projects: Vec<String> = if all_project_roots || scope.cai_roots.is_empty() {
-        scope_projects()
-    } else {
-        let cai = CaiAdapter {
-            cai_base: Some(cai_base.to_string()),
-        };
-        let cf = CaiFilter {
-            asset_types: asset_types.clone(),
-            ..Default::default()
-        };
-        match cai.discover(client, scope, &cf, None).await {
-            Ok(batch) => {
-                if batch.warnings.len() >= scope.cai_roots.len() {
-                    warnings.push(format!(
-                        "CAI pre-filter unavailable ({} root(s) denied/disabled) — falling back to project fan-out",
-                        batch.warnings.len()
-                    ));
-                    scope_projects()
-                } else {
-                    warnings.extend(batch.warnings);
-                    batch
-                        .projects
-                        .into_iter()
-                        .filter(|p| p != "unknown")
-                        .collect()
-                }
-            }
-            Err(e) => {
-                warnings.push(format!(
-                    "CAI pre-filter: {e} — falling back to project fan-out"
-                ));
-                scope_projects()
-            }
-        }
+    let (cai_batch, mut warnings) = cai_prefilter(client, cai_base, scope, &asset_types).await;
+    let mut projects: Vec<String> = match cai_batch {
+        Some(batch) => batch
+            .projects
+            .into_iter()
+            .filter(|p| p != "unknown")
+            .collect(),
+        None => scope_projects(),
     };
     projects.sort();
     projects.dedup();

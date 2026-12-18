@@ -7,9 +7,98 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::popup;
-use crate::app::{AgentEntry, FormKind, GcsState, SPINNER, XrayKind, XrayState};
+use crate::app::{
+    AgentEntry, FormKind, GcsState, SPINNER, ScopePickerKind, ScopePickerState, XrayKind, XrayState,
+};
 use crate::theme::Palette;
 use kctl_resources::{ChangeDisposition, NatSummary};
+
+pub(super) fn render_scope_picker(
+    f: &mut Frame,
+    area: Rect,
+    state: &ScopePickerState,
+    theme: &Palette,
+) {
+    let rect = popup(area, 76, 80);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title(
+            Line::from(" Pick Scope — type filter, Up/Down move, Space multi-select, Enter apply, Esc close ")
+                .bold(),
+        );
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(3)]).split(inner);
+    let filter_line = Line::from(vec![
+        Span::styled(
+            "Filter: ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(state.filter.clone()),
+        Span::styled("█", Style::default().fg(theme.dim)),
+    ]);
+    f.render_widget(Paragraph::new(filter_line), chunks[0]);
+
+    let vis = state.filtered_indices();
+    let mut lines: Vec<Line> = Vec::new();
+    for (row_idx, &entry_idx) in vis.iter().enumerate() {
+        let entry = &state.entries[entry_idx];
+        let checked = if entry.kind == ScopePickerKind::AllAccessible {
+            "   "
+        } else if state.checked.contains(&entry_idx) {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let color = match entry.kind {
+            ScopePickerKind::AllAccessible => theme.accent,
+            ScopePickerKind::Folder => theme.info,
+            ScopePickerKind::Project => theme.fg,
+        };
+        let style = if row_idx == state.selected {
+            Style::default().fg(color).add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().fg(color)
+        };
+        let text = if entry.detail.is_empty() {
+            format!("{checked} {}", entry.label)
+        } else {
+            format!("{checked} {}  ({})", entry.label, entry.detail)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    if state.loading {
+        lines.push(Line::from(Span::styled(
+            "discovering accessible folders & projects…",
+            Style::default().fg(theme.warn),
+        )));
+    } else if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(no matching scopes)",
+            Style::default().fg(theme.dim),
+        )));
+    }
+    if let Some(note) = &state.note {
+        lines.push(Line::from(Span::styled(
+            note.clone(),
+            Style::default().fg(theme.warn),
+        )));
+    }
+    let height = chunks[1].height as usize;
+    let scroll = if height > 0 && state.selected >= height {
+        (state.selected - height + 1) as u16
+    } else {
+        0
+    };
+    let p = Paragraph::new(lines)
+        .scroll((scroll, 0))
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, chunks[1]);
+}
 
 pub(super) fn render_gcs(f: &mut Frame, area: Rect, state: &GcsState, theme: &Palette) {
     let rect = popup(area, 80, 90);
@@ -134,6 +223,7 @@ pub(super) fn render_form(
     f.render_widget(p, rect);
 }
 
+#[allow(clippy::too_many_arguments)] // diff modal wiring: plan + confirm + targets + fullscreen + theme
 pub(super) fn render_diff(
     f: &mut Frame,
     area: Rect,
@@ -141,9 +231,14 @@ pub(super) fn render_diff(
     need_typed_confirm: bool,
     confirm_value: &str,
     target_count: usize,
+    fullscreen: bool,
     theme: &Palette,
 ) {
-    let rect = popup(area, 86, 72);
+    let rect = if fullscreen {
+        area
+    } else {
+        popup(area, 86, 72)
+    };
     f.render_widget(Clear, rect);
     let will_change = plan
         .iter()
@@ -470,4 +565,59 @@ pub(super) fn render_explain(
         .scroll((state.scroll, 0))
         .wrap(Wrap { trim: true });
     f.render_widget(p, parts[1]);
+}
+
+pub(super) fn render_column_picker(
+    f: &mut Frame,
+    area: Rect,
+    state: &crate::app::ColumnPickerState,
+    theme: &Palette,
+) {
+    let rect = popup(area, 56, 75);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.accent))
+        .title(
+            Line::from(format!(
+                " Columns — {} [Space toggle · a all · r defaults · Enter save · Esc] ",
+                state.view.label()
+            ))
+            .bold(),
+        );
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height == 0 {
+        return;
+    }
+    let h = usize::from(inner.height);
+    let offset = if state.items.len() <= h {
+        0
+    } else {
+        state
+            .cursor
+            .saturating_sub(h / 2)
+            .min(state.items.len() - h)
+    };
+    let end = (offset + h).min(state.items.len());
+    let lines: Vec<Line> = state.items[offset..end]
+        .iter()
+        .enumerate()
+        .map(|(i, (key, title, on, is_default))| {
+            let idx = offset + i;
+            let mark = if *on { "[x]" } else { "[ ]" };
+            let tag = if *is_default { "" } else { " (extra)" };
+            let text = format!(" {mark} {:<16} {:<14}{tag}", title, key);
+            let style = if idx == state.cursor {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else if *on {
+                Style::default()
+            } else {
+                Style::default().fg(theme.dim)
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }

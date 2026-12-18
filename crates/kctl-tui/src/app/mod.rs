@@ -5,7 +5,7 @@
 //! M2: unified rows (CAI + maintenance), action modals with dry-run diff
 //! confirmation, and live LRO operation tracking.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use ratatui::widgets::TableState;
@@ -110,7 +110,10 @@ pub struct App {
     pub inspector_title: String,
     pub inspector_scroll: tui_scrollview::ScrollViewState,
     pub drawer_open: bool,
+    pub drawer_tab: DrawerTab,
     pub drawer_scroll: u16,
+    /// Clickable tab pill hitboxes published by `render_drawer` each frame.
+    pub drawer_tab_rects: Vec<(ratatui::layout::Rect, DrawerTab)>,
     pub ops: Vec<OpState>,
     pub log: VecDeque<String>,
     pub loading: bool,
@@ -124,10 +127,48 @@ pub struct App {
     pub sort: Option<(SortKey, bool)>,
     /// Previous views for '-' back navigation (most recent last).
     pub view_history: Vec<ViewKind>,
+    /// Previous scopes for stepping back with `Backspace` in the scope tree.
+    pub scope_history: Vec<ScopeSpec>,
     /// Semantic color palette (skin) used by all renderers.
     pub theme: crate::theme::Palette,
     /// Compact table mode (Ctrl-e): drop secondary columns.
     pub compact: bool,
+    /// Screen zoom mode (normal/half/full); `+`/`_` cycle, `F` jumps to full.
+    pub screen_mode: ScreenMode,
+    /// Scope tree share of terminal width, percent (clamped 15..=60).
+    pub tree_percent: u16,
+    /// Inspector/drawer share of the table column height, percent (clamped 15..=70).
+    pub bottom_percent: u16,
+    /// Auto-hide the tree below this terminal width (preference preserved).
+    pub tree_min_width: u16,
+    /// Wrap long lines in inspector/drawer/diff/help (`w` toggles per session).
+    pub detail_wrap: bool,
+    /// Diff modal uses the whole terminal (`F` while a diff is open).
+    pub modal_fullscreen: bool,
+    /// Vertical scroll for the wrapped inspector (display rows).
+    pub inspector_vscroll: u16,
+    /// Active mouse border drag (None when not resizing).
+    pub resizing: Option<ResizeDrag>,
+    /// Last rendered pane geometry for mouse drag hit-testing.
+    pub pane_layout: PaneLayout,
+    /// Lazy welcome page: shown at bare startup until the first load action.
+    pub welcome: bool,
+    /// Selected welcome-menu entry.
+    pub welcome_sel: usize,
+    /// Session column-width overrides from mouse separator drags (key -> width).
+    pub col_overrides: HashMap<String, u16>,
+    /// In-flight column resize drag.
+    pub col_drag: Option<ColDrag>,
+    /// Last rendered table geometry for column drag hit-testing.
+    pub table_geom: TableGeom,
+    /// Full-screen structured resource detail page (`Enter` on a table row).
+    pub detail: Option<DetailState>,
+    /// Full-screen Cloud Logging live stream viewer (`l` on a resource).
+    pub logs: Option<LogsState>,
+    /// Horizontal column pan offset (skips columns after `sel` when many are visible).
+    pub col_scroll: usize,
+    /// In-memory per-view row cache for instant `1`-`5` tab switching (cleared on scope change / refresh).
+    pub view_cache: std::collections::HashMap<ViewKind, CachedView>,
     /// Per-view user column layouts (:layout); empty = view defaults.
     pub layouts: Vec<(ViewKind, Vec<String>)>,
     /// Named scope bookmarks (`:bookmark <name>` / `:go <name>`); persisted to config.
@@ -215,7 +256,9 @@ impl App {
             inspector_title: String::new(),
             inspector_scroll: tui_scrollview::ScrollViewState::default(),
             drawer_open: false,
+            drawer_tab: DrawerTab::All,
             drawer_scroll: 0,
+            drawer_tab_rects: Vec::new(),
             ops: vec![],
             log: VecDeque::new(),
             bookmarks: std::collections::BTreeMap::new(),
@@ -229,13 +272,66 @@ impl App {
             readonly: false,
             sort: None,
             view_history: vec![],
+            scope_history: vec![],
             theme: crate::theme::Palette::default(),
             compact: false,
+            screen_mode: ScreenMode::default(),
+            tree_percent: 25,
+            bottom_percent: 35,
+            tree_min_width: 100,
+            detail_wrap: true,
+            modal_fullscreen: false,
+            inspector_vscroll: 0,
+            resizing: None,
+            pane_layout: PaneLayout::default(),
+            welcome: false,
+            welcome_sel: 0,
+            col_overrides: HashMap::new(),
+            col_drag: None,
+            table_geom: TableGeom::default(),
+            detail: None,
+            logs: None,
+            col_scroll: 0,
+            view_cache: std::collections::HashMap::new(),
             layouts: vec![],
             profile_name,
             quota_label,
             ai: kctl_core::config::AiConfig::default(),
         }
+    }
+
+    /// Apply `[defaults.ui]` preferences, clamping to safe ranges.
+    pub fn apply_ui_config(&mut self, ui: &kctl_core::config::UiConfig) {
+        self.tree_percent = ui.tree_percent.clamp(15, 60);
+        self.bottom_percent = ui.bottom_percent.clamp(15, 70);
+        self.tree_min_width = ui.min_width;
+        self.detail_wrap = ui.detail_wrap;
+    }
+
+    /// Tree is shown only when toggled on AND the terminal is wide enough.
+    /// Auto-hide preserves the preference; widening the terminal restores it.
+    pub fn tree_shown(&self, term_width: u16) -> bool {
+        self.tree_visible && term_width >= self.tree_min_width
+    }
+
+    /// Cycle screen zoom: Normal -> Half -> Full (lazygit-style discrete modes).
+    pub fn cycle_screen_mode(&mut self, forward: bool) {
+        self.screen_mode = if forward {
+            self.screen_mode.next()
+        } else {
+            self.screen_mode.prev()
+        };
+        self.status = format!("screen: {}", self.screen_mode.label());
+    }
+
+    /// Nudge the tree width share (Alt+Left/Right), clamped 15..=60.
+    pub fn nudge_tree_percent(&mut self, delta: i16) {
+        self.tree_percent = (self.tree_percent as i16 + delta).clamp(15, 60) as u16;
+    }
+
+    /// Nudge the bottom pane share (Alt+Up/Down), clamped 15..=70.
+    pub fn nudge_bottom_percent(&mut self, delta: i16) {
+        self.bottom_percent = (self.bottom_percent as i16 + delta).clamp(15, 70) as u16;
     }
 
     /// Begin a new scope generation (clears stale data, bumps generation).
@@ -310,6 +406,13 @@ impl App {
                     self.push_log(format!("[warning] {w}"));
                 }
                 self.recompute_filtered();
+                self.view_cache.insert(
+                    self.view,
+                    CachedView {
+                        rows: self.rows.clone(),
+                        loaded_at: Instant::now(),
+                    },
+                );
                 self.status = format!("{} resources", self.filtered.len());
             }
             AppEvent::ApplyDone { generation, report } => {
@@ -508,6 +611,96 @@ impl App {
                     });
                 }
             }
+            AppEvent::LogsLoaded {
+                generation,
+                append,
+                entries,
+                poll_ts,
+                error,
+            } => {
+                if let Some(s) = &mut self.logs
+                    && s.generation == generation
+                {
+                    s.loading = false;
+                    s.error = error;
+                    if append {
+                        for e in entries {
+                            if s.last_ts.as_deref() != Some(e.timestamp.as_str())
+                                || !s.entries.iter().rev().take(5).any(|prev| {
+                                    prev.timestamp == e.timestamp && prev.message == e.message
+                                })
+                            {
+                                if !e.timestamp.is_empty() {
+                                    s.last_ts = Some(e.timestamp.clone());
+                                }
+                                s.entries.push(e);
+                            }
+                        }
+                        if s.entries.len() > 2000 {
+                            let drop = s.entries.len() - 2000;
+                            s.entries.drain(0..drop);
+                        }
+                    } else {
+                        // Always advance last_ts (even when 0 entries returned) so
+                        // live-tail polls only scan new entries instead of re-scanning 24h.
+                        s.last_ts = entries
+                            .last()
+                            .map(|e| e.timestamp.clone())
+                            .or(Some(poll_ts));
+                        s.entries = entries;
+                        s.scroll = 0;
+                    }
+                }
+            }
+            AppEvent::AccessibleScopesLoaded { generation, tree } => {
+                if let Modal::ScopePicker(state) = &mut self.modal
+                    && state.generation == generation
+                {
+                    state.loading = false;
+                    match tree {
+                        Ok(tree) => {
+                            let mut entries = Vec::new();
+                            entries.push(ScopePickerEntry {
+                                kind: ScopePickerKind::AllAccessible,
+                                id: "auto".into(),
+                                label: format!("All accessible ({} projects)", tree.projects.len()),
+                                detail: "auto-discover".into(),
+                            });
+                            collect_picker_folders(&tree.roots, 0, &mut entries);
+                            for p in &tree.projects {
+                                let detail = if p.ancestry_path.is_empty() {
+                                    p.display_name.clone()
+                                } else {
+                                    p.ancestry_path.join(" / ")
+                                };
+                                entries.push(ScopePickerEntry {
+                                    kind: ScopePickerKind::Project,
+                                    id: p.project_id.clone(),
+                                    label: format!("proj/{}", p.project_id),
+                                    detail,
+                                });
+                            }
+                            state.entries = entries;
+                            state.checked.clear();
+                            state.clamp_selection();
+                            state.note = if tree.warnings.is_empty() {
+                                None
+                            } else {
+                                Some(format!(
+                                    "{} warning(s) — see [o] log drawer",
+                                    tree.warnings.len()
+                                ))
+                            };
+                            for w in tree.warnings {
+                                self.push_log(format!("[warning] {}: {}", w.scope, w.message));
+                            }
+                        }
+                        Err(e) => {
+                            state.note = Some(format!("failed to list scopes: {e}"));
+                        }
+                    }
+                }
+            }
             AppEvent::Error {
                 generation,
                 message,
@@ -661,17 +854,67 @@ impl App {
         self.selected.extend(self.filtered.iter().copied());
     }
 
+    /// Open the full-screen human-readable resource detail page (`Enter`).
     pub fn open_inspector(&mut self) {
-        let Some(row) = self.current_row() else {
+        let Some(row) = self.current_row().cloned() else {
             return;
         };
-        let title = row.full_name();
+        let title = format!("{} / {}", row.project(), row.name());
         let mut raw = row.raw().clone();
         kctl_core::redact::redact_value(&mut raw);
-        self.inspector_title = title;
+        self.inspector_title = row.full_name();
         self.inspector = Some(raw);
         self.inspector_scroll = tui_scrollview::ScrollViewState::default();
+        self.inspector_vscroll = 0;
+        self.detail = Some(DetailState {
+            title,
+            row,
+            raw_json: false,
+            scroll: 0,
+            search: String::new(),
+            searching: false,
+            match_idx: 0,
+            match_lines: Vec::new(),
+            cached_lines: Vec::new(),
+            cache_key: None,
+        });
         self.focus = Focus::Inspector;
+    }
+
+    /// Open the full-screen Cloud Logging live stream page (`l`) for the
+    /// active resource (either the detail page row or the highlighted table row).
+    pub fn open_logs(&mut self) -> Action {
+        let row = self
+            .detail
+            .as_ref()
+            .map(|d| &d.row)
+            .or_else(|| self.current_row());
+        let target = match row {
+            Some(Row::Run(r)) => target_from_run(r),
+            Some(Row::Ma(r)) => target_from_ma(r),
+            Some(Row::Cai(a)) => kctl_resources::observability::ObsTarget {
+                project: a.project.clone(),
+                location: a.location.clone(),
+                resource_type: "audited_resource".into(),
+                labels: std::collections::BTreeMap::new(),
+                display: format!("{}/{}", a.project, a.name),
+                service: kctl_resources::observability::ObsService::Run,
+            },
+            None => {
+                self.status = "no resource selected for logs".into();
+                return Action::Nothing;
+            }
+        };
+        let generation = self.generation.wrapping_add(1);
+        self.generation = generation;
+        let title = target.display.clone();
+        self.logs = Some(LogsState::new(target.clone(), title, generation));
+        Action::LoadLogs {
+            target,
+            severity: None,
+            since: None,
+            generation,
+        }
     }
 
     /// Map the selected tree node to a new scope (Enter in the tree pane).
@@ -1380,18 +1623,56 @@ impl App {
 
     /// Columns for the current view: user :layout order, or the view default.
     pub fn active_columns(&self) -> Vec<Column> {
-        let defaults = default_columns(self.view);
-        if let Some((_, keys)) = self.layouts.iter().find(|(v, _)| *v == self.view) {
-            keys.iter()
-                .filter_map(|k| defaults.iter().find(|c| c.key == k).copied())
-                .collect()
-        } else {
-            defaults
+        let catalog = all_columns(self.view);
+        let mut cols: Vec<Column> =
+            if let Some((_, keys)) = self.layouts.iter().find(|(v, _)| *v == self.view) {
+                keys.iter()
+                    .filter_map(|k| catalog.iter().find(|c| c.key == k).copied())
+                    .collect()
+            } else {
+                default_columns(self.view)
+            };
+        // Mouse-dragged widths pin the column (session-only).
+        for c in &mut cols {
+            if let Some(&w) = self.col_overrides.get(c.key) {
+                c.width = Width::Fixed(w);
+            }
         }
+        cols
+    }
+
+    /// Restore cached rows for `view` (if present) for instant 0ms tab switching.
+    /// Returns `true` if restored from cache, `false` if a live load is needed.
+    pub fn restore_cached_view(&mut self, view: ViewKind) -> bool {
+        let Some(cached) = self.view_cache.get(&view).cloned() else {
+            return false;
+        };
+        self.view = view;
+        self.col_scroll = 0;
+        self.rows = cached.rows;
+        self.haystacks = self.rows.iter().map(|r| r.haystack()).collect();
+        self.filter_base = String::new();
+        self.loading = false;
+        self.selected.clear();
+        self.detail = None;
+        self.inspector = None;
+        self.recompute_filtered();
+        let age = cached.loaded_at.elapsed().as_secs();
+        self.status = format!(
+            "{} resources (cached {age}s ago · R to refresh)",
+            self.filtered.len()
+        );
+        true
+    }
+
+    /// Whether the user has customized the column layout for the current view.
+    pub fn has_custom_layout(&self) -> bool {
+        self.layouts.iter().any(|(v, _)| *v == self.view)
     }
 
     /// Store a user column layout for the current view.
     pub fn set_layout(&mut self, keys: Vec<String>) {
+        self.col_scroll = 0;
         if let Some(entry) = self.layouts.iter_mut().find(|(v, _)| *v == self.view) {
             entry.1 = keys;
         } else {
@@ -1413,10 +1694,10 @@ impl App {
             let Ok(view) = ViewKind::parse(k) else {
                 continue;
             };
-            let defaults = default_columns(view);
+            let catalog = all_columns(view);
             let valid: Vec<String> = keys
                 .iter()
-                .filter(|key| defaults.iter().any(|c| c.key == key.as_str()))
+                .filter(|key| catalog.iter().any(|c| c.key == key.as_str()))
                 .cloned()
                 .collect();
             if valid.is_empty() {
@@ -1444,7 +1725,16 @@ impl App {
             Command::View(v) => Action::SwitchView(v),
             Command::Scope(spec) => Action::Reload(spec),
             Command::Profile(name) => Action::LoadProfile(name),
+            Command::Columns => {
+                self.open_column_picker();
+                Action::Nothing
+            }
             Command::Layout(raw) => {
+                if raw.trim() == "reset-cols" {
+                    self.col_overrides.clear();
+                    self.status = "column widths reset".into();
+                    return Action::Nothing;
+                }
                 match parse_layout(&raw, self.view) {
                     Ok(keys) => {
                         let n = keys.len();
@@ -1486,6 +1776,7 @@ impl App {
                 self.open_agent();
                 Action::Nothing
             }
+            Command::ScopePicker => self.open_scope_picker(),
             Command::Go(name) => {
                 let name = name.trim();
                 let target = self
@@ -1504,6 +1795,113 @@ impl App {
         }
     }
 
+    /// Open the interactive column selector modal for the active view.
+    pub fn open_column_picker(&mut self) {
+        let active: HashSet<String> = self
+            .active_columns()
+            .into_iter()
+            .map(|c| c.key.to_string())
+            .collect();
+        let items = all_columns(self.view)
+            .into_iter()
+            .map(|c| {
+                let on = active.contains(c.key);
+                (c.key.to_string(), c.title.to_string(), on, c.default_on)
+            })
+            .collect();
+        self.modal = Modal::ColumnPicker(ColumnPickerState {
+            view: self.view,
+            items,
+            cursor: 0,
+        });
+    }
+
+    /// Apply and persist the column picker selection.
+    pub fn apply_column_picker(&mut self) -> Action {
+        let Modal::ColumnPicker(ref state) = self.modal else {
+            return Action::Nothing;
+        };
+        let keys = state.selected_keys();
+        if keys.is_empty() {
+            self.status = "select at least one column".into();
+            return Action::Nothing;
+        }
+        let n = keys.len();
+        self.set_layout(keys);
+        self.modal = Modal::None;
+        self.status = format!("columns: {n} visible (saved) — C to customize");
+        Action::SaveLayouts(self.layouts_to_config())
+    }
+
+    /// Service launcher entries for the lazy welcome landing page (zero API calls).
+    pub fn welcome_items(&self) -> Vec<WelcomeItem> {
+        vec![
+            WelcomeItem {
+                shortcut: '1',
+                name: "Cloud Run",
+                summary: "services & jobs, scaling, NAT, revisions",
+                action: WelcomeAction::Service(ViewKind::Run),
+            },
+            WelcomeItem {
+                shortcut: '2',
+                name: "Cloud SQL",
+                summary: "instances, versions, maintenance windows",
+                action: WelcomeAction::Service(ViewKind::Sql),
+            },
+            WelcomeItem {
+                shortcut: '3',
+                name: "Memorystore Redis",
+                summary: "instances, tiers, maintenance windows",
+                action: WelcomeAction::Service(ViewKind::Redis),
+            },
+            WelcomeItem {
+                shortcut: '4',
+                name: "AlloyDB",
+                summary: "clusters, versions, maintenance windows",
+                action: WelcomeAction::Service(ViewKind::AlloyDb),
+            },
+            WelcomeItem {
+                shortcut: '5',
+                name: "Cloud Asset (CAI)",
+                summary: "cross-project resource inventory search",
+                action: WelcomeAction::Service(ViewKind::Cai),
+            },
+        ]
+    }
+
+    /// Move the welcome-menu selection (clamped to the item count).
+    pub fn welcome_nav(&mut self, delta: i32) {
+        let n = self.welcome_items().len();
+        if n == 0 {
+            return;
+        }
+        let next = self.welcome_sel as i64 + i64::from(delta);
+        self.welcome_sel = next.clamp(0, n as i64 - 1) as usize;
+    }
+
+    /// Activate the highlighted service on the welcome page.
+    pub fn welcome_activate(&mut self) -> Action {
+        let items = self.welcome_items();
+        let Some(item) = items.get(self.welcome_sel) else {
+            return Action::Nothing;
+        };
+        match item.action {
+            WelcomeAction::Service(view) => {
+                self.welcome = false;
+                Action::SwitchView(view)
+            }
+        }
+    }
+
+    pub fn open_scope_picker(&mut self) -> Action {
+        self.modal = Modal::ScopePicker(Box::new(ScopePickerState {
+            generation: self.generation,
+            loading: true,
+            ..Default::default()
+        }));
+        Action::LoadAccessibleScopes
+    }
+
     pub fn push_log(&mut self, msg: String) {
         if self.log.len() >= LOG_CAP {
             self.log.pop_front();
@@ -1512,9 +1910,27 @@ impl App {
     }
 }
 
+/// Flatten accessible folders from a ScopeTree into ScopePicker entries.
+fn collect_picker_folders(nodes: &[HierarchyNode], depth: usize, out: &mut Vec<ScopePickerEntry>) {
+    for n in nodes {
+        if n.kind == NodeKind::Folder {
+            let indent = "  ".repeat(depth);
+            out.push(ScopePickerEntry {
+                kind: ScopePickerKind::Folder,
+                id: n.id.clone(),
+                label: format!("{indent}folder/{}", n.id),
+                detail: n.display_name.clone(),
+            });
+            collect_picker_folders(&n.children, depth + 1, out);
+        }
+    }
+}
+
 /// Canonical scope string for a spec (reverse of parse_scope_arg), for bookmarks.
 fn scope_string(spec: &ScopeSpec) -> String {
-    if let Some(org) = &spec.org {
+    if spec.accessible {
+        "auto".into()
+    } else if let Some(org) = &spec.org {
         format!("org/{org}")
     } else if !spec.folders.is_empty() {
         format!("folder/{}", spec.folders.join(","))
@@ -1756,7 +2172,16 @@ mod tests {
             Command::Profile("acme".into())
         );
         assert!(parse_command("bogus").is_err());
-        assert!(parse_command("scope").is_err());
+        assert_eq!(parse_command("scope").unwrap(), Command::ScopePicker);
+        assert_eq!(parse_command("scopes").unwrap(), Command::ScopePicker);
+        assert_eq!(
+            parse_command("scope auto").unwrap(),
+            Command::Scope(ScopeSpec::accessible())
+        );
+        assert_eq!(
+            parse_command("scope accessible").unwrap(),
+            Command::Scope(ScopeSpec::accessible())
+        );
         assert!(parse_command("scope org/abc").is_err());
         assert!(parse_command("profile").is_err());
     }

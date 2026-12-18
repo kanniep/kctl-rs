@@ -11,6 +11,7 @@
 //! - iter_pages is a lazy async Stream: one page per poll, backpressure-friendly.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::TryStreamExt;
@@ -27,6 +28,20 @@ const DEFAULT_RETRIES: usize = 4;
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PAGES: usize = 10_000;
+
+/// True when a 403 response is specifically caused by the caller lacking
+/// `serviceusage.services.use` on the `x-goog-user-project` quota project
+/// (common when running under a service account with a human profile configured).
+fn is_quota_project_denied(status: u16, body: &str) -> bool {
+    if status != 403 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("user_project_denied")
+        || lower.contains("permission to use project")
+        || lower.contains("cannot be used for api calls")
+        || lower.contains("x-goog-user-project")
+}
 
 fn default_backoff() -> Vec<Duration> {
     [1.0, 2.0, 4.0, 8.0]
@@ -91,6 +106,10 @@ pub struct GcpClient {
     http: reqwest::Client,
     tokens: Arc<TokenProvider>,
     quota_project: Option<String>,
+    /// Set to true if the active principal gets 403 USER_PROJECT_DENIED on x-goog-user-project.
+    quota_disabled: AtomicBool,
+    /// CAI scope paths (e.g. "folders/123") that returned 403/denied this session.
+    cai_denied_roots: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     max_retries: usize,
     retry_delays: Vec<Duration>,
     quota_delays: Vec<Duration>,
@@ -172,12 +191,29 @@ impl GcpClient {
             http,
             tokens,
             quota_project,
+            quota_disabled: AtomicBool::new(false),
+            cai_denied_roots: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             max_retries: DEFAULT_RETRIES,
             retry_delays: default_backoff(),
             quota_delays: quota_minute_backoff(),
             request_sem: Arc::new(Semaphore::new(max_conn)),
             audit: None,
         })
+    }
+
+    /// Whether a CAI scope path (e.g. `folders/123`) was denied earlier this session.
+    pub fn is_cai_denied(&self, scope_path: &str) -> bool {
+        self.cai_denied_roots
+            .lock()
+            .map(|g| g.contains(scope_path))
+            .unwrap_or(false)
+    }
+
+    /// Remember that a CAI scope path was denied so subsequent views skip retrying it.
+    pub fn mark_cai_denied(&self, scope_path: &str) {
+        if let Ok(mut g) = self.cai_denied_roots.lock() {
+            g.insert(scope_path.to_string());
+        }
     }
 
     /// Override retry backoff schedule (tests use millisecond delays).
@@ -215,10 +251,15 @@ impl GcpClient {
     }
 
     pub fn quota_project(&self) -> Option<&str> {
-        self.quota_project.as_deref()
+        if self.quota_disabled.load(Ordering::Relaxed) {
+            None
+        } else {
+            self.quota_project.as_deref()
+        }
     }
 
-    /// One REST call with retry/backoff, quota header and single 401 re-fetch.
+    /// One REST call with retry/backoff, quota header (with auto-fallback on 403
+    /// USER_PROJECT_DENIED for service accounts), and single 401 re-fetch.
     pub async fn request(
         &self,
         method: Method,
@@ -227,6 +268,7 @@ impl GcpClient {
     ) -> Result<Value, GcpApiError> {
         let mut force_refresh = false;
         let mut refreshed = false;
+        let mut dropped_quota = false;
         for attempt in 0..=self.max_retries {
             let token = self
                 .tokens
@@ -251,7 +293,8 @@ impl GcpClient {
             if let Some(body) = &opts.body {
                 req = req.json(body);
             }
-            if let Some(qp) = &self.quota_project {
+            let sent_quota = self.quota_project().map(str::to_string);
+            if let Some(qp) = &sent_quota {
                 req = req.header("x-goog-user-project", qp);
             }
 
@@ -272,7 +315,7 @@ impl GcpClient {
                     reason: None,
                     message: format!("invalid JSON response from {url}: {e}"),
                     details: vec![],
-                    quota_project: self.quota_project.clone(),
+                    quota_project: sent_quota,
                 });
             }
 
@@ -283,8 +326,17 @@ impl GcpClient {
                 tracing::debug!(url, "401 — refreshing token and replaying once");
                 continue;
             }
+            if sent_quota.is_some() && !dropped_quota && is_quota_project_denied(status, &text) {
+                dropped_quota = true;
+                self.quota_disabled.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    url,
+                    "403 quota project denied — disabling x-goog-user-project and replaying once"
+                );
+                continue;
+            }
             if RETRYABLE_STATUSES.contains(&status) && attempt < self.max_retries {
-                let err = GcpApiError::from_body(status, &text, self.quota_project.clone());
+                let err = GcpApiError::from_body(status, &text, sent_quota.clone());
                 let delay = self.retry_delay(attempt, &err);
                 tracing::debug!(
                     url,
@@ -297,11 +349,7 @@ impl GcpClient {
                 tokio::time::sleep(delay).await;
                 continue;
             }
-            return Err(GcpApiError::from_body(
-                status,
-                &text,
-                self.quota_project.clone(),
-            ));
+            return Err(GcpApiError::from_body(status, &text, sent_quota));
         }
         unreachable!("retry loop always returns")
     }
@@ -315,6 +363,7 @@ impl GcpClient {
     ) -> Result<Vec<u8>, GcpApiError> {
         let mut force_refresh = false;
         let mut refreshed = false;
+        let mut dropped_quota = false;
         for attempt in 0..=self.max_retries {
             let token = self
                 .tokens
@@ -335,7 +384,8 @@ impl GcpClient {
             if !opts.params.is_empty() {
                 req = req.query(&opts.params);
             }
-            if let Some(qp) = &self.quota_project {
+            let sent_quota = self.quota_project().map(str::to_string);
+            if let Some(qp) = &sent_quota {
                 req = req.header("x-goog-user-project", qp);
             }
             let started = std::time::Instant::now();
@@ -358,18 +408,19 @@ impl GcpClient {
                 force_refresh = true;
                 continue;
             }
+            if sent_quota.is_some() && !dropped_quota && is_quota_project_denied(status, &text) {
+                dropped_quota = true;
+                self.quota_disabled.store(true, Ordering::Relaxed);
+                continue;
+            }
             if RETRYABLE_STATUSES.contains(&status) && attempt < self.max_retries {
-                let err = GcpApiError::from_body(status, &text, self.quota_project.clone());
+                let err = GcpApiError::from_body(status, &text, sent_quota.clone());
                 let delay = self.retry_delay(attempt, &err);
                 drop(permit);
                 tokio::time::sleep(delay).await;
                 continue;
             }
-            return Err(GcpApiError::from_body(
-                status,
-                &text,
-                self.quota_project.clone(),
-            ));
+            return Err(GcpApiError::from_body(status, &text, sent_quota));
         }
         unreachable!("retry loop always returns")
     }

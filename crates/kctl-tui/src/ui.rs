@@ -5,56 +5,128 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Wrap};
 use tui_scrollview::ScrollView;
 use tui_tree_widget::Tree;
 
-use crate::app::{App, Focus, InputMode, Modal, SPINNER, ViewKind};
+use crate::app::{
+    App, Focus, InputMode, Modal, PaneLayout, SPINNER, ScreenMode, TableGeom, ViewKind,
+};
 
 mod investigate;
 mod monitor;
 use investigate::render_investigate;
 use monitor::render_monitor;
+pub(crate) mod detail;
+mod drawer;
 mod help;
+mod logs;
 mod modals;
 mod table;
+mod welcome;
+use detail::render_detail;
+use drawer::render_drawer;
 use help::render_help;
+use logs::render_logs;
 use modals::{
-    render_agent, render_diff, render_explain, render_form, render_gcs, render_nat, render_xray,
+    render_agent, render_column_picker, render_diff, render_explain, render_form, render_gcs,
+    render_nat, render_scope_picker, render_xray,
 };
 use table::render_table;
+use welcome::render_welcome;
 
 /// Draw one frame.
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let input_active = app.input_mode != InputMode::Normal;
+    // Full screen mode hides the status/hints chrome (sofka/lazygit pattern).
+    let chrome = app.screen_mode != ScreenMode::Full;
     let rows = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(u16::from(chrome)),
         Constraint::Min(6),
         Constraint::Length(u16::from(input_active)),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(chrome)),
     ])
     .split(area);
-    render_status(f, rows[0], app);
-    let cols = Layout::horizontal([
-        Constraint::Length(if app.tree_visible { 30 } else { 0 }),
-        Constraint::Min(40),
-    ])
-    .split(rows[1]);
-    if app.tree_visible {
-        render_tree(f, cols[0], app);
+    if chrome {
+        render_status(f, rows[0], app);
     }
-    let bottom_h = if app.inspector.is_some() || app.drawer_open {
-        14
+    let content = rows[1];
+    let tree_shown = app.tree_shown(area.width);
+    if let Some(mut logs_state) = app.logs.take() {
+        render_logs(f, content, &mut logs_state, app);
+        app.logs = Some(logs_state);
+        app.pane_layout = PaneLayout::default();
+        app.table_geom = TableGeom::default();
+    } else if let Some(mut detail_state) = app.detail.take() {
+        render_detail(f, content, &mut detail_state, app);
+        app.detail = Some(detail_state);
+        app.pane_layout = PaneLayout::default();
+        app.table_geom = TableGeom::default();
+    } else if app.welcome {
+        render_welcome(f, content, app);
+        app.pane_layout = PaneLayout::default();
+        app.table_geom = TableGeom::default();
+    } else if app.screen_mode == ScreenMode::Full {
+        // Full: the focused pane (or open document) fills the content area.
+        app.table_geom = TableGeom::default(); // re-published if the table renders
+        if app.inspector.is_some() && app.focus == Focus::Inspector {
+            render_inspector(f, content, app);
+        } else if app.drawer_open && app.focus == Focus::Table {
+            render_drawer(f, content, app);
+        } else if app.focus == Focus::Tree && tree_shown {
+            render_tree(f, content, app);
+        } else {
+            render_table(f, content, app);
+        }
+        app.pane_layout = PaneLayout {
+            content,
+            tree_border_x: None,
+            right: content,
+            bottom_border_y: None,
+        };
     } else {
-        0
-    };
-    let right = Layout::vertical([Constraint::Min(5), Constraint::Length(bottom_h)]).split(cols[1]);
-    render_table(f, right[0], app);
-    if app.inspector.is_some() {
-        render_inspector(f, right[1], app);
-    } else if app.drawer_open {
-        render_drawer(f, right[1], app);
+        // Normal/Half: config-driven pane shares; Half enlarges the focused pane.
+        let tree_pct = if app.screen_mode == ScreenMode::Half && app.focus == Focus::Tree {
+            50
+        } else {
+            app.tree_percent
+        };
+        let cols = Layout::horizontal([
+            Constraint::Percentage(if tree_shown { tree_pct } else { 0 }),
+            Constraint::Min(40),
+        ])
+        .split(content);
+        if tree_shown {
+            render_tree(f, cols[0], app);
+        }
+        let bottom_open = app.inspector.is_some() || app.drawer_open;
+        let bottom_pct = if !bottom_open {
+            0
+        } else if app.screen_mode == ScreenMode::Half {
+            if app.focus == Focus::Inspector {
+                60
+            } else {
+                20
+            }
+        } else {
+            app.bottom_percent
+        };
+        let right = Layout::vertical([Constraint::Min(5), Constraint::Percentage(bottom_pct)])
+            .split(cols[1]);
+        render_table(f, right[0], app);
+        if app.inspector.is_some() {
+            render_inspector(f, right[1], app);
+        } else if app.drawer_open {
+            render_drawer(f, right[1], app);
+        }
+        // Publish geometry for mouse border-drag hit-testing (keys.rs).
+        app.pane_layout = PaneLayout {
+            content,
+            tree_border_x: tree_shown.then(|| cols[0].right().saturating_sub(1)),
+            right: cols[1],
+            bottom_border_y: bottom_open.then(|| right[1].y),
+        };
     }
     if input_active {
         render_input(f, rows[2], app);
@@ -62,7 +134,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if app.input_mode == InputMode::Command {
         render_suggestions(f, area, app);
     }
-    render_hints(f, rows[3], app);
+    if chrome {
+        render_hints(f, rows[3], app);
+    }
     match &app.modal {
         Modal::None => {}
         Modal::Form { kind, input, hint } => {
@@ -82,6 +156,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 *need_typed_confirm,
                 confirm.value(),
                 targets.len(),
+                app.modal_fullscreen,
                 &app.theme,
             );
         }
@@ -92,6 +167,8 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::Xray(state) => render_xray(f, area, state, &app.theme),
         Modal::Gcs(state) => render_gcs(f, area, state, &app.theme),
         Modal::Agent(state) => render_agent(f, area, state, &app.theme),
+        Modal::ScopePicker(state) => render_scope_picker(f, area, state, &app.theme),
+        Modal::ColumnPicker(state) => render_column_picker(f, area, state, &app.theme),
     }
     if app.help_open {
         render_help(f, area);
@@ -150,7 +227,78 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
         ),
         Style::default().fg(app.theme.dim),
     ));
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    f.render_widget(
+        Paragraph::new(Line::from(fit_spans(spans, area.width))),
+        area,
+    );
+}
+
+/// Split raw text into lines for wrap counting.
+fn p_lines(text: &str) -> Vec<Line<'static>> {
+    text.lines().map(|l| Line::raw(l.to_string())).collect()
+}
+
+/// Approximate display rows under `Wrap { trim: false }` (greedy word wrap,
+/// long words hard-split). Used only for scroll clamping, so a close estimate
+/// is sufficient; ratatui's own line_count is behind an unstable feature.
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
+    let w = usize::from(width.max(1));
+    let mut rows: usize = 0;
+    for line in lines {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let mut cur = 0usize;
+        let mut had_words = false;
+        for word in text.split(' ') {
+            let wl = word.chars().count();
+            if wl == 0 {
+                continue;
+            }
+            had_words = true;
+            if cur > 0 && cur + 1 + wl > w {
+                rows += 1;
+                cur = 0;
+            }
+            let add = if cur > 0 { 1 + wl } else { wl };
+            rows += add / w;
+            cur = add % w;
+        }
+        if cur > 0 || !had_words {
+            rows += 1;
+        }
+    }
+    rows.min(usize::from(u16::MAX)) as u16
+}
+
+/// Keep the status bar inside the terminal: drop the history trail first, then
+/// the counts segment, and finally truncate the widest segment with an ellipsis.
+fn fit_spans(mut spans: Vec<Span<'static>>, width: u16) -> Vec<Span<'static>> {
+    fn total(spans: &[Span<'static>]) -> usize {
+        spans.iter().map(|s| s.content.chars().count()).sum()
+    }
+    let w = usize::from(width);
+    if total(&spans) > w
+        && let Some(i) = spans.iter().position(|s| s.content.contains('›'))
+    {
+        spans.remove(i);
+    }
+    if total(&spans) > w
+        && let Some(i) = spans.iter().position(|s| s.content.contains("shown"))
+    {
+        spans.remove(i);
+    }
+    if total(&spans) > w
+        && let Some(i) = spans
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, s)| s.content.chars().count())
+            .map(|(i, _)| i)
+    {
+        let over = total(&spans) - w;
+        let keep = spans[i].content.chars().count().saturating_sub(over + 1);
+        let truncated: String = spans[i].content.chars().take(keep).collect();
+        spans[i] = Span::styled(format!("{truncated}…"), spans[i].style);
+    }
+    spans
 }
 
 fn render_tree(f: &mut Frame, area: Rect, app: &mut App) {
@@ -186,64 +334,22 @@ fn render_inspector(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(block, area);
     let Some(value) = &app.inspector else { return };
     let text = serde_json::to_string_pretty(value).unwrap_or_default();
+    if app.detail_wrap {
+        // Wrapped document: vertical scroll by display rows, clamped to content.
+        let doc_lines: Vec<Line> = p_lines(&text);
+        let total = wrapped_line_count(&doc_lines, inner.width.max(1));
+        let mut p = Paragraph::new(text).wrap(Wrap { trim: false });
+        let max_scroll = total.saturating_sub(inner.height);
+        app.inspector_vscroll = app.inspector_vscroll.min(max_scroll);
+        p = p.scroll((app.inspector_vscroll, 0));
+        f.render_widget(p, inner);
+        return;
+    }
     let width = inner.width.max(1);
     let height = text.lines().count().max(1) as u16;
     let mut sv = ScrollView::new(Size::new(width, height));
     sv.render_widget(Paragraph::new(text), Rect::new(0, 0, width, height));
     f.render_stateful_widget(&sv, inner, &mut app.inspector_scroll);
-}
-
-fn render_drawer(f: &mut Frame, area: Rect, app: &App) {
-    let mut lines: Vec<Line> = Vec::new();
-    if !app.ops.is_empty() {
-        lines.push(Line::from(" Operations (LRO)").bold());
-        for op in &app.ops {
-            let status = op.status.as_deref().unwrap_or(&op.phase);
-            let color = if op.error.is_some() || status == "ERROR" {
-                app.theme.error
-            } else if op.status.is_some() {
-                app.theme.ok
-            } else {
-                app.theme.warn
-            };
-            let mut text = format!(
-                " {} — {} ({:.1}s)",
-                op.op_key,
-                status,
-                op.elapsed_ms as f64 / 1000.0
-            );
-            if let Some(err) = &op.error {
-                text.push_str(&format!(" — {err}"));
-            }
-            lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
-        }
-        lines.push(Line::from(""));
-    }
-    {
-        let q = app.audit.lock().unwrap();
-        if !q.is_empty() {
-            lines.push(Line::from(" API calls").bold());
-            for e in q.iter().rev().take(50) {
-                let color = if (200..300).contains(&e.status) {
-                    app.theme.ok
-                } else {
-                    app.theme.error
-                };
-                let target = e.url.split_once("://").map(|(_, r)| r).unwrap_or(&e.url);
-                let text = format!(" {} {} — {} ({}ms)", e.method, target, e.status, e.ms);
-                lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
-            }
-            lines.push(Line::from(""));
-        }
-    }
-    lines.push(Line::from(" Log").bold());
-    for msg in &app.log {
-        lines.push(Line::from(msg.clone()));
-    }
-    let p = Paragraph::new(lines)
-        .block(Block::bordered().title(Line::from(" Operations, API & Log [o] ").bold()))
-        .scroll((app.drawer_scroll, 0));
-    f.render_widget(p, area);
 }
 
 fn render_input(f: &mut Frame, area: Rect, app: &App) {
@@ -270,8 +376,16 @@ fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
     if n == 0 {
         return;
     }
-    let height = (n as u16 + 2).min(12);
-    let width = 66u16.min(area.width.saturating_sub(2));
+    let height = (n as u16 + 2).min(12).min(area.height.saturating_sub(2));
+    // Width follows the widest suggestion (14-char command column + hint),
+    // clamped to the terminal instead of a fixed 66 columns.
+    let content_w = app
+        .suggestions
+        .iter()
+        .map(|s| 16 + s.hint.chars().count())
+        .max()
+        .unwrap_or(40) as u16;
+    let width = (content_w + 4).min(area.width.saturating_sub(2)).max(1);
     let input_y = area.height.saturating_sub(2);
     let rect = Rect {
         x: area.x + 1,
@@ -318,28 +432,112 @@ fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_hints(f: &mut Frame, area: Rect, app: &App) {
-    let text = if app.view == ViewKind::Run {
-        " [:] cmd  [/] filter  [s] scale  [n] nat  [M] monitor  [I] invest  [X] explain  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+    if app.logs.is_some() {
+        let line = Line::from(
+            " [j/k] scroll [f/Space] follow [s] severity [/] filter [w] wrap [r] refresh [Esc] back ",
+        )
+        .dim();
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+    if app.detail.is_some() {
+        let line = Line::from(
+            " [j/k] scroll [J/Tab] raw JSON [w] wrap [l] stream logs [M] monitor [Esc] back ",
+        )
+        .dim();
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+    if app.welcome {
+        let line = Line::from(
+            " [j/k] move [Enter] open [1-5] service [P] scope picker [:] cmd [?] help [q] quit ",
+        )
+        .dim();
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+    let full = if app.focus == Focus::Tree {
+        " [j/k] move  [h/l/←/→/Space] fold  [Enter] scope  [Backspace] back  [Tab/Esc] table  [t] hide  [P] picker  [?] help"
+    } else if app.view == ViewKind::Run {
+        " [:] cmd  [/] filter  [Enter] detail  [l] logs  [C] cols  [s] scale  [n] nat  [M] mon  [o] TUI log  [?] help  [q] quit"
     } else if app.view.service().is_some() {
-        " [:] cmd  [/] filter  [w] window  [u] apply-ma  [r] resched  [D] deny  [M] monitor  [I] invest  [X] explain  [Space] sel  [Enter] inspect  [o] ops  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [Enter] detail  [l] logs  [C] cols  [w] win  [u] apply  [r] resched  [M] mon  [o] TUI log  [?] help"
     } else {
-        " [:] cmd  [/] filter  [t] tree  [Space] select  [Enter] inspect  [m] mode  [o] log  [R] refresh  [?] help  [q] quit"
+        " [:] cmd  [/] filter  [Enter] detail  [l] logs  [C] cols  [t] tree  [m] mode  [o] TUI log  [R] refresh  [?] help  [q] quit"
+    };
+    // Responsive: fall back to a short hint set on narrow terminals instead of
+    // clipping mid-word.
+    let short = if app.focus == Focus::Tree {
+        " [j/k] move  [Enter] scope  [Tab] table  [?] help  [q] quit"
+    } else {
+        " [Enter] detail  [l] logs  [C] cols  [o] TUI log  [?] help  [q] quit"
+    };
+    let fits = |s: &str| (s.chars().count() as u16) <= area.width;
+    let text = if fits(full) {
+        full
+    } else if fits(short) {
+        short
+    } else {
+        " [:] cmd  [?] help  [q] quit"
     };
     f.render_widget(Paragraph::new(Line::from(text).dim()), area);
 }
 
 pub(super) fn popup(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
-    let v = Layout::vertical([
-        Constraint::Percentage((100 - height_pct) / 2),
-        Constraint::Percentage(height_pct),
-        Constraint::Percentage((100 - height_pct) / 2),
-    ])
-    .split(area);
-    let h = Layout::horizontal([
-        Constraint::Percentage((100 - width_pct) / 2),
-        Constraint::Percentage(width_pct),
-        Constraint::Percentage((100 - width_pct) / 2),
-    ])
-    .split(v[1]);
-    h[1]
+    // Percentage-based, clamped so modals stay usable on small terminals:
+    // at least min(available, 60x20), never larger than the available area.
+    let avail_w = area.width.saturating_sub(2);
+    let avail_h = area.height.saturating_sub(2);
+    let w = ((u32::from(area.width) * u32::from(width_pct) / 100) as u16)
+        .max(avail_w.min(60))
+        .min(avail_w);
+    let h = ((u32::from(area.height) * u32::from(height_pct) / 100) as u16)
+        .max(avail_h.min(20))
+        .min(avail_h);
+    Rect::new(
+        area.x + (area.width.saturating_sub(w)) / 2,
+        area.y + (area.height.saturating_sub(h)) / 2,
+        w,
+        h,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_count_matches_greedy_word_wrap() {
+        let lines = vec![Line::raw("aaaa bbbb cccc")];
+        assert_eq!(wrapped_line_count(&lines, 9), 2); // "aaaa bbbb" / "cccc"
+        assert_eq!(wrapped_line_count(&lines, 4), 3); // each word fills a row
+        assert_eq!(wrapped_line_count(&[Line::raw("abcdefghij")], 4), 3);
+        assert_eq!(wrapped_line_count(&[Line::raw("")], 10), 1);
+        assert_eq!(wrapped_line_count(&[Line::raw("a")], 9), 1);
+    }
+
+    #[test]
+    fn popup_clamps_on_small_terminals() {
+        let small = Rect::new(0, 0, 40, 12);
+        let r = popup(small, 70, 22);
+        assert_eq!(r.width, 38);
+        assert_eq!(r.height, 10);
+        let big = Rect::new(0, 0, 200, 60);
+        let r = popup(big, 76, 80);
+        assert_eq!(r.width, 152);
+        assert_eq!(r.height, 48);
+    }
+
+    #[test]
+    fn status_fits_narrow_width() {
+        let spans = vec![
+            Span::raw(" kctl "),
+            Span::raw(" core info ".repeat(10)),
+            Span::raw("│ a › b › c "),
+            Span::raw("│ 10/20 shown │ 0 sel "),
+        ];
+        let out = fit_spans(spans, 30);
+        let total: usize = out.iter().map(|s| s.content.chars().count()).sum();
+        assert!(total <= 30);
+    }
 }

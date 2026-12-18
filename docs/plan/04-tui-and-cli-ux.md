@@ -36,13 +36,22 @@
 
 *(Leverages `ratatui 0.30` collapsed border merging via `MergeStrategy` for clean single-line pane junctions, `tui-tree-widget 0.24` for the Scope Hierarchy, `tui-input 0.15` for `/` & `:` bars, and `tui-scrollview 0.6` for JSON inspection and diff previews.)*
 
+**Lazy service-launcher welcome page**: any launch without an explicit scope starts on a service launcher (1 Cloud Run, 2 Cloud SQL, 3 Memorystore Redis, 4 AlloyDB, 5 CAI Resources; Cloud Run is the default view) with **zero API calls** — a navigable menu (`j/k` + `Enter`) offering: discover accessible scopes (`auto`), recent scopes, bookmarks, and the scope picker (`P`). View keys `1`–`5` and `:view` commands exit it and load that view (auto scope if none resolved yet); the first `Reload`/`SwitchView`/`PrevScope` action clears the flag. Explicit `-p/--folder/--org/--view` launches skip the welcome page and load immediately. Headless/test entry points are unaffected (`App::new` defaults `welcome=false`).
+
+**Responsive layout rules** (industry pattern from k9s/sofka/lazygit): pane shares are config-driven percentages with discrete zoom modes plus left-button border dragging (hit-tested against the last rendered geometry published by `ui::render` into `App::pane_layout`); the scope tree auto-hides below `[defaults.ui].min_width` without losing the toggle preference; table columns drop secondary columns by priority when the pane is too narrow (auto-compact, `Ctrl-e` forces it); tables never wrap while documents (inspector/drawer/diff/help) wrap via `w`/`detail_wrap` with display-row scroll clamping; modals are percentage-sized but clamped to stay usable on small terminals; the status bar drops low-priority segments (history trail, then counts) and the hint bar falls back to a short key set instead of clipping mid-word.
+
 ### 2.1 Global Keybindings (`k9s`-Inspired Muscle Memory)
 
 | Key | Action |
 |---|---|
-| `:` | Open command palette (`:run`, `:sql`, `:redis`, `:alloydb`, `:cai [assetType]`, `:scope <org\|folder\|proj>`, `:profile <name>`, `:ops`, `:q`) |
+| `:` | Open command palette (`:run`, `:sql`, `:redis`, `:alloydb`, `:cai [assetType]`, `:scope <auto\|org\|folder\|proj>`, `:scopes`, `:profile <name>`, `:ops`, `:q`) |
+| `P` | Open interactive **Accessible Scope Picker** modal (CRM v3 `:search`; filter, multi-select folders/projects with `Space`, `Enter` to apply — no org access required) |
 | `/` | Live incremental filter across project, folder ancestry, location, name, version, status, or `label:k=v` (`Esc` clears, `Enter` locks filter) |
 | `t` | Toggle/focus left **Scope Tree** (`Org -> Folder -> Subfolder -> Project`); `Enter` on any node rescopes the active resource table live! |
+| `Tab` / `Esc` | Switch focus between Scope Tree and table (`Esc` returns to table without hiding the tree); `Backspace` in the tree steps back through scope history |
+| `+` / `_` / `F` | Cycle screen zoom **normal → half → full** (lazygit/sofka-style discrete modes, not drag resize): full gives the focused pane the whole content area and hides status/hints chrome; `F` toggles full, or whole-terminal diff while a diff modal is open |
+| `Alt+←/→/↑/↓` / **mouse drag** | Resize panes and columns: drag the tree\|table or table\|bottom pane border, or any table column separator (visible │ grab handles between columns), with the left mouse button (`:layout reset-cols` resets column widths), or nudge panes with Alt-arrows (clamped 15–60% / 15–70%, session-only). Startup defaults live in `[defaults.ui]`: `tree_percent`, `bottom_percent`, `min_width` (auto-hide tree below this terminal width, preference preserved), `detail_wrap` |
+| `w` (inspector/drawer open) | Toggle document line wrap for the session (wrap-aware display-row scrolling); otherwise the maintenance-window form |
 | `1`..`5` | Quick-switch views: `1` CAI All, `2` Cloud Run, `3` Cloud SQL, `4` Memorystore Redis, `5` AlloyDB |
 | `m` | Cycle environment mode filter (`ALL` -> `alpha` -> `beta` -> `pro` -> `ALL`, powered by profile `project_mode_map`) |
 | `Space` / `Ctrl-a` | Toggle selection on focused row / select all rows matching current `/` filter (for cross-folder bulk updates!) |

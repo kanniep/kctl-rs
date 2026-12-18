@@ -91,7 +91,7 @@ pub struct ScopeTree {
     pub warnings: Vec<ScopeWarning>,
 }
 
-/// Validated, normalized scope input (Org | Folder(s) | Project(s) | file).
+/// Validated, normalized scope input (Org | Folder(s) | Project(s) | file | Accessible).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeSpec {
     pub org: Option<String>,
@@ -99,6 +99,8 @@ pub struct ScopeSpec {
     pub projects: Vec<String>,
     pub env_mode: Option<String>,
     pub recursive: bool,
+    /// Auto-discover all folders and projects accessible to the caller (CRM v3 :search).
+    pub accessible: bool,
 }
 
 fn strip_prefix_id(raw: &str, prefix: &str) -> String {
@@ -169,21 +171,43 @@ impl ScopeSpec {
             projects: project_ids,
             env_mode,
             recursive,
+            accessible: false,
         };
         spec.validate()?;
         Ok(spec)
     }
 
+    /// Auto-discover all accessible folders and projects (no org-level access required).
+    pub fn accessible() -> Self {
+        Self {
+            accessible: true,
+            recursive: true,
+            ..Default::default()
+        }
+    }
+
     /// Enforce mutual exclusivity and non-emptiness.
     pub fn validate(&self) -> Result<(), CoreError> {
+        if self.accessible
+            && (self.org.is_some() || !self.folders.is_empty() || !self.projects.is_empty())
+        {
+            return Err(CoreError::Scope(
+                "--accessible cannot be combined with --org/--folder/--project/--projects-file"
+                    .into(),
+            ));
+        }
         if self.org.is_some() && (!self.folders.is_empty() || !self.projects.is_empty()) {
             return Err(CoreError::Scope(
                 "--org cannot be combined with --folder/--project/--projects-file".into(),
             ));
         }
-        if self.org.is_none() && self.folders.is_empty() && self.projects.is_empty() {
+        if !self.accessible
+            && self.org.is_none()
+            && self.folders.is_empty()
+            && self.projects.is_empty()
+        {
             return Err(CoreError::Scope(
-                "provide a scope: --org <id>, --folder <id,...>, -p/--project <id,...> or -f/--projects-file <path>".into(),
+                "provide a scope: --accessible, --org <id>, --folder <id,...>, -p/--project <id,...> or -f/--projects-file <path>".into(),
             ));
         }
         Ok(())
@@ -191,6 +215,9 @@ impl ScopeSpec {
 
     /// Human-readable scope label for headers / logs.
     pub fn label(&self) -> String {
+        if self.accessible {
+            return "accessible".into();
+        }
         if let Some(org) = &self.org {
             return format!("org/{org}");
         }
@@ -243,12 +270,38 @@ pub struct ScopeArgs {
     /// Do not recurse into subfolders (folder scope only).
     #[arg(long)]
     pub no_recursive: bool,
+    /// Auto-discover all folders and projects accessible to the caller (no org access required).
+    #[arg(long)]
+    pub accessible: bool,
 }
 
 #[cfg(feature = "clap")]
 impl ScopeArgs {
     /// Validate flags and load the projects file into a ScopeSpec (async I/O).
     pub async fn to_spec(&self) -> Result<ScopeSpec, CoreError> {
+        if self.accessible {
+            if self.org.is_some()
+                || !self.folder.is_empty()
+                || !self.project.is_empty()
+                || self.projects_file.is_some()
+            {
+                return Err(CoreError::Scope(
+                    "--accessible cannot be combined with --org/--folder/--project/--projects-file"
+                        .into(),
+                ));
+            }
+            let env_mode = self
+                .env_mode
+                .as_deref()
+                .map(|m| m.trim().to_lowercase())
+                .filter(|m| !m.is_empty());
+            return Ok(ScopeSpec {
+                accessible: true,
+                env_mode,
+                recursive: !self.no_recursive,
+                ..Default::default()
+            });
+        }
         ScopeSpec::new(
             self.org.as_deref(),
             &self.folder,
@@ -342,6 +395,27 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn accessible_scope_validates_and_labels() {
+        let spec = ScopeSpec::accessible();
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.label(), "accessible");
+
+        let bad = ScopeSpec {
+            accessible: true,
+            org: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+
+        let bad_proj = ScopeSpec {
+            accessible: true,
+            projects: vec!["p".into()],
+            ..Default::default()
+        };
+        assert!(bad_proj.validate().is_err());
     }
 
     #[test]

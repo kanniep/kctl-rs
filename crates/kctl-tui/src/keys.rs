@@ -1,11 +1,14 @@
 //! Key handling: pure state transitions plus Action side effects for the loop.
 
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use tui_input::backend::crossterm::EventHandler;
 
-use crate::app::{Action, App, Focus, FormKind, InputMode, Modal, ViewKind, parse_command};
+use crate::app::{
+    Action, App, ColDrag, Focus, FormKind, InputMode, Modal, ResizeDrag, ScreenMode, ViewKind,
+    parse_command,
+};
 use kctl_resources::maintenance::MaMutation;
 
 /// Dispatch one terminal event into the app state machine.
@@ -17,18 +20,99 @@ pub fn handle(app: &mut App, event: Event) -> Action {
     }
 }
 
-/// Mouse wheel scrolls the explain modal, the ops drawer, or the focused pane.
+/// Mouse: drag pane borders to resize; wheel scrolls the explain modal, the
+/// ops drawer, the inspector, or the focused pane.
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if matches!(app.modal, Modal::None)
+                && !app.help_open
+                && !app.welcome
+                && app.detail.is_none()
+                && app.logs.is_none()
+            {
+                // Drawer tab pills: clicking All / Ops / API / Log switches tabs directly.
+                if app.drawer_open
+                    && let Some((_, tab)) = app.drawer_tab_rects.iter().find(|(r, _)| {
+                        mouse.row >= r.y
+                            && mouse.row < r.bottom()
+                            && mouse.column >= r.x
+                            && mouse.column < r.right()
+                    })
+                {
+                    app.drawer_tab = *tab;
+                    app.drawer_scroll = 0;
+                    return Action::Nothing;
+                }
+                // Column separators take priority (they live inside the table).
+                let g = &app.table_geom;
+                if mouse.row >= g.inner.y
+                    && mouse.row < g.inner.bottom()
+                    && let Some(b) = g.borders.iter().find(|b| {
+                        // ±1 tolerance: the separator gap is only one cell wide.
+                        mouse.column >= b.x.saturating_sub(1)
+                            && mouse.column <= b.x.saturating_add(1)
+                    })
+                {
+                    app.col_drag = Some(ColDrag {
+                        key: b.key.clone(),
+                        anchor: mouse.column,
+                        base: b.width,
+                    });
+                    return Action::Nothing;
+                }
+                app.resizing = hit_border(app, mouse.column, mouse.row);
+            }
+            return Action::Nothing;
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(d) = app.col_drag.clone() {
+                let w = (i32::from(d.base) + i32::from(mouse.column) - i32::from(d.anchor))
+                    .clamp(4, 120);
+                app.col_overrides.insert(d.key, w as u16);
+                return Action::Nothing;
+            }
+            if let Some(drag) = app.resizing {
+                apply_drag(app, drag, mouse.column, mouse.row);
+            }
+            return Action::Nothing;
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.resizing = None;
+            app.col_drag = None;
+            return Action::Nothing;
+        }
+        _ => {}
+    }
     let delta = match mouse.kind {
         MouseEventKind::ScrollUp => -3,
         MouseEventKind::ScrollDown => 3,
         _ => return Action::Nothing,
     };
+    if let Some(s) = &mut app.logs {
+        if delta < 0 {
+            s.follow = false;
+        }
+        s.scroll = (s.scroll as i32 + delta).max(0) as u16;
+        return Action::Nothing;
+    }
+    if let Some(d) = &mut app.detail {
+        d.scroll = (d.scroll as i32 + delta).max(0) as u16;
+        return Action::Nothing;
+    }
+    if app.welcome {
+        app.welcome_nav(delta);
+        return Action::Nothing;
+    }
     if matches!(app.modal, Modal::Explain(_)) {
         app.explain_scroll(delta);
         return Action::Nothing;
     }
     if !matches!(app.modal, Modal::None) {
+        return Action::Nothing;
+    }
+    if app.inspector.is_some() && app.focus == Focus::Inspector {
+        nav(app, delta);
         return Action::Nothing;
     }
     if app.drawer_open {
@@ -37,6 +121,78 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
     }
     nav(app, delta);
     Action::Nothing
+}
+
+/// Welcome page keys: menu navigation, discovery, picker, view shortcuts.
+fn handle_welcome_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Char(':') => {
+            app.input_mode = InputMode::Command;
+            app.input.reset();
+            app.refresh_suggestions();
+        }
+        KeyCode::Char('P') => return app.open_scope_picker(),
+        KeyCode::Char('?') => app.help_open = true,
+        KeyCode::Char('q') => app.should_quit = true,
+        KeyCode::Char(c @ '1'..='5') => {
+            let view = match c {
+                '1' => ViewKind::Run,
+                '2' => ViewKind::Sql,
+                '3' => ViewKind::Redis,
+                '4' => ViewKind::AlloyDb,
+                _ => ViewKind::Cai,
+            };
+            return Action::SwitchView(view);
+        }
+        KeyCode::Char('j') | KeyCode::Down => app.welcome_nav(1),
+        KeyCode::Char('k') | KeyCode::Up => app.welcome_nav(-1),
+        KeyCode::Char('g') => app.welcome_sel = 0,
+        KeyCode::Char('G') => {
+            app.welcome_sel = app.welcome_items().len().saturating_sub(1);
+        }
+        KeyCode::Enter => return app.welcome_activate(),
+        _ => {}
+    }
+    Action::Nothing
+}
+
+/// Hit-test the shared pane borders (tree|table vertical, table|bottom
+/// horizontal). Accepts either side of the doubled border line.
+fn hit_border(app: &App, col: u16, row: u16) -> Option<ResizeDrag> {
+    let l = &app.pane_layout;
+    if let Some(x) = l.tree_border_x
+        && (col == x || col == x.saturating_add(1))
+        && row >= l.content.y
+        && row < l.content.bottom()
+    {
+        return Some(ResizeDrag::Tree);
+    }
+    if let Some(y) = l.bottom_border_y
+        && (row == y || row == y.saturating_sub(1))
+        && col >= l.right.x
+        && col < l.right.right()
+    {
+        return Some(ResizeDrag::Bottom);
+    }
+    None
+}
+
+/// Convert the drag position into a clamped pane share (session-only, like
+/// sofka/lazygit: config defaults are not written back).
+fn apply_drag(app: &mut App, drag: ResizeDrag, col: u16, row: u16) {
+    let l = app.pane_layout;
+    match drag {
+        ResizeDrag::Tree => {
+            let pct = (u32::from(col.saturating_sub(l.content.x)) + 1) * 100
+                / u32::from(l.content.width.max(1));
+            app.tree_percent = (pct as u16).clamp(15, 60);
+        }
+        ResizeDrag::Bottom => {
+            let pct = u32::from(l.right.bottom().saturating_sub(row)) * 100
+                / u32::from(l.right.height.max(1));
+            app.bottom_percent = (pct as u16).clamp(15, 70);
+        }
+    }
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
@@ -58,6 +214,18 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     }
     if matches!(app.modal, Modal::Agent(_)) {
         return handle_agent_key(app, key);
+    }
+    if matches!(app.modal, Modal::ScopePicker(_)) {
+        return handle_scope_picker_key(app, key);
+    }
+    if matches!(app.modal, Modal::ColumnPicker(_)) {
+        return handle_column_picker_key(app, key);
+    }
+    if app.logs.is_some() {
+        return handle_logs_key(app, key);
+    }
+    if app.detail.is_some() {
+        return handle_detail_key(app, key);
     }
     // Action modals capture keys first (form input / diff confirmation).
     match &mut app.modal {
@@ -106,6 +274,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         Modal::Xray(_) => {}
         Modal::Gcs(_) => {}
         Modal::Agent(_) => {}
+        Modal::ScopePicker(_) => {}
+        Modal::ColumnPicker(_) => {}
         Modal::None => {}
     }
 
@@ -170,8 +340,33 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         return Action::Nothing;
     }
 
+    // Welcome page: lazy startup, dedicated key set (no resource keys yet).
+    if app.welcome {
+        return handle_welcome_key(app, key);
+    }
+
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
+        // Pane resizing (Alt+arrows): discrete nudges, clamped in App.
+        KeyCode::Left if alt => app.nudge_tree_percent(-5),
+        KeyCode::Right if alt => app.nudge_tree_percent(5),
+        KeyCode::Up if alt => app.nudge_bottom_percent(5),
+        KeyCode::Down if alt => app.nudge_bottom_percent(-5),
+        // Screen zoom modes (lazygit-style): + next, _ previous, F full toggle.
+        KeyCode::Char('+') => app.cycle_screen_mode(true),
+        KeyCode::Char('_') => app.cycle_screen_mode(false),
+        KeyCode::Char('F') => {
+            if matches!(app.modal, Modal::Diff { .. }) {
+                app.modal_fullscreen = !app.modal_fullscreen;
+            } else {
+                app.screen_mode = if app.screen_mode == ScreenMode::Full {
+                    ScreenMode::Normal
+                } else {
+                    ScreenMode::Full
+                };
+            }
+        }
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char(':') => {
             app.input_mode = InputMode::Command;
@@ -191,6 +386,18 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 return Action::PrevView;
             }
         }
+        KeyCode::Char('P') => return app.open_scope_picker(),
+        KeyCode::Tab => {
+            if !app.tree_visible {
+                app.tree_visible = true;
+                app.focus = Focus::Tree;
+            } else {
+                app.focus = match app.focus {
+                    Focus::Tree => Focus::Table,
+                    Focus::Table | Focus::Inspector => Focus::Tree,
+                };
+            }
+        }
         KeyCode::Char('t') => {
             app.tree_visible = !app.tree_visible;
             app.focus = if app.tree_visible {
@@ -203,11 +410,27 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             app.drawer_open = !app.drawer_open;
             app.drawer_scroll = 0;
         }
+        KeyCode::Char(']') if app.drawer_open => {
+            app.drawer_tab = app.drawer_tab.next();
+            app.drawer_scroll = 0;
+        }
+        KeyCode::Char('[') if app.drawer_open => {
+            app.drawer_tab = app.drawer_tab.prev();
+            app.drawer_scroll = 0;
+        }
         KeyCode::Char('m') => app.cycle_mode(),
         KeyCode::Char('R') => return reload(app),
         KeyCode::Char('r') if ctrl => return reload(app),
         // Maintenance actions (sql/redis/alloydb views; guarded in App).
-        KeyCode::Char('w') => app.open_action(FormKind::Window),
+        KeyCode::Char('w') => {
+            // Wrap toggle while reading documents; maintenance window otherwise.
+            if app.focus == Focus::Inspector || app.drawer_open {
+                app.detail_wrap = !app.detail_wrap;
+                app.status = format!("wrap: {}", if app.detail_wrap { "on" } else { "off" });
+            } else {
+                app.open_action(FormKind::Window);
+            }
+        }
         KeyCode::Char('u') => {
             if app.view.service().is_some() {
                 app.open_diff(MaMutation::ApplyLatest);
@@ -224,18 +447,35 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('I') => return app.open_investigate(),
         KeyCode::Char('X') => return app.open_explain(),
         KeyCode::Char('x') => return app.open_xray(),
-        KeyCode::Char('1') => return Action::SwitchView(ViewKind::Cai),
-        KeyCode::Char('2') => return Action::SwitchView(ViewKind::Run),
-        KeyCode::Char('3') => return Action::SwitchView(ViewKind::Sql),
-        KeyCode::Char('4') => return Action::SwitchView(ViewKind::Redis),
-        KeyCode::Char('5') => return Action::SwitchView(ViewKind::AlloyDb),
+        KeyCode::Char('C') => app.open_column_picker(),
+        KeyCode::Char('1') => return Action::SwitchView(ViewKind::Run),
+        KeyCode::Char('2') => return Action::SwitchView(ViewKind::Sql),
+        KeyCode::Char('3') => return Action::SwitchView(ViewKind::Redis),
+        KeyCode::Char('4') => return Action::SwitchView(ViewKind::AlloyDb),
+        KeyCode::Char('5') => return Action::SwitchView(ViewKind::Cai),
         KeyCode::Char('j') | KeyCode::Down => nav(app, 1),
         KeyCode::Char('k') | KeyCode::Up => nav(app, -1),
-        KeyCode::Left if app.focus == Focus::Tree => {
+        KeyCode::Left | KeyCode::Char('h') if app.focus == Focus::Tree => {
             app.tree_state.key_left();
         }
-        KeyCode::Right if app.focus == Focus::Tree => {
+        KeyCode::Right | KeyCode::Char('l') if app.focus == Focus::Tree => {
             app.tree_state.key_right();
+        }
+        KeyCode::Left | KeyCode::Char('h') if app.focus == Focus::Table => {
+            app.col_scroll = app.col_scroll.saturating_sub(1);
+        }
+        KeyCode::Right if app.focus == Focus::Table => {
+            app.col_scroll = app.col_scroll.saturating_add(1);
+        }
+        KeyCode::Char('l') if app.focus == Focus::Table => return app.open_logs(),
+        KeyCode::Char(' ') if app.focus == Focus::Tree => {
+            app.tree_state.toggle_selected();
+        }
+        KeyCode::Backspace if app.focus == Focus::Tree => {
+            if let Some(prev) = app.scope_history.pop() {
+                return Action::PrevScope(prev);
+            }
+            app.status = "no previous scope".into();
         }
         KeyCode::Char('g') => nav_edge(app, true),
         KeyCode::Char('G') => nav_edge(app, false),
@@ -255,7 +495,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 app.focus = Focus::Table;
                 app.inspector = None;
             }
-            _ => {
+            Focus::Tree => {
+                app.focus = Focus::Table;
+            }
+            Focus::Table => {
                 app.selected.clear();
                 app.drawer_open = false;
             }
@@ -282,6 +525,368 @@ fn handle_explain_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('k') | KeyCode::Up => app.explain_scroll(-1),
         KeyCode::PageDown => app.explain_scroll(10),
         KeyCode::PageUp => app.explain_scroll(-10),
+        _ => {}
+    }
+    Action::Nothing
+}
+
+fn sync_detail_search(app: &mut App, jump: bool) {
+    let theme = app.theme;
+    if let Some(d) = &mut app.detail {
+        d.match_lines = crate::ui::detail::detail_match_lines(d, &theme);
+        if d.match_lines.is_empty() {
+            d.match_idx = 0;
+        } else {
+            if jump || d.match_idx >= d.match_lines.len() {
+                d.match_idx = 0;
+            }
+            if jump {
+                d.scroll = d.match_lines[d.match_idx].saturating_sub(2);
+            }
+        }
+    }
+}
+
+fn handle_detail_key(app: &mut App, key: KeyEvent) -> Action {
+    let searching = app.detail.as_ref().is_some_and(|d| d.searching);
+    if searching {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(d) = &mut app.detail {
+                    d.searching = false;
+                    d.search.clear();
+                    d.match_lines.clear();
+                    d.match_idx = 0;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(d) = &mut app.detail {
+                    d.searching = false;
+                }
+                sync_detail_search(app, true);
+            }
+            KeyCode::Backspace => {
+                if let Some(d) = &mut app.detail {
+                    d.search.pop();
+                }
+                sync_detail_search(app, true);
+            }
+            KeyCode::Char(c) => {
+                if let Some(d) = &mut app.detail {
+                    d.search.push(c);
+                }
+                sync_detail_search(app, true);
+            }
+            _ => {}
+        }
+        return Action::Nothing;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            let has_search = app.detail.as_ref().is_some_and(|d| !d.search.is_empty());
+            if has_search {
+                if let Some(d) = &mut app.detail {
+                    d.search.clear();
+                    d.match_lines.clear();
+                    d.match_idx = 0;
+                }
+            } else {
+                app.detail = None;
+                app.inspector = None;
+                app.focus = Focus::Table;
+            }
+        }
+        KeyCode::Char('q') => {
+            app.detail = None;
+            app.inspector = None;
+            app.focus = Focus::Table;
+        }
+        KeyCode::Char('/') => {
+            if let Some(d) = &mut app.detail {
+                d.searching = true;
+            }
+        }
+        KeyCode::Char('n') => {
+            if let Some(d) = &mut app.detail
+                && !d.match_lines.is_empty()
+            {
+                d.match_idx = (d.match_idx + 1) % d.match_lines.len();
+                d.scroll = d.match_lines[d.match_idx].saturating_sub(2);
+            }
+        }
+        KeyCode::Char('N') => {
+            if let Some(d) = &mut app.detail
+                && !d.match_lines.is_empty()
+            {
+                d.match_idx = if d.match_idx == 0 {
+                    d.match_lines.len() - 1
+                } else {
+                    d.match_idx - 1
+                };
+                d.scroll = d.match_lines[d.match_idx].saturating_sub(2);
+            }
+        }
+        KeyCode::Char('J') | KeyCode::Tab => {
+            if let Some(d) = &mut app.detail {
+                d.raw_json = !d.raw_json;
+                d.scroll = 0;
+            }
+            sync_detail_search(app, true);
+        }
+        KeyCode::Char('w') => {
+            app.detail_wrap = !app.detail_wrap;
+            app.status = format!("wrap: {}", if app.detail_wrap { "on" } else { "off" });
+        }
+        KeyCode::Char('l') => return app.open_logs(),
+        KeyCode::Char('M') => return app.open_monitor(),
+        KeyCode::Char('j') | KeyCode::Down => {
+            if let Some(d) = &mut app.detail {
+                d.scroll = d.scroll.saturating_add(1);
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if let Some(d) = &mut app.detail {
+                d.scroll = d.scroll.saturating_sub(1);
+            }
+        }
+        KeyCode::PageDown => {
+            if let Some(d) = &mut app.detail {
+                d.scroll = d.scroll.saturating_add(12);
+            }
+        }
+        KeyCode::PageUp => {
+            if let Some(d) = &mut app.detail {
+                d.scroll = d.scroll.saturating_sub(12);
+            }
+        }
+        KeyCode::Char('g') => {
+            if let Some(d) = &mut app.detail {
+                d.scroll = 0;
+            }
+        }
+        KeyCode::Char('G') => {
+            if let Some(d) = &mut app.detail {
+                d.scroll = u16::MAX / 2;
+            }
+        }
+        _ => {}
+    }
+    Action::Nothing
+}
+
+fn handle_logs_key(app: &mut App, key: KeyEvent) -> Action {
+    let filtering = app.logs.as_ref().is_some_and(|s| s.filtering);
+    if filtering {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(s) = &mut app.logs {
+                    s.filtering = false;
+                    s.filter.clear();
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(s) = &mut app.logs {
+                    s.filtering = false;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(s) = &mut app.logs {
+                    s.filter.pop();
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(s) = &mut app.logs {
+                    s.filter.push(c);
+                }
+            }
+            _ => {}
+        }
+        return Action::Nothing;
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.logs = None;
+        }
+        KeyCode::Char('/') => {
+            if let Some(s) = &mut app.logs {
+                s.filtering = true;
+            }
+        }
+        KeyCode::Char('f') | KeyCode::Char(' ') => {
+            if let Some(s) = &mut app.logs {
+                s.follow = !s.follow;
+                s.ticks = 0;
+            }
+        }
+        KeyCode::Char('w') => {
+            app.detail_wrap = !app.detail_wrap;
+            app.status = format!("wrap: {}", if app.detail_wrap { "on" } else { "off" });
+        }
+        KeyCode::Char('s') => {
+            if let Some(s) = &mut app.logs {
+                s.cycle_severity();
+                s.entries.clear();
+                s.last_ts = None;
+                s.loading = true;
+                s.ticks = 0;
+                return Action::LoadLogs {
+                    target: s.target.clone(),
+                    severity: s.severity.clone(),
+                    since: None,
+                    generation: s.generation,
+                };
+            }
+        }
+        KeyCode::Char('r') => {
+            if let Some(s) = &mut app.logs {
+                s.loading = true;
+                s.ticks = 0;
+                return Action::LoadLogs {
+                    target: s.target.clone(),
+                    severity: s.severity.clone(),
+                    since: s.last_ts.clone(),
+                    generation: s.generation,
+                };
+            }
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            if let Some(s) = &mut app.logs {
+                s.scroll = s.scroll.saturating_add(1);
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if let Some(s) = &mut app.logs {
+                s.follow = false;
+                s.scroll = s.scroll.saturating_sub(1);
+            }
+        }
+        KeyCode::PageDown => {
+            if let Some(s) = &mut app.logs {
+                s.scroll = s.scroll.saturating_add(15);
+            }
+        }
+        KeyCode::PageUp => {
+            if let Some(s) = &mut app.logs {
+                s.follow = false;
+                s.scroll = s.scroll.saturating_sub(15);
+            }
+        }
+        KeyCode::Char('g') => {
+            if let Some(s) = &mut app.logs {
+                s.follow = false;
+                s.scroll = 0;
+            }
+        }
+        KeyCode::Char('G') => {
+            if let Some(s) = &mut app.logs {
+                s.follow = true;
+            }
+        }
+        _ => {}
+    }
+    Action::Nothing
+}
+
+fn handle_column_picker_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.modal = Modal::None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Modal::ColumnPicker(s) = &mut app.modal {
+                s.move_cursor(-1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Modal::ColumnPicker(s) = &mut app.modal {
+                s.move_cursor(1);
+            }
+        }
+        KeyCode::Char(' ') => {
+            if let Modal::ColumnPicker(s) = &mut app.modal {
+                s.toggle();
+            }
+        }
+        KeyCode::Char('a') => {
+            if let Modal::ColumnPicker(s) = &mut app.modal {
+                s.select_all();
+            }
+        }
+        KeyCode::Char('r') => {
+            if let Modal::ColumnPicker(s) = &mut app.modal {
+                s.reset_defaults();
+            }
+        }
+        KeyCode::Enter => return app.apply_column_picker(),
+        _ => {}
+    }
+    Action::Nothing
+}
+
+fn handle_scope_picker_key(app: &mut App, key: KeyEvent) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => {
+            app.modal = Modal::None;
+        }
+        KeyCode::Up => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.move_selection(-1);
+            }
+        }
+        KeyCode::Down => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.move_selection(1);
+            }
+        }
+        KeyCode::Char('k') if ctrl => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.move_selection(-1);
+            }
+        }
+        KeyCode::Char('j') if ctrl => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.move_selection(1);
+            }
+        }
+        KeyCode::PageUp => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.move_selection(-10);
+            }
+        }
+        KeyCode::PageDown => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.move_selection(10);
+            }
+        }
+        KeyCode::Char(' ') => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.toggle_current();
+            }
+        }
+        KeyCode::Enter => {
+            let chosen = match &app.modal {
+                Modal::ScopePicker(s) => s.build_spec(),
+                _ => None,
+            };
+            if let Some(spec) = chosen {
+                app.modal = Modal::None;
+                return Action::Reload(spec);
+            }
+        }
+        KeyCode::Backspace => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.filter.pop();
+                s.clamp_selection();
+            }
+        }
+        KeyCode::Char(c) if !ctrl => {
+            if let Modal::ScopePicker(s) = &mut app.modal {
+                s.filter.push(c);
+                s.clamp_selection();
+            }
+        }
         _ => {}
     }
     Action::Nothing
@@ -584,7 +1189,10 @@ fn nav(app: &mut App, delta: i32) {
             app.table_state.select(Some(next));
         }
         Focus::Inspector => {
-            if delta > 0 {
+            if app.detail_wrap {
+                // Wrapped inspector scrolls by display rows (clamped at render).
+                app.inspector_vscroll = (app.inspector_vscroll as i32 + delta).max(0) as u16;
+            } else if delta > 0 {
                 for _ in 0..delta {
                     app.inspector_scroll.scroll_down();
                 }
@@ -612,7 +1220,11 @@ fn nav_edge(app: &mut App, top: bool) {
                 app.table_state.select(Some(if top { 0 } else { len - 1 }));
             }
         }
-        Focus::Inspector => {}
+        Focus::Inspector => {
+            if top && app.detail_wrap {
+                app.inspector_vscroll = 0;
+            }
+        }
     }
 }
 
@@ -687,6 +1299,9 @@ mod tests {
     }
     fn ctrl(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL))
+    }
+    fn alt(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::ALT))
     }
     fn press(app: &mut App, code: KeyCode) -> Action {
         handle(app, key(code))
@@ -807,23 +1422,23 @@ mod tests {
         let mut app = cai_app();
         assert!(matches!(
             press(&mut app, KeyCode::Char('1')),
-            Action::SwitchView(ViewKind::Cai)
-        ));
-        assert!(matches!(
-            press(&mut app, KeyCode::Char('2')),
             Action::SwitchView(ViewKind::Run)
         ));
         assert!(matches!(
-            press(&mut app, KeyCode::Char('3')),
+            press(&mut app, KeyCode::Char('2')),
             Action::SwitchView(ViewKind::Sql)
         ));
         assert!(matches!(
-            press(&mut app, KeyCode::Char('4')),
+            press(&mut app, KeyCode::Char('3')),
             Action::SwitchView(ViewKind::Redis)
         ));
         assert!(matches!(
-            press(&mut app, KeyCode::Char('5')),
+            press(&mut app, KeyCode::Char('4')),
             Action::SwitchView(ViewKind::AlloyDb)
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('5')),
+            Action::SwitchView(ViewKind::Cai)
         ));
     }
 
@@ -975,17 +1590,430 @@ mod tests {
         for c in "sc".chars() {
             press(&mut app, KeyCode::Char(c));
         }
-        assert_eq!(app.suggestions.len(), 1); // scope
+        assert_eq!(app.suggestions.len(), 2); // scope, scopes
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.input.value(), "scope ");
-        assert_eq!(app.suggestions.len(), 3); // scope kinds
+        assert_eq!(app.suggestions.len(), 4); // auto, org/, folder/, proj/
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.suggestion_sel, 1);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.suggestion_sel, 2);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.input.value(), "scope folder/");
         assert!(app.suggestions.is_empty()); // ids are free-form
         press(&mut app, KeyCode::Up);
         assert_eq!(app.suggestion_sel, 0);
+    }
+
+    #[test]
+    fn scope_picker_opens_filters_multiselects_and_applies() {
+        use kctl_core::scope::{HierarchyNode, NodeKind, ProjectNode, ScopeTree};
+        let mut app = cai_app();
+        let action = press(&mut app, KeyCode::Char('P'));
+        assert!(matches!(action, Action::LoadAccessibleScopes));
+        assert!(matches!(app.modal, Modal::ScopePicker(_)));
+
+        let generation = app.generation;
+        app.apply(crate::app::AppEvent::AccessibleScopesLoaded {
+            generation,
+            tree: Ok(ScopeTree {
+                roots: vec![HierarchyNode {
+                    kind: NodeKind::Folder,
+                    id: "100".into(),
+                    display_name: "Production".into(),
+                    children: vec![],
+                }],
+                projects: vec![
+                    ProjectNode {
+                        project_id: "pay-pro".into(),
+                        project_number: "1".into(),
+                        display_name: "Payments Pro".into(),
+                        parent: None,
+                        ancestry_path: vec!["Production".into()],
+                        ancestry_ids: vec!["100".into()],
+                        labels: Default::default(),
+                        inferred_mode: Some("pro".into()),
+                    },
+                    ProjectNode {
+                        project_id: "dev-alpha".into(),
+                        project_number: "2".into(),
+                        display_name: "Dev Alpha".into(),
+                        parent: None,
+                        ancestry_path: vec![],
+                        ancestry_ids: vec![],
+                        labels: Default::default(),
+                        inferred_mode: Some("alpha".into()),
+                    },
+                ],
+                cai_roots: vec![],
+                warnings: vec![],
+            }),
+        });
+
+        // Move down to folder/100, Space to check it, move down to proj/pay-pro, Space to check it.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::None));
+        match action {
+            Action::Reload(spec) => {
+                assert_eq!(spec.folders, vec!["100"]);
+                assert_eq!(spec.projects, vec!["pay-pro"]);
+            }
+            other => panic!("expected Action::Reload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tree_focus_tab_esc_vim_fold_and_backspace_history() {
+        let mut app = cai_app();
+        assert!(app.tree_visible);
+        assert_eq!(app.focus, Focus::Table);
+
+        // Tab focuses the visible tree without hiding it.
+        press(&mut app, KeyCode::Tab);
+        assert!(app.tree_visible);
+        assert_eq!(app.focus, Focus::Tree);
+
+        // Vim h/l and Space fold/unfold in tree without crashing or switching focus.
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.focus, Focus::Tree);
+
+        // Backspace pops scope_history; empty history sets status.
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.status, "no previous scope");
+        app.scope_history
+            .push(kctl_core::scope::ScopeSpec::accessible());
+        let action = press(&mut app, KeyCode::Backspace);
+        assert!(matches!(action, Action::PrevScope(s) if s.accessible));
+
+        // Esc returns focus to Table while keeping the tree visible.
+        press(&mut app, KeyCode::Esc);
+        assert!(app.tree_visible);
+        assert_eq!(app.focus, Focus::Table);
+
+        // Tab on a hidden tree opens and focuses it.
+        app.tree_visible = false;
+        press(&mut app, KeyCode::Tab);
+        assert!(app.tree_visible);
+        assert_eq!(app.focus, Focus::Tree);
+    }
+
+    #[test]
+    fn screen_modes_cycle_and_fullscreen_toggle() {
+        let mut app = cai_app();
+        assert_eq!(app.screen_mode, ScreenMode::Normal);
+        press(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.screen_mode, ScreenMode::Half);
+        press(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.screen_mode, ScreenMode::Full);
+        press(&mut app, KeyCode::Char('_'));
+        assert_eq!(app.screen_mode, ScreenMode::Half);
+        press(&mut app, KeyCode::Char('F'));
+        assert_eq!(app.screen_mode, ScreenMode::Full);
+        press(&mut app, KeyCode::Char('F'));
+        assert_eq!(app.screen_mode, ScreenMode::Normal);
+    }
+
+    #[test]
+    fn alt_arrows_nudge_pane_shares_with_clamps() {
+        let mut app = cai_app();
+        let base_tree = app.tree_percent;
+        handle(&mut app, alt(KeyCode::Right));
+        assert_eq!(app.tree_percent, base_tree + 5);
+        handle(&mut app, alt(KeyCode::Left));
+        assert_eq!(app.tree_percent, base_tree);
+        for _ in 0..20 {
+            handle(&mut app, alt(KeyCode::Left));
+        }
+        assert_eq!(app.tree_percent, 15);
+        for _ in 0..20 {
+            handle(&mut app, alt(KeyCode::Right));
+        }
+        assert_eq!(app.tree_percent, 60);
+        for _ in 0..20 {
+            handle(&mut app, alt(KeyCode::Down));
+        }
+        assert_eq!(app.bottom_percent, 15);
+        for _ in 0..20 {
+            handle(&mut app, alt(KeyCode::Up));
+        }
+        assert_eq!(app.bottom_percent, 70);
+    }
+
+    #[test]
+    fn w_toggles_wrap_only_while_reading_documents() {
+        let mut app = ma_app();
+        // Table focus, drawer closed: maintenance window form.
+        press(&mut app, KeyCode::Char('w'));
+        assert!(matches!(
+            app.modal,
+            Modal::Form {
+                kind: FormKind::Window,
+                ..
+            }
+        ));
+        app.modal = Modal::None;
+        // Drawer open: wrap toggle, no form.
+        app.drawer_open = true;
+        let before = app.detail_wrap;
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.detail_wrap, !before);
+        assert!(matches!(app.modal, Modal::None));
+        // Inspector focus: wrap toggle back.
+        app.drawer_open = false;
+        app.focus = Focus::Inspector;
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.detail_wrap, before);
+    }
+
+    #[test]
+    fn tree_auto_hide_preserves_preference_and_config_clamps() {
+        let mut app = cai_app();
+        app.tree_min_width = 100;
+        assert!(app.tree_shown(120));
+        assert!(!app.tree_shown(80));
+        assert!(app.tree_visible); // preference preserved while auto-hidden
+        app.tree_visible = false;
+        assert!(!app.tree_shown(120));
+        let ui = kctl_core::config::UiConfig {
+            tree_percent: 5,
+            bottom_percent: 99,
+            min_width: 60,
+            detail_wrap: false,
+        };
+        app.apply_ui_config(&ui);
+        assert_eq!(app.tree_percent, 15);
+        assert_eq!(app.bottom_percent, 70);
+        assert_eq!(app.tree_min_width, 60);
+        assert!(!app.detail_wrap);
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn welcome_page_navigates_and_activates_lazily() {
+        let mut app = cai_app();
+        app.welcome = true;
+        // j/k navigate the service launcher.
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.welcome_sel, 1);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.welcome_sel, 0);
+        // Enter on item 0 launches Cloud Run and exits welcome.
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(action, Action::SwitchView(ViewKind::Run)));
+        assert!(!app.welcome);
+        // Number keys launch directly (2 -> Cloud SQL, 5 -> CAI).
+        app.welcome = true;
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('2')),
+            Action::SwitchView(ViewKind::Sql)
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('5')),
+            Action::SwitchView(ViewKind::Cai)
+        ));
+        // P opens the scope picker over welcome (welcome stays).
+        press(&mut app, KeyCode::Char('P'));
+        assert!(matches!(app.modal, Modal::ScopePicker(_)));
+        assert!(app.welcome);
+    }
+
+    #[test]
+    fn column_picker_toggles_extras_and_persists() {
+        let mut app = ma_app();
+        press(&mut app, KeyCode::Char('C'));
+        assert!(matches!(app.modal, Modal::ColumnPicker(_)));
+        // Move to an extra column (beyond the 7 default SQL columns) and toggle it on.
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        press(&mut app, KeyCode::Char(' '));
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(action, Action::SaveLayouts(_)));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.active_columns().iter().any(|c| c.key == "db_version"));
+    }
+
+    #[test]
+    fn detail_page_structured_json_toggle_and_logs() {
+        let mut app = ma_app();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.detail.as_ref().is_some_and(|d| !d.raw_json));
+        // J toggles raw JSON view.
+        press(&mut app, KeyCode::Char('J'));
+        assert!(app.detail.as_ref().is_some_and(|d| d.raw_json));
+        // l jumps straight to full-screen stream logs.
+        let action = press(&mut app, KeyCode::Char('l'));
+        assert!(matches!(action, Action::LoadLogs { .. }));
+        assert!(app.logs.is_some());
+        // f pauses follow, s cycles severity and reloads.
+        press(&mut app, KeyCode::Char('f'));
+        assert!(!app.logs.as_ref().unwrap().follow);
+        let action = press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(
+            action,
+            Action::LoadLogs {
+                severity: Some(_),
+                ..
+            }
+        ));
+        // Esc closes logs back to detail; second Esc closes detail back to table.
+        press(&mut app, KeyCode::Esc);
+        assert!(app.logs.is_none());
+        assert!(app.detail.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.detail.is_none());
+        assert_eq!(app.focus, Focus::Table);
+    }
+
+    #[test]
+    fn mouse_drag_resizes_columns_with_clamps() {
+        use ratatui::layout::Rect;
+        let mut app = cai_app();
+        app.table_geom = crate::app::TableGeom {
+            inner: Rect::new(31, 2, 88, 28),
+            borders: vec![crate::app::ColBorder {
+                x: 50,
+                key: "project".into(),
+                width: 18,
+            }],
+        };
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 50, 3),
+        );
+        assert!(app.col_drag.is_some());
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 56, 3),
+        );
+        assert_eq!(app.col_overrides.get("project"), Some(&24));
+        // active_columns picks up the override as a fixed width.
+        let cols = app.active_columns();
+        let p = cols.iter().find(|c| c.key == "project").unwrap();
+        assert_eq!(p.width, crate::app::Width::Fixed(24));
+        // Clamp at the minimum.
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 0, 3),
+        );
+        assert_eq!(app.col_overrides.get("project"), Some(&4));
+        handle(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), 0, 3));
+        assert!(app.col_drag.is_none());
+        // ±1 tolerance around the separator gap.
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 51, 3),
+        );
+        assert!(app.col_drag.is_some());
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), 51, 3),
+        );
+        // :layout reset-cols clears all width overrides.
+        app.execute_command(crate::app::Command::Layout("reset-cols".into()));
+        assert!(app.col_overrides.is_empty());
+    }
+
+    #[test]
+    fn mouse_drag_resizes_panes_with_clamps() {
+        use ratatui::layout::Rect;
+        let mut app = cai_app();
+        app.pane_layout = crate::app::PaneLayout {
+            content: Rect::new(0, 1, 120, 30),
+            tree_border_x: Some(29),
+            right: Rect::new(30, 1, 90, 30),
+            bottom_border_y: Some(20),
+        };
+        // Grab the tree border (either side) and drag right.
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 29, 5),
+        );
+        assert_eq!(app.resizing, Some(ResizeDrag::Tree));
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 40, 5),
+        );
+        assert_eq!(app.tree_percent, 34); // (40+1)*100/120
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), 40, 5),
+        );
+        assert_eq!(app.resizing, None);
+        // Clamp at the extremes.
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 30, 5),
+        );
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 200, 5),
+        );
+        assert_eq!(app.tree_percent, 60);
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 0, 5),
+        );
+        assert_eq!(app.tree_percent, 15);
+        handle(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), 0, 5));
+        // Bottom border drag.
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 50, 20),
+        );
+        assert_eq!(app.resizing, Some(ResizeDrag::Bottom));
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 50, 25),
+        );
+        assert_eq!(app.bottom_percent, 20); // (31-25)*100/30
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), 50, 25),
+        );
+        // Miss: clicking inside a pane does not start a drag.
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 60, 10),
+        );
+        assert_eq!(app.resizing, None);
+        // No border grabs while help/modal overlays are open.
+        app.help_open = true;
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 29, 5),
+        );
+        assert_eq!(app.resizing, None);
+    }
+
+    #[test]
+    fn wrapped_inspector_scrolls_by_display_rows() {
+        let mut app = cai_app();
+        app.inspector = Some(json!({"k": "v"}));
+        app.focus = Focus::Inspector;
+        app.detail_wrap = true;
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.inspector_vscroll, 1);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.inspector_vscroll, 0);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.inspector_vscroll, 0); // never negative
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.inspector_vscroll, 0); // g jumps to top
     }
 
     #[test]

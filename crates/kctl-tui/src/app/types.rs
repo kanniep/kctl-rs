@@ -1,16 +1,196 @@
 //! Core TUI state types: rows, views, events, actions, and modal state.
 
 use super::*;
+use ratatui::layout::Rect;
 
-/// Resource views. CAI + maintenance live in M2; Cloud Run lands in M3.
+/// Which pane border is being dragged with the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeDrag {
+    Tree,
+    Bottom,
+}
+
+/// Last rendered pane geometry (written by ui::render) for mouse hit-testing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PaneLayout {
+    pub content: Rect,
+    pub tree_border_x: Option<u16>,
+    pub right: Rect,
+    pub bottom_border_y: Option<u16>,
+}
+
+/// One draggable table column separator (published by the table renderer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColBorder {
+    /// Absolute x of the separator gap column.
+    pub x: u16,
+    /// Column whose width the separator resizes (the column to its left).
+    pub key: String,
+    /// Rendered width of that column at publish time.
+    pub width: u16,
+}
+
+/// Last rendered table geometry for column drag hit-testing.
+#[derive(Debug, Clone, Default)]
+pub struct TableGeom {
+    pub inner: Rect,
+    pub borders: Vec<ColBorder>,
+}
+
+/// Full-screen resource detail page (`Enter` on a table row).
+#[derive(Debug, Clone)]
+pub struct DetailState {
+    pub title: String,
+    pub row: Row,
+    /// `false` = structured human-readable sections, `true` = raw JSON.
+    pub raw_json: bool,
+    pub scroll: u16,
+    /// Active case-insensitive search query (`/` in detail view).
+    pub search: String,
+    /// `true` while typing into the `/` search bar.
+    pub searching: bool,
+    /// Active match index cycled by `n` / `N`.
+    pub match_idx: usize,
+    /// Line indices (0-based) matching `search`.
+    pub match_lines: Vec<u16>,
+    /// Cached rendered lines to avoid cloning/redacting/pretty-printing on every frame.
+    pub cached_lines: Vec<ratatui::text::Line<'static>>,
+    /// Cache key `(raw_json, search, active_match_line)` for `cached_lines`.
+    pub cache_key: Option<(bool, String, Option<u16>)>,
+}
+
+/// In-memory cached rows for a previously loaded `ViewKind` under the current scope.
+#[derive(Debug, Clone)]
+pub struct CachedView {
+    pub rows: Vec<Row>,
+    pub loaded_at: std::time::Instant,
+}
+
+/// Full-screen Cloud Logging live stream viewer (`l` on a resource).
+#[derive(Debug, Clone)]
+pub struct LogsState {
+    pub target: kctl_resources::observability::ObsTarget,
+    pub title: String,
+    pub generation: u64,
+    pub entries: Vec<kctl_gcp::logging::LogEntry>,
+    pub severity: Option<String>,
+    pub filter: String,
+    pub filtering: bool,
+    pub follow: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub scroll: u16,
+    pub last_ts: Option<String>,
+    pub ticks: u16,
+}
+
+impl LogsState {
+    pub fn new(
+        target: kctl_resources::observability::ObsTarget,
+        title: String,
+        generation: u64,
+    ) -> Self {
+        Self {
+            target,
+            title,
+            generation,
+            entries: Vec::new(),
+            severity: None,
+            filter: String::new(),
+            filtering: false,
+            follow: true,
+            loading: true,
+            error: None,
+            scroll: 0,
+            last_ts: None,
+            ticks: 0,
+        }
+    }
+
+    pub fn cycle_severity(&mut self) {
+        self.severity = match self.severity.as_deref() {
+            None => Some("INFO".into()),
+            Some("INFO") => Some("WARNING".into()),
+            Some("WARNING") => Some("ERROR".into()),
+            _ => None,
+        };
+    }
+}
+
+/// An in-flight column resize drag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColDrag {
+    pub key: String,
+    /// Mouse column where the drag started.
+    pub anchor: u16,
+    /// Column width when the drag started.
+    pub base: u16,
+}
+
+/// What activating a welcome-page entry does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WelcomeAction {
+    /// Open a resource service view (auto-discovering accessible scopes).
+    Service(ViewKind),
+}
+
+/// One navigable entry on the service-launcher welcome page.
+#[derive(Debug, Clone)]
+pub struct WelcomeItem {
+    pub shortcut: char,
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub action: WelcomeAction,
+}
+
+/// Active tab in the bottom Operations / API / Log drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawerTab {
+    #[default]
+    All,
+    Ops,
+    Api,
+    Log,
+}
+
+impl DrawerTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Ops => "Operations",
+            Self::Api => "API Calls",
+            Self::Log => "Log",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Ops,
+            Self::Ops => Self::Api,
+            Self::Api => Self::Log,
+            Self::Log => Self::All,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Log,
+            Self::Ops => Self::All,
+            Self::Api => Self::Ops,
+            Self::Log => Self::Api,
+        }
+    }
+}
+
+/// Resource views. Cloud Run is the primary default; CAI is secondary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ViewKind {
     #[default]
-    Cai,
     Run,
     Sql,
     Redis,
     AlloyDb,
+    Cai,
 }
 
 impl ViewKind {
@@ -61,6 +241,47 @@ pub enum Focus {
     Tree,
     Table,
     Inspector,
+}
+
+/// Screen zoom mode (k9s/sofka/lazygit pattern: discrete modes, not drag resize).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    /// Config-driven pane shares ([defaults.ui]).
+    #[default]
+    Normal,
+    /// Focused pane enlarged (tree 50% width; bottom 60% when focused, 20% otherwise).
+    Half,
+    /// Focused pane fills the content area; status/hints chrome hidden.
+    Full,
+}
+
+impl ScreenMode {
+    /// Next mode in the `+` cycle.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Half,
+            Self::Half => Self::Full,
+            Self::Full => Self::Normal,
+        }
+    }
+
+    /// Previous mode in the `_` cycle.
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Normal => Self::Full,
+            Self::Half => Self::Normal,
+            Self::Full => Self::Half,
+        }
+    }
+
+    /// Status label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Half => "half",
+            Self::Full => "full",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +515,17 @@ pub enum AppEvent {
         generation: u64,
         result: Result<String, String>,
     },
+    AccessibleScopesLoaded {
+        generation: u64,
+        tree: Result<ScopeTree, String>,
+    },
+    LogsLoaded {
+        generation: u64,
+        append: bool,
+        entries: Vec<kctl_gcp::logging::LogEntry>,
+        poll_ts: String,
+        error: Option<String>,
+    },
 }
 
 /// Parsed :command palette input.
@@ -313,6 +545,10 @@ pub enum Command {
     Gcs,
     /// Open the tool-calling agent modal (`:agent`).
     Agent,
+    /// Open the interactive accessible-scope picker modal (`:scopes` / `:scope`).
+    ScopePicker,
+    /// Open the interactive column selector modal (`:cols` / `:columns`).
+    Columns,
 }
 
 /// Side effects the event loop must perform after a key/command.
@@ -320,6 +556,8 @@ pub enum Command {
 pub enum Action {
     Nothing,
     Reload(ScopeSpec),
+    /// Step back to a previous scope from `scope_history` without re-pushing.
+    PrevScope(ScopeSpec),
     SwitchView(ViewKind),
     PrevView,
     LoadProfile(String),
@@ -369,6 +607,15 @@ pub enum Action {
     DownloadGcs {
         bucket: String,
         object: String,
+    },
+    /// Load accessible folders and projects for the scope picker modal.
+    LoadAccessibleScopes,
+    /// Fetch or poll Cloud Logging entries for the full-screen stream logs page.
+    LoadLogs {
+        target: kctl_resources::observability::ObsTarget,
+        severity: Option<String>,
+        since: Option<String>,
+        generation: u64,
     },
 }
 
@@ -463,6 +710,181 @@ pub enum Modal {
     Xray(Box<XrayState>),
     Gcs(Box<GcsState>),
     Agent(Box<AgentState>),
+    ScopePicker(Box<ScopePickerState>),
+    /// Interactive column selector for the active view (`C` / `:cols`).
+    ColumnPicker(ColumnPickerState),
+}
+
+/// State for the interactive column-selector modal (`C` / `:cols`).
+#[derive(Debug, Clone)]
+pub struct ColumnPickerState {
+    pub view: ViewKind,
+    /// Ordered catalog entries: (key, title, enabled, is_default).
+    pub items: Vec<(String, String, bool, bool)>,
+    pub cursor: usize,
+}
+
+impl ColumnPickerState {
+    pub fn move_cursor(&mut self, delta: i32) {
+        if self.items.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let max = self.items.len().saturating_sub(1) as i64;
+        self.cursor = (self.cursor as i64 + i64::from(delta)).clamp(0, max) as usize;
+    }
+
+    pub fn toggle(&mut self) {
+        if let Some(it) = self.items.get_mut(self.cursor) {
+            it.2 = !it.2;
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        for it in &mut self.items {
+            it.2 = true;
+        }
+    }
+
+    pub fn reset_defaults(&mut self) {
+        for it in &mut self.items {
+            it.2 = it.3;
+        }
+    }
+
+    pub fn selected_keys(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|(_, _, on, _)| *on)
+            .map(|(k, _, _, _)| k.clone())
+            .collect()
+    }
+}
+
+/// Kind of entry in the interactive accessible-scope picker modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopePickerKind {
+    AllAccessible,
+    Folder,
+    Project,
+}
+
+/// One selectable row in the accessible-scope picker modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopePickerEntry {
+    pub kind: ScopePickerKind,
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+/// Interactive accessible-scope picker modal state (`P` / `:scopes` / `:scope`).
+#[derive(Debug, Clone, Default)]
+pub struct ScopePickerState {
+    pub generation: u64,
+    pub loading: bool,
+    pub filter: String,
+    pub entries: Vec<ScopePickerEntry>,
+    pub selected: usize,
+    pub checked: HashSet<usize>,
+    pub note: Option<String>,
+}
+
+impl ScopePickerState {
+    /// Indices into `entries` matching the current filter text.
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.filter.trim().to_lowercase();
+        if q.is_empty() {
+            return (0..self.entries.len()).collect();
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.label.to_lowercase().contains(&q)
+                    || e.id.to_lowercase().contains(&q)
+                    || e.detail.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.selected = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let next = (self.selected as i32 + delta).clamp(0, len as i32 - 1);
+        self.selected = next as usize;
+    }
+
+    /// Toggle multi-select on the focused folder/project entry (Space).
+    pub fn toggle_current(&mut self) {
+        let vis = self.filtered_indices();
+        let Some(&idx) = vis.get(self.selected) else {
+            return;
+        };
+        if self.entries[idx].kind == ScopePickerKind::AllAccessible {
+            return;
+        }
+        if !self.checked.remove(&idx) {
+            self.checked.insert(idx);
+        }
+    }
+
+    /// Build a ScopeSpec from multi-selected entries, or the focused entry.
+    pub fn build_spec(&self) -> Option<ScopeSpec> {
+        if !self.checked.is_empty() {
+            let mut folders = Vec::new();
+            let mut projects = Vec::new();
+            let mut indices: Vec<usize> = self.checked.iter().copied().collect();
+            indices.sort_unstable();
+            for idx in indices {
+                let Some(entry) = self.entries.get(idx) else {
+                    continue;
+                };
+                match entry.kind {
+                    ScopePickerKind::Folder => folders.push(entry.id.clone()),
+                    ScopePickerKind::Project => projects.push(entry.id.clone()),
+                    ScopePickerKind::AllAccessible => {}
+                }
+            }
+            if !folders.is_empty() || !projects.is_empty() {
+                return Some(ScopeSpec {
+                    folders,
+                    projects,
+                    recursive: true,
+                    ..Default::default()
+                });
+            }
+        }
+        let vis = self.filtered_indices();
+        let &idx = vis.get(self.selected)?;
+        let entry = self.entries.get(idx)?;
+        match entry.kind {
+            ScopePickerKind::AllAccessible => Some(ScopeSpec::accessible()),
+            ScopePickerKind::Folder => Some(ScopeSpec {
+                folders: vec![entry.id.clone()],
+                recursive: true,
+                ..Default::default()
+            }),
+            ScopePickerKind::Project => Some(ScopeSpec {
+                projects: vec![entry.id.clone()],
+                recursive: true,
+                ..Default::default()
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

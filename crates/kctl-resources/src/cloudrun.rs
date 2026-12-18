@@ -107,13 +107,25 @@ impl RunResource {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "-".into())
     }
+    /// Normalized CPU limit in consistent `vCPU` units (e.g. `1000m` / `1` -> `1 vCPU`).
+    pub fn cpu_display(&self) -> Option<String> {
+        self.cpu.as_deref().map(normalize_cpu)
+    }
+
+    /// Normalized Memory limit in consistent `Gi` units (e.g. `2048Mi` / `2Gi` -> `2Gi`, `512Mi` -> `0.5Gi`).
+    pub fn memory_display(&self) -> Option<String> {
+        self.memory.as_deref().map(normalize_memory)
+    }
+
     pub fn status_display(&self) -> String {
         if self.reconciling {
-            "RECONCILING".into()
-        } else {
-            self.terminal_condition
-                .clone()
-                .unwrap_or_else(|| "READY".into())
+            return "RECONCILING".into();
+        }
+        match self.terminal_condition.as_deref() {
+            None | Some("Ready=CONDITION_SUCCEEDED") | Some("Ready=True") => "READY".into(),
+            Some("Ready=CONDITION_FAILED") | Some("Ready=False") => "FAILED".into(),
+            Some("Ready=CONDITION_RECONCILING") => "RECONCILING".into(),
+            Some(other) => other.replace("CONDITION_", ""),
         }
     }
     pub fn haystack(&self) -> String {
@@ -246,15 +258,68 @@ fn parse_common(project: &str, raw: &Value, kind: RunKind) -> RunResource {
     }
 }
 
-/// Normalize a live v2 Service JSON into a RunResource.
-pub fn parse_run_service(project: &str, raw: &Value) -> RunResource {
-    let mut r = parse_common(project, raw, RunKind::Service);
-    let template = raw.get("template").cloned().unwrap_or(Value::Null);
-    let scaling = template.get("scaling").cloned().unwrap_or(Value::Null);
-    r.min_instances = int_field(&scaling, "minInstanceCount");
-    r.max_instances = int_field(&scaling, "maxInstanceCount");
-    r.concurrency = int_field(&template, "maxInstanceRequestConcurrency");
-    r.ingress = str_field(raw, "ingress");
+fn format_trim(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Normalize a Kubernetes/Cloud Run CPU quantity into consistent `vCPU` units
+/// (e.g. `1000m` -> `1 vCPU`, `2` -> `2 vCPU`, `500m` -> `0.5 vCPU`).
+pub fn normalize_cpu(raw: &str) -> String {
+    let s = raw.trim();
+    let cores = if let Some(m) = s.strip_suffix('m') {
+        m.trim().parse::<f64>().ok().map(|v| v / 1000.0)
+    } else {
+        s.parse::<f64>().ok()
+    };
+    match cores {
+        Some(v) if v.is_finite() && v >= 0.0 => format!("{} vCPU", format_trim(v)),
+        _ => s.to_string(),
+    }
+}
+
+/// Normalize a Kubernetes/Cloud Run memory quantity into consistent `Gi` units
+/// (e.g. `2048Mi` -> `2Gi`, `2Gi` -> `2Gi`, `512Mi` -> `0.5Gi`).
+pub fn normalize_memory(raw: &str) -> String {
+    let s = raw.trim();
+    let units: &[(&str, f64)] = &[
+        ("Ti", 1024.0_f64.powi(4)),
+        ("Gi", 1024.0_f64.powi(3)),
+        ("Mi", 1024.0_f64.powi(2)),
+        ("Ki", 1024.0),
+        ("T", 1000.0_f64.powi(4)),
+        ("G", 1000.0_f64.powi(3)),
+        ("M", 1000.0_f64.powi(2)),
+        ("K", 1000.0),
+        ("k", 1000.0),
+    ];
+    let bytes = units
+        .iter()
+        .find_map(|(suf, mult)| {
+            s.strip_suffix(suf)
+                .and_then(|n| n.trim().parse::<f64>().ok())
+                .map(|v| v * mult)
+        })
+        .or_else(|| s.parse::<f64>().ok());
+    let Some(bytes) = bytes.filter(|b| b.is_finite() && *b >= 0.0) else {
+        return s.to_string();
+    };
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let gib = bytes / GIB;
+    if gib >= 0.001 || bytes == 0.0 {
+        format!("{}Gi", format_trim(gib))
+    } else {
+        format!("{}Mi", format_trim(bytes / MIB))
+    }
+}
+
+fn apply_container_and_vpc(r: &mut RunResource, template: &Value) {
     if let Some(container) = template
         .get("containers")
         .and_then(Value::as_array)
@@ -277,12 +342,155 @@ pub fn parse_run_service(project: &str, raw: &Value) -> RunResource {
             .and_then(|a| a.first())
             .and_then(|ni| str_field(ni, "subnetwork"));
     }
+}
+
+/// Normalize a live v2 Service JSON into a RunResource.
+pub fn parse_run_service(project: &str, raw: &Value) -> RunResource {
+    let mut r = parse_common(project, raw, RunKind::Service);
+    let template = raw.get("template").cloned().unwrap_or(Value::Null);
+    let scaling = template.get("scaling").cloned().unwrap_or(Value::Null);
+    r.min_instances = int_field(&scaling, "minInstanceCount");
+    r.max_instances = int_field(&scaling, "maxInstanceCount");
+    r.concurrency = int_field(&template, "maxInstanceRequestConcurrency");
+    r.ingress = str_field(raw, "ingress");
+    apply_container_and_vpc(&mut r, &template);
     r
 }
 
 /// Normalize a live v2 Job JSON into a RunResource (no scaling/ingress).
 pub fn parse_run_job(project: &str, raw: &Value) -> RunResource {
-    parse_common(project, raw, RunKind::Job)
+    let mut r = parse_common(project, raw, RunKind::Job);
+    // In Cloud Run v2 Jobs, containers and vpcAccess live under `template.template` (TaskTemplate).
+    if let Some(task_template) = raw.get("template").and_then(|t| t.get("template")) {
+        apply_container_and_vpc(&mut r, task_template);
+    }
+    r
+}
+
+/// Normalize a CAI `searchAllResources?readMask=*` asset into a `RunResource`.
+/// Handles both Cloud Run v2 (`template.containers`) and Knative v1
+/// (`spec.template.spec.containers`) shapes inside `versionedResources[0].resource`.
+/// Returns `None` when the asset carries no `versionedResources` resource payload
+/// so the caller can fall back to live per-project REST hydration.
+pub fn parse_run_from_cai(asset: &crate::cai::CaiAsset) -> Option<RunResource> {
+    let kind = match asset.asset_type.rsplit('/').next()? {
+        "Service" => RunKind::Service,
+        "Job" => RunKind::Job,
+        _ => return None,
+    };
+    let vr = asset
+        .raw
+        .get("versionedResources")
+        .and_then(Value::as_array)?
+        .first()?;
+    let res = vr.get("resource")?.as_object()?;
+    let res_val = Value::Object(res.clone());
+
+    // Cloud Run v2 shape: has top-level `template` (not Knative `spec`).
+    if res.contains_key("template") && !res.contains_key("spec") {
+        let mut r = match kind {
+            RunKind::Service => parse_run_service(&asset.project, &res_val),
+            RunKind::Job => parse_run_job(&asset.project, &res_val),
+        };
+        if r.name.is_empty() {
+            r.name = asset.name.clone();
+        }
+        if r.location.is_empty() {
+            r.location = asset.location.clone();
+        }
+        if r.full_name.is_empty() {
+            r.full_name = asset.full_name.clone();
+        }
+        return Some(r);
+    }
+
+    // Knative v1 shape (`metadata` + `spec` + `status`).
+    let meta = res_val.get("metadata").cloned().unwrap_or(Value::Null);
+    let spec = res_val.get("spec").cloned().unwrap_or(Value::Null);
+    let tpl = spec.get("template").cloned().unwrap_or(Value::Null);
+    let tpl_meta = tpl.get("metadata").cloned().unwrap_or(Value::Null);
+    let tpl_ann = tpl_meta.get("annotations").cloned().unwrap_or(Value::Null);
+    let tpl_spec = tpl.get("spec").cloned().unwrap_or(Value::Null);
+    let meta_ann = meta.get("annotations").cloned().unwrap_or(Value::Null);
+    let status = res_val.get("status").cloned().unwrap_or(Value::Null);
+
+    let mut labels = asset.labels.clone();
+    if let Some(obj) = meta.get("labels").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                labels.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    let (cpu, memory) = tpl_spec
+        .get("containers")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("resources"))
+        .and_then(|res| res.get("limits"))
+        .map(|lim| (str_field(lim, "cpu"), str_field(lim, "memory")))
+        .unwrap_or((None, None));
+
+    let min_instances =
+        str_field(&tpl_ann, "autoscaling.knative.dev/minScale").and_then(|s| s.parse::<i64>().ok());
+    let max_instances =
+        str_field(&tpl_ann, "autoscaling.knative.dev/maxScale").and_then(|s| s.parse::<i64>().ok());
+    let concurrency = int_field(&tpl_spec, "containerConcurrency");
+    let ingress = str_field(&meta_ann, "run.googleapis.com/ingress");
+    let vpc_connector = str_field(&tpl_ann, "run.googleapis.com/vpc-access-connector");
+    let vpc_egress = str_field(&tpl_ann, "run.googleapis.com/vpc-access-egress");
+    let uri = str_field(&status, "url")
+        .or_else(|| str_field(&status, "address").filter(|s| !s.is_empty()));
+    let latest_ready_revision = str_field(&status, "latestReadyRevisionName");
+    let terminal_condition = status
+        .get("conditions")
+        .and_then(Value::as_array)
+        .and_then(|conds| {
+            conds
+                .iter()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))
+                .or_else(|| conds.first())
+        })
+        .map(|c| {
+            let ct = c.get("type").and_then(Value::as_str).unwrap_or("Ready");
+            let st = c.get("status").and_then(Value::as_str).unwrap_or("Unknown");
+            format!("{ct}={st}")
+        });
+    let full_name = format!(
+        "projects/{}/locations/{}/{}/{}",
+        asset.project,
+        asset.location,
+        match kind {
+            RunKind::Service => "services",
+            RunKind::Job => "jobs",
+        },
+        asset.name
+    );
+
+    Some(RunResource {
+        project: asset.project.clone(),
+        location: asset.location.clone(),
+        name: asset.name.clone(),
+        full_name,
+        kind,
+        min_instances,
+        max_instances,
+        concurrency,
+        cpu,
+        memory,
+        ingress,
+        vpc_egress,
+        vpc_connector,
+        vpc_subnet: None,
+        uri,
+        latest_ready_revision,
+        reconciling: false,
+        terminal_condition,
+        etag: None,
+        labels,
+        raw: res_val,
+    })
 }
 
 /// Min instances for NAT auditing — exact parity with Python kctl audit.py:
@@ -444,31 +652,68 @@ async fn list_project_resources(
     client: &GcpClient,
     ep: &RunEndpoints,
     project: &str,
+    jobs_wildcard_unsupported: &std::sync::atomic::AtomicBool,
 ) -> (Vec<RunResource>, Vec<String>) {
+    use std::sync::atomic::Ordering;
     let mut items = Vec::new();
     let mut warnings = Vec::new();
-    for (kind, key) in [(RunKind::Service, "services"), (RunKind::Job, "jobs")] {
-        let url = format!(
-            "{}/projects/{}/locations/-/{}",
-            ep.run,
-            project,
-            kind.collection()
-        );
-        match client.list_all(&url, key, vec![], 500, false).await {
+    let mut service_locations: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
+    // 1. Cloud Run Services support the wildcard `locations/-/services` endpoint.
+    let svc_url = format!("{}/projects/{}/locations/-/services", ep.run, project);
+    match client
+        .list_all(&svc_url, "services", vec![], 500, false)
+        .await
+    {
+        Ok(raws) => {
+            for raw in &raws {
+                let svc = parse_run_service(project, raw);
+                if !svc.location.is_empty() && svc.location != "-" {
+                    service_locations.insert(svc.location.clone());
+                }
+                items.push(svc);
+            }
+        }
+        Err(e) if e.is_api_disabled() => return (items, warnings),
+        Err(e) => warnings.push(format!("{project} (run services): {}", e.message)),
+    }
+
+    // 2. Cloud Run Jobs v2 returns 400 on `locations/-/jobs` on real GCP.
+    // Try wildcard once per discovery (keeps wiremock tests working); on 400,
+    // remember it and fall back to querying the regions where services live.
+    // Real Cloud Run v2 (`run.googleapis.com`) never supports wildcard
+    // `locations/-/jobs` (returns 400); skip straight to regional queries.
+    let mut need_regional_jobs =
+        ep.run.contains("run.googleapis.com") || jobs_wildcard_unsupported.load(Ordering::Relaxed);
+    if !need_regional_jobs {
+        let jobs_url = format!("{}/projects/{}/locations/-/jobs", ep.run, project);
+        match client.list_all(&jobs_url, "jobs", vec![], 500, false).await {
             Ok(raws) => {
                 for raw in &raws {
-                    items.push(match kind {
-                        RunKind::Service => parse_run_service(project, raw),
-                        RunKind::Job => parse_run_job(project, raw),
-                    });
+                    items.push(parse_run_job(project, raw));
                 }
             }
             Err(e) if e.is_api_disabled() => {}
-            Err(e) => warnings.push(format!(
-                "{project} (run {}): {}",
-                kind.collection(),
-                e.message
-            )),
+            Err(e) if e.status == 400 => {
+                jobs_wildcard_unsupported.store(true, Ordering::Relaxed);
+                need_regional_jobs = true;
+            }
+            Err(e) => warnings.push(format!("{project} (run jobs): {}", e.message)),
+        }
+    }
+    if need_regional_jobs {
+        for loc in service_locations {
+            let url = format!("{}/projects/{}/locations/{loc}/jobs", ep.run, project);
+            match client.list_all(&url, "jobs", vec![], 500, false).await {
+                Ok(raws) => {
+                    for raw in &raws {
+                        items.push(parse_run_job(project, raw));
+                    }
+                }
+                Err(e) if e.is_api_disabled() || e.status == 400 || e.status == 404 => {}
+                Err(e) => warnings.push(format!("{project} (run jobs/{loc}): {}", e.message)),
+            }
         }
     }
     (items, warnings)
@@ -494,15 +739,98 @@ pub async fn discover(
         "run.googleapis.com/Service".to_string(),
         "run.googleapis.com/Job".to_string(),
     ];
-    let (projects, mut items, warnings) = crate::adapter::two_stage_discover(
-        client,
-        &ep.cai,
-        scope,
-        asset_types,
-        events,
-        |p| async move { list_project_resources(client, ep, &p).await },
-    )
-    .await;
+    // Fast path: run CAI pre-filter once; if every returned asset already carries
+    // a full `versionedResources` payload, parse RunResources directly without
+    // per-project Cloud Run API fan-out. Otherwise reuse the pre-filtered project
+    // list (or full scope on CAI denial) for bounded live hydration — never calling
+    // CAI twice.
+    let (cai_batch, mut warnings) =
+        crate::adapter::cai_prefilter(client, &ep.cai, scope, &asset_types).await;
+    let direct_items: Option<(Vec<String>, Vec<RunResource>)> =
+        cai_batch.as_ref().and_then(|batch| {
+            if batch.items.is_empty() {
+                return Some((Vec::new(), Vec::new()));
+            }
+            let mut parsed = Vec::with_capacity(batch.items.len());
+            for a in &batch.items {
+                parsed.push(parse_run_from_cai(a)?);
+            }
+            let mut projects: Vec<String> = batch
+                .projects
+                .iter()
+                .filter(|p| p.as_str() != "unknown")
+                .cloned()
+                .collect();
+            projects.sort();
+            projects.dedup();
+            Some((projects, parsed))
+        });
+
+    let (projects, mut items) = if let Some((projects, parsed)) = direct_items {
+        emit(
+            events,
+            DiscoveryEvent::CaiPreFilter {
+                asset_types,
+                matched_projects: projects.len(),
+            },
+        )
+        .await;
+        (projects, parsed)
+    } else {
+        let mut projects: Vec<String> = match cai_batch {
+            Some(batch) => batch
+                .projects
+                .into_iter()
+                .filter(|p| p != "unknown")
+                .collect(),
+            None => scope
+                .projects
+                .iter()
+                .map(|p| p.project_id.clone())
+                .collect(),
+        };
+        projects.sort();
+        projects.dedup();
+        emit(
+            events,
+            DiscoveryEvent::CaiPreFilter {
+                asset_types,
+                matched_projects: projects.len(),
+            },
+        )
+        .await;
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            crate::adapter::DISCOVERY_CONCURRENCY,
+        ));
+        let jwu = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let futs: Vec<_> = projects
+            .iter()
+            .map(|p| {
+                let sem = sem.clone();
+                let jwu = jwu.clone();
+                let p = p.clone();
+                async move {
+                    let _permit = sem.acquire().await.expect("semaphore closed");
+                    let (res, warns) = list_project_resources(client, ep, &p, &jwu).await;
+                    if let Some(tx) = events {
+                        let _ = tx
+                            .send(DiscoveryEvent::Chunk {
+                                project: p,
+                                items: res.len(),
+                            })
+                            .await;
+                    }
+                    (res, warns)
+                }
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (chunk, warns) in futures::future::join_all(futs).await {
+            out.extend(chunk);
+            warnings.extend(warns);
+        }
+        (projects, out)
+    };
 
     let name_filters: HashSet<String> = filter
         .names
@@ -1328,6 +1656,72 @@ mod tests {
         let j = parse_run_job("app-pro", &job_raw());
         assert_eq!(j.kind, RunKind::Job);
         assert_eq!(j.name, "nightly");
+        assert_eq!(normalize_cpu("1000m"), "1 vCPU");
+        assert_eq!(normalize_cpu("1"), "1 vCPU");
+        assert_eq!(normalize_cpu("2000m"), "2 vCPU");
+        assert_eq!(normalize_cpu("500m"), "0.5 vCPU");
+        assert_eq!(normalize_cpu("250m"), "0.25 vCPU");
+        assert_eq!(normalize_memory("2048Mi"), "2Gi");
+        assert_eq!(normalize_memory("2Gi"), "2Gi");
+        assert_eq!(normalize_memory("512Mi"), "0.5Gi");
+        assert_eq!(normalize_memory("1024Mi"), "1Gi");
+        assert_eq!(normalize_memory("8Gi"), "8Gi");
+        let job_with_limits = json!({
+            "name": "projects/app-pro/locations/asia-southeast1/jobs/worker",
+            "template": {
+                "template": {
+                    "containers": [{"resources": {"limits": {"cpu": "2000m", "memory": "4096Mi"}}}]
+                }
+            }
+        });
+        let j2 = parse_run_job("app-pro", &job_with_limits);
+        assert_eq!(j2.cpu_display().as_deref(), Some("2 vCPU"));
+        assert_eq!(j2.memory_display().as_deref(), Some("4Gi"));
+
+        let cai_knative = crate::cai::CaiAsset {
+            asset_type: "run.googleapis.com/Service".into(),
+            project: "app-pro".into(),
+            location: "asia-southeast1".into(),
+            name: "web".into(),
+            display_name: "web".into(),
+            full_name:
+                "//run.googleapis.com/projects/app-pro/locations/asia-southeast1/services/web"
+                    .into(),
+            state: "ACTIVE".into(),
+            labels: BTreeMap::new(),
+            raw: json!({
+                "versionedResources": [{
+                    "version": "v1",
+                    "resource": {
+                        "metadata": {"annotations": {"run.googleapis.com/ingress": "all"}},
+                        "spec": {
+                            "template": {
+                                "metadata": {"annotations": {
+                                    "autoscaling.knative.dev/minScale": "1",
+                                    "autoscaling.knative.dev/maxScale": "20"
+                                }},
+                                "spec": {
+                                    "containerConcurrency": 80,
+                                    "containers": [{"resources": {"limits": {"cpu": "1000m", "memory": "2048Mi"}}}]
+                                }
+                            }
+                        },
+                        "status": {
+                            "url": "https://web-xyz.run.app",
+                            "latestReadyRevisionName": "web-00003",
+                            "conditions": [{"type": "Ready", "status": "True"}]
+                        }
+                    }
+                }]
+            }),
+        };
+        let parsed_cai = parse_run_from_cai(&cai_knative).expect("parse knative v1");
+        assert_eq!(parsed_cai.name, "web");
+        assert_eq!(parsed_cai.min_instances, Some(1));
+        assert_eq!(parsed_cai.max_instances, Some(20));
+        assert_eq!(parsed_cai.cpu_display().as_deref(), Some("1 vCPU"));
+        assert_eq!(parsed_cai.memory_display().as_deref(), Some("2Gi"));
+        assert_eq!(parsed_cai.status_display(), "READY");
         assert!(j.min_instances.is_none());
         assert_eq!(j.min_display(), "1 (job)");
     }

@@ -163,6 +163,48 @@ async fn quota_header_sent_when_configured() {
 }
 
 #[tokio::test]
+async fn quota_project_denied_disables_header_and_replays_once() {
+    let server = MockServer::start().await;
+    // First call with x-goog-user-project gets 403 USER_PROJECT_DENIED (typical for SAs).
+    Mock::given(method("GET"))
+        .and(path("/v3/projects:search"))
+        .and(header("x-goog-user-project", "ops-alpha"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": {
+                "code": 403,
+                "message": "Caller does not have required permission to use project ops-alpha.",
+                "status": "PERMISSION_DENIED"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Replay without x-goog-user-project succeeds, and subsequent calls omit the header.
+    Mock::given(method("GET"))
+        .and(path("/v3/projects:search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"projects": []})))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let c = client(Some("ops-alpha")).await;
+    let url = format!("{}/v3/projects:search", server.uri());
+    let first = c
+        .request(Method::GET, &url, RequestOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(first["projects"], json!([]));
+    assert!(c.quota_project().is_none());
+
+    // Second request goes straight through without hitting the 403 mock.
+    let second = c
+        .request(Method::GET, &url, RequestOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(second["projects"], json!([]));
+}
+
+#[tokio::test]
 async fn retries_429_honoring_retry_info() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

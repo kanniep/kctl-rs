@@ -16,7 +16,15 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
         "run" | "sql" | "redis" | "alloydb" => ViewKind::parse(head)
             .map(Command::View)
             .map_err(|e| e.to_string()),
-        "scope" => parse_scope_arg(rest).map(Command::Scope),
+        "scope" => {
+            if rest.is_empty() {
+                Ok(Command::ScopePicker)
+            } else {
+                parse_scope_arg(rest).map(Command::Scope)
+            }
+        }
+        "scopes" => Ok(Command::ScopePicker),
+        "cols" | "columns" => Ok(Command::Columns),
         "layout" => Ok(Command::Layout(rest.to_string())),
         "gcs" => Ok(Command::Gcs),
         "agent" => Ok(Command::Agent),
@@ -57,7 +65,9 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("sql", "Cloud SQL instances", false),
     ("redis", "Memorystore Redis", false),
     ("alloydb", "AlloyDB clusters", false),
-    ("scope", "org/<id> | folder/<id> | proj/<id>", true),
+    ("scope", "auto | org/<id> | folder/<id> | proj/<id>", true),
+    ("scopes", "pick accessible folders/projects", false),
+    ("cols", "pick visible columns for current view", false),
     ("profile", "profile <name>", true),
     ("bookmark", "save current scope as <name>", true),
     ("go", "jump to bookmark <name>", true),
@@ -76,6 +86,7 @@ const ALIASES: &[(&str, &str)] = &[
 
 /// Scope argument kinds: (prefix, hint).
 const SCOPE_KINDS: &[(&str, &str)] = &[
+    ("auto", "all accessible folders & projects"),
     ("org/", "organization id"),
     ("folder/", "folder id(s), comma-separated"),
     ("proj/", "project id(s), comma-separated"),
@@ -142,9 +153,12 @@ pub fn command_suggestions(input: &str) -> Vec<Suggestion> {
 }
 
 fn parse_scope_arg(rest: &str) -> Result<ScopeSpec, String> {
+    if rest.eq_ignore_ascii_case("auto") || rest.eq_ignore_ascii_case("accessible") {
+        return Ok(ScopeSpec::accessible());
+    }
     let (kind, ids) = rest
         .split_once('/')
-        .ok_or_else(|| "usage: scope org/<id> | folder/<id> | proj/<id>".to_string())?;
+        .ok_or_else(|| "usage: scope auto | org/<id> | folder/<id> | proj/<id>".to_string())?;
     let ids: Vec<String> = ids
         .split(',')
         .map(|s| s.trim().to_string())
@@ -321,11 +335,13 @@ mod suggestion_tests {
     #[test]
     fn empty_lists_all_commands() {
         let t = texts("");
-        assert_eq!(t.len(), 12);
+        assert_eq!(t.len(), 14);
+        assert!(t.iter().any(|x| x == "cols"));
         for c in ["cai", "run", "sql", "redis", "alloydb", "quit"] {
             assert!(t.iter().any(|x| x == c), "missing {c}");
         }
         assert!(t.iter().any(|x| x == "scope "));
+        assert!(t.iter().any(|x| x == "scopes"));
         assert!(t.iter().any(|x| x == "profile "));
         assert!(t.iter().any(|x| x == "bookmark "));
         assert!(t.iter().any(|x| x == "go "));
@@ -358,14 +374,14 @@ mod suggestion_tests {
 
     #[test]
     fn prefix_matches_head_and_aliases() {
-        assert_eq!(texts("sc"), vec!["scope "]);
+        assert_eq!(texts("sc"), vec!["scope ", "scopes"]);
         let s = texts("s");
         assert!(s.contains(&"sql".to_string()) && s.contains(&"scope ".to_string()));
         assert_eq!(texts("q"), vec!["quit"]);
         let r = texts("r");
         assert!(r.contains(&"run".to_string()) && r.contains(&"redis".to_string()));
         assert!(r.contains(&"cai".to_string())); // resources alias
-        assert_eq!(texts("SC"), vec!["scope "]); // case-insensitive
+        assert_eq!(texts("SC"), vec!["scope ", "scopes"]); // case-insensitive
         assert!(texts("zzz").is_empty());
     }
 
@@ -373,8 +389,9 @@ mod suggestion_tests {
     fn scope_argument_completion() {
         assert_eq!(
             texts("scope "),
-            vec!["scope org/", "scope folder/", "scope proj/"]
+            vec!["scope auto", "scope org/", "scope folder/", "scope proj/"]
         );
+        assert_eq!(texts("scope a"), vec!["scope auto"]);
         assert_eq!(texts("scope o"), vec!["scope org/"]);
         assert_eq!(texts("scope f"), vec!["scope folder/"]);
         assert_eq!(texts("scope p"), vec!["scope proj/"]);
@@ -391,6 +408,6 @@ mod suggestion_tests {
 
     #[test]
     fn leading_whitespace_ignored() {
-        assert_eq!(texts("  sc"), vec!["scope "]);
+        assert_eq!(texts("  sc"), vec!["scope ", "scopes"]);
     }
 }

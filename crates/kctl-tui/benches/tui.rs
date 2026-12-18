@@ -90,5 +90,25 @@ fn bench_filter_narrow(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_filter, bench_filter_narrow, bench_render);
+fn bench_detail_render(c: &mut Criterion) {
+    let mut app = app_with(10, "");
+    app.welcome = false;
+    app.open_inspector();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    // Prime the detail line cache once, then measure per-frame cached redraw/scroll.
+    term.draw(|f| kctl_tui::ui::render(f, &mut app)).unwrap();
+    c.bench_function("tui/render_detail_cached", |b| {
+        b.iter(|| {
+            term.draw(|f| kctl_tui::ui::render(f, &mut app)).unwrap();
+        });
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_filter,
+    bench_filter_narrow,
+    bench_render,
+    bench_detail_render
+);
 criterion_main!(benches);

@@ -74,12 +74,13 @@ Every resource command and the TUI accept the same composable scope specificatio
 
 | Flag / Source | Accepted Values | Meaning |
 |---|---|---|
+| `--accessible` | Flag (mutually exclusive with explicit scopes) | Auto-discover all folders & projects accessible to the caller via CRM v3 `:search` (no org access required) |
 | `--org <ORG_ID>` | `123456789012` or `organizations/123456789012` | Entire GCP organization hierarchy |
 | `--folder <ID[,ID...]>` | Repeatable / CSV (`100200`, `folders/100200`) | One or more folders (recursive by default; `--no-recursive` optional) |
 | `-p, --project <ID[,ID...]>` | Repeatable / CSV (`app-alpha,app-pro`) | Explicit project IDs |
 | `-f, --projects-file <PATH>` | Newline/comment `#` file of project IDs | Static fleet list |
 | `--env-mode <MODE>` | `alpha`, `beta`, `pro` (via profile `project_mode_map`) | Filter resolved projects by deployment environment |
-| *TUI Default Fallback* | Profile `org_id` -> active `gcloud` project | Allows running bare `kctl` with zero flags |
+| *TUI Default Fallback* | `--accessible` (auto-discover) | Allows running bare `kctl` with zero flags (works with both org admins and non-org service accounts) |
 
 *(For CLI commands, if no explicit `--org`/`--folder`/`-p`/`-f` is supplied, mutations fail fast with a clear usage error rather than guessing an implicit org scope.)*
 

@@ -182,6 +182,37 @@ fn draw(app: &mut App) -> ratatui::backend::TestBackend {
     terminal.backend().clone()
 }
 
+fn draw_sized(app: &mut App, w: u16, h: u16) -> ratatui::backend::TestBackend {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| kctl_tui::ui::render(f, app)).unwrap();
+    terminal.backend().clone()
+}
+
+#[test]
+fn welcome_short_terminal_snapshot() {
+    let mut app = loaded_app();
+    app.welcome = true;
+    insta::assert_snapshot!(draw_sized(&mut app, 152, 9));
+}
+
+#[test]
+fn welcome_wide_terminal_snapshot() {
+    let mut app = loaded_app();
+    app.welcome = true;
+    app.recent.push_back("folder/9".into());
+    app.bookmarks.insert("prod".into(), "folder/9".into());
+    insta::assert_snapshot!(draw_sized(&mut app, 152, 21));
+}
+
+#[test]
+fn welcome_snapshot() {
+    let mut app = loaded_app();
+    app.welcome = true;
+    app.recent.push_back("folder/9".into());
+    app.bookmarks.insert("prod".into(), "folder/9".into());
+    insta::assert_snapshot!(draw(&mut app));
+}
+
 #[test]
 fn main_layout_snapshot() {
     let mut app = loaded_app();

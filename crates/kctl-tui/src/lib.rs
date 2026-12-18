@@ -5,7 +5,7 @@
 //! tasks on the same loop — no thread pools (docs/plan/02 section 5).
 
 pub mod app;
-mod keys;
+pub mod keys;
 pub mod theme;
 pub mod ui;
 pub mod worker;
@@ -22,22 +22,22 @@ use ratatui::backend::Backend;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use kctl_core::config::{
-    Profile, active_profile, default_mode_map, load_config, resolve_quota_project,
-};
+use kctl_core::config::{active_profile, default_mode_map, load_config, resolve_quota_project};
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::{GcpClient, TokenProvider};
 
 use app::{Action, AnyMutation, AnyTargets, Modal, SPINNER};
 use kctl_resources::observability::Range;
 
-/// Launch options (CLI parses flags; None scope = profile org / gcloud project).
+/// Launch options (CLI parses flags; None scope = auto-discover accessible scopes).
 #[derive(Debug, Clone, Default)]
 pub struct TuiOptions {
     pub scope: Option<ScopeSpec>,
     pub view: ViewKind,
     /// Read-only mode: disable all mutation actions.
     pub readonly: bool,
+    /// Optional CLI `--quota-project` override.
+    pub quota_project: Option<String>,
 }
 
 /// Run the explorer. Refuses non-TTY environments (invariant: safe by default).
@@ -49,7 +49,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
 
     let cfg = load_config().await?;
     let profile = active_profile(&cfg).await?;
-    let quota = resolve_quota_project(None, &cfg, profile.as_ref());
+    let quota = resolve_quota_project(opts.quota_project.as_deref(), &cfg, profile.as_ref());
     let mut mode_map = profile
         .as_ref()
         .map(|p| p.mode_map())
@@ -73,9 +73,15 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     app.load_layouts(&cfg.defaults.layouts);
     app.load_bookmarks(&cfg.defaults.bookmarks);
     app.ai = cfg.defaults.ai.clone();
-    let initial = match opts.scope {
-        Some(spec) => Some(spec),
-        None => default_scope(profile.as_ref()).await,
+    app.apply_ui_config(&cfg.defaults.ui);
+    // Any launch without an explicit scope lands on the lazy welcome page
+    // (zero API calls); the chosen view is kept as the pending load target.
+    // An explicit scope loads immediately.
+    app.welcome = opts.scope.is_none();
+    let initial = if app.welcome {
+        None
+    } else {
+        Some(opts.scope.unwrap_or_else(ScopeSpec::accessible))
     };
 
     let audit: kctl_gcp::client::AuditLog =
@@ -98,7 +104,11 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         );
     } else {
         app.loading = false;
-        app.status = "no scope — :scope org/<id> | folder/<id> | proj/<id>".into();
+        app.status = if app.welcome {
+            "welcome — Enter discover | P pick | 1-5 views | : commands".into()
+        } else {
+            "no scope — P pick | :scope auto | org/<id> | folder/<id> | proj/<id>".into()
+        };
     }
 
     // Forward real terminal events into the loop's input channel (headless
@@ -140,29 +150,6 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     ratatui::restore();
     result
-}
-
-/// Profile org_id > active gcloud project > none (operator sets :scope).
-async fn default_scope(profile: Option<&Profile>) -> Option<ScopeSpec> {
-    if let Some(org) = profile.and_then(|p| p.org_id.as_deref()) {
-        let id = org.trim().trim_start_matches("organizations/").to_string();
-        let spec = ScopeSpec {
-            org: Some(id),
-            recursive: true,
-            ..Default::default()
-        };
-        if spec.validate().is_ok() {
-            return Some(spec);
-        }
-    }
-    if let Some(project) = kctl_gcp::auth::active_gcloud_project().await {
-        return Some(ScopeSpec {
-            projects: vec![project],
-            recursive: true,
-            ..Default::default()
-        });
-    }
-    None
 }
 
 /// Cancel stale work and start a fresh load for the current scope+view.
@@ -232,7 +219,7 @@ pub async fn run_headless(
 pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Result<String> {
     let cfg = load_config().await?;
     let profile = active_profile(&cfg).await?;
-    let quota = resolve_quota_project(None, &cfg, profile.as_ref());
+    let quota = resolve_quota_project(opts.quota_project.as_deref(), &cfg, profile.as_ref());
     let mode_map = profile
         .as_ref()
         .map(|p| p.mode_map())
@@ -255,6 +242,8 @@ pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Resu
     app.load_layouts(&cfg.defaults.layouts);
     app.load_bookmarks(&cfg.defaults.bookmarks);
     app.ai = cfg.defaults.ai.clone();
+    app.apply_ui_config(&cfg.defaults.ui);
+    app.welcome = opts.scope.is_none();
     if let Some(spec) = opts.scope {
         app.set_scope(spec);
     }
@@ -279,11 +268,18 @@ where
     B::Error: Send + Sync + std::error::Error + 'static,
 {
     let mut tick = tokio::time::interval(Duration::from_millis(33));
+    let mut dirty = true;
     loop {
-        terminal.draw(|f| ui::render(f, app))?;
+        if dirty {
+            terminal.draw(|f| ui::render(f, app))?;
+            dirty = false;
+        }
         let action = tokio::select! {
             maybe = input_rx.recv() => match maybe {
-                Some(ev) => keys::handle(app, ev),
+                Some(ev) => {
+                    dirty = true;
+                    keys::handle(app, ev)
+                }
                 None => {
                     // Input closed (headless script end / terminal EOF): drain
                     // pending worker events so none are lost, then exit.
@@ -291,6 +287,7 @@ where
                         let refresh = matches!(ev, AppEvent::ApplyDone { .. });
                         app.apply(ev);
                         if refresh {
+                            app.view_cache.clear();
                             reload_current(app, client, mode_map, tx, cancel);
                         }
                     }
@@ -298,10 +295,17 @@ where
                 }
             },
             Some(ev) = rx.recv() => {
-                let refresh = matches!(ev, AppEvent::ApplyDone { .. });
+                dirty = true;
+                // Coalesce bursty worker events (e.g. discovery chunks) before painting once.
+                let mut need_refresh = matches!(ev, AppEvent::ApplyDone { .. });
                 app.apply(ev);
-                if refresh {
+                while let Ok(more) = rx.try_recv() {
+                    need_refresh |= matches!(more, AppEvent::ApplyDone { .. });
+                    app.apply(more);
+                }
+                if need_refresh {
                     // Re-discover after an apply so the table reflects new state.
+                    app.view_cache.clear();
                     reload_current(app, client, mode_map, tx, cancel);
                 }
                 Action::Nothing
@@ -309,21 +313,45 @@ where
             _ = tick.tick() => {
                 if app.loading {
                     app.spinner = (app.spinner + 1) % SPINNER.len();
+                    dirty = true;
                 }
                 // Auto-refresh the monitoring pane on its polling deadline.
                 if let Modal::Monitor(s) = &mut app.modal
                     && !s.loading && !s.paused && Instant::now() >= s.next_refresh {
                         s.loading = true;
+                        dirty = true;
                         s.next_refresh = Instant::now() + Duration::from_secs(s.refresh_secs);
                         worker::spawn_monitor(
                             client.clone(), s.target.clone(), s.range, s.severity.clone(),
                             s.generation, tx.clone(), cancel.child_token(),
                         );
                     }
+                // Poll Cloud Logging incrementally (~3s) while stream logs are following.
+                if let Some(s) = &mut app.logs
+                    && s.follow
+                    && !s.loading
+                {
+                    s.ticks = s.ticks.saturating_add(1);
+                    if s.ticks >= 90 {
+                        s.ticks = 0;
+                        s.loading = true;
+                        dirty = true;
+                        worker::spawn_logs(
+                            client.clone(),
+                            s.target.clone(),
+                            s.severity.clone(),
+                            s.last_ts.clone(),
+                            s.generation,
+                            tx.clone(),
+                            cancel.child_token(),
+                        );
+                    }
+                }
                 // Auto-refresh the investigation board (not while a drill is open).
                 if let Modal::Investigate(s) = &mut app.modal
                     && !s.loading && !s.paused && s.drill.is_none() && Instant::now() >= s.next_refresh {
                         s.loading = true;
+                        dirty = true;
                         s.next_refresh = Instant::now() + Duration::from_secs(s.refresh_secs);
                         worker::spawn_investigate(
                             client.clone(), s.target.clone(), s.range,
@@ -333,8 +361,31 @@ where
                 Action::Nothing
             }
         };
+        // Fullscreen is a per-modal session flag; reset once the modal closes.
+        if matches!(app.modal, Modal::None) {
+            app.modal_fullscreen = false;
+        }
         match action {
-            Action::Reload(_) => reload_current(app, client, mode_map, tx, cancel),
+            Action::Reload(spec) => {
+                app.welcome = false;
+                app.view_cache.clear();
+                if let Some(prev) = app.spec.as_ref()
+                    && prev != &spec
+                {
+                    app.scope_history.push(prev.clone());
+                    if app.scope_history.len() > 32 {
+                        app.scope_history.remove(0);
+                    }
+                }
+                app.spec = Some(spec);
+                reload_current(app, client, mode_map, tx, cancel);
+            }
+            Action::PrevScope(spec) => {
+                app.welcome = false;
+                app.view_cache.clear();
+                app.spec = Some(spec);
+                reload_current(app, client, mode_map, tx, cancel);
+            }
             Action::SwitchView(view) => {
                 if app.view != view {
                     app.view_history.push(app.view);
@@ -343,16 +394,19 @@ where
                     }
                 }
                 app.view = view;
-                if app.spec.is_some() {
+                app.welcome = false;
+                if app.spec.is_none() {
+                    // First view chosen from the welcome page: default to auto.
+                    app.spec = Some(ScopeSpec::accessible());
+                }
+                if !app.restore_cached_view(view) {
                     reload_current(app, client, mode_map, tx, cancel);
-                } else {
-                    app.status = "set a scope first: :scope org/<id>".into();
                 }
             }
             Action::PrevView => {
                 if let Some(prev) = app.view_history.pop() {
                     app.view = prev;
-                    if app.spec.is_some() {
+                    if app.spec.is_some() && !app.restore_cached_view(prev) {
                         reload_current(app, client, mode_map, tx, cancel);
                     }
                 }
@@ -615,6 +669,35 @@ where
                     cancel.child_token(),
                 );
             }
+            Action::LoadLogs {
+                target,
+                severity,
+                since,
+                generation,
+            } => {
+                worker::spawn_logs(
+                    client.clone(),
+                    target,
+                    severity,
+                    since,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::LoadAccessibleScopes => {
+                let generation = match &app.modal {
+                    Modal::ScopePicker(s) => s.generation,
+                    _ => app.generation,
+                };
+                worker::spawn_accessible_scopes(
+                    client.clone(),
+                    mode_map.clone(),
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
             Action::Nothing => {}
         }
         if app.should_quit {
@@ -737,7 +820,7 @@ mod tests {
     #[tokio::test]
     async fn headless_view_switch_without_scope() {
         let mut app = app_with_rows();
-        let script = vec![key(KeyCode::Char('2')), key(KeyCode::Char('q'))];
+        let script = vec![key(KeyCode::Char('1')), key(KeyCode::Char('q'))];
         run_headless(
             &mut app,
             client().await,

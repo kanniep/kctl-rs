@@ -53,6 +53,38 @@ pub struct Defaults {
     pub bookmarks: BTreeMap<String, String>,
     /// LLM narration / agent settings (OpenAI-compatible endpoint).
     pub ai: AiConfig,
+    /// TUI layout preferences ([defaults.ui]); session toggles are not written back.
+    pub ui: UiConfig,
+}
+
+/// `[defaults.ui]` — TUI pane sizing and wrapping preferences.
+///
+/// Mirrors the industry pattern (k9s/sofka/lazygit): discrete screen modes and
+/// config-driven pane shares instead of free-form drag resizing. Values are
+/// clamped by the TUI at load time; out-of-range config never breaks layout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Scope tree share of terminal width, percent (clamped 15..=60).
+    pub tree_percent: u16,
+    /// Inspector/ops drawer share of the table column height, percent (clamped 15..=70).
+    pub bottom_percent: u16,
+    /// Auto-hide the scope tree below this terminal width; the toggle preference
+    /// is preserved and the tree returns when the terminal widens.
+    pub min_width: u16,
+    /// Wrap long lines in inspector/drawer/diff/help (`w` toggles per session).
+    pub detail_wrap: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            tree_percent: 25,
+            bottom_percent: 35,
+            min_width: 100,
+            detail_wrap: true,
+        }
+    }
 }
 
 /// `[defaults.ai]` — LLM narration and (future) agent settings.
@@ -100,6 +132,7 @@ impl Default for Defaults {
             layouts: BTreeMap::new(),
             bookmarks: BTreeMap::new(),
             ai: AiConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }

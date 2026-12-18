@@ -250,3 +250,117 @@ async fn explicit_projects_enriched_and_missing_warns() {
     assert_eq!(app.parent.as_ref().unwrap().id, "100");
     assert_eq!(tree.cai_roots.len(), 2);
 }
+
+#[tokio::test]
+async fn accessible_search_reconstructs_forest_and_prunes_env_mode() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v3/folders:search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "folders": [
+                {"name": "folders/100", "displayName": "Production", "parent": "organizations/1", "state": "ACTIVE"},
+                {"name": "folders/101", "displayName": "Payments", "parent": "folders/100", "state": "ACTIVE"},
+                {"name": "folders/999", "displayName": "Deleted", "parent": "organizations/1", "state": "DELETE_REQUESTED"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v3/projects:search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "projects": [
+                project("pay-pro", "folders/101", "ACTIVE"),
+                project("dev-alpha", "folders/100", "ACTIVE"),
+                project("standalone-pro", "folders/777", "ACTIVE"),
+                project("gone-pro", "folders/100", "DELETE_REQUESTED")
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let c = client().await;
+    let resolver = ScopeResolver::new(&c).with_crm_base(server.uri());
+    let tree = resolver
+        .resolve(&ScopeSpec::accessible(), &default_mode_map())
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = tree
+        .projects
+        .iter()
+        .map(|p| p.project_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["dev-alpha", "pay-pro", "standalone-pro"]);
+    assert!(tree.warnings.is_empty(), "{:?}", tree.warnings);
+    // Project-scoped CAI roots so project-only SAs work without folder/org CAI IAM.
+    assert_eq!(
+        tree.cai_roots
+            .iter()
+            .map(|r| r.as_path())
+            .collect::<Vec<_>>(),
+        vec![
+            "projects/dev-alpha",
+            "projects/pay-pro",
+            "projects/standalone-pro"
+        ]
+    );
+    // Forest: Production -> [Payments -> pay-pro, dev-alpha], plus orphan standalone-pro at root.
+    assert_eq!(tree.roots.len(), 2);
+    assert_eq!(tree.roots[0].kind, NodeKind::Folder);
+    assert_eq!(tree.roots[0].display_name, "Production");
+    assert_eq!(tree.roots[1].kind, NodeKind::Project);
+    assert_eq!(tree.roots[1].id, "standalone-pro");
+    let pay = tree
+        .projects
+        .iter()
+        .find(|p| p.project_id == "pay-pro")
+        .unwrap();
+    assert_eq!(pay.ancestry_ids, vec!["100", "101"]);
+    assert_eq!(pay.ancestry_path, vec!["Production", "Payments"]);
+
+    // env_mode filtering works on accessible scopes too.
+    let mut pro_spec = ScopeSpec::accessible();
+    pro_spec.env_mode = Some("pro".into());
+    let pro_tree = resolver
+        .resolve(&pro_spec, &default_mode_map())
+        .await
+        .unwrap();
+    let pro_ids: Vec<&str> = pro_tree
+        .projects
+        .iter()
+        .map(|p| p.project_id.as_str())
+        .collect();
+    assert_eq!(pro_ids, vec!["pay-pro", "standalone-pro"]);
+}
+
+#[tokio::test]
+async fn accessible_search_survives_folders_403() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v3/folders:search"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": {"message": "Permission denied", "status": "PERMISSION_DENIED"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v3/projects:search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "projects": [project("sa-proj-1", "folders/555", "ACTIVE")]
+        })))
+        .mount(&server)
+        .await;
+
+    let c = client().await;
+    let resolver = ScopeResolver::new(&c).with_crm_base(server.uri());
+    let tree = resolver
+        .resolve(&ScopeSpec::accessible(), &default_mode_map())
+        .await
+        .unwrap();
+
+    assert_eq!(tree.projects.len(), 1);
+    assert_eq!(tree.projects[0].project_id, "sa-proj-1");
+    assert_eq!(tree.roots.len(), 1);
+    assert_eq!(tree.roots[0].kind, NodeKind::Project);
+    assert_eq!(tree.warnings.len(), 1);
+}

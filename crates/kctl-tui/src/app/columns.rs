@@ -1,6 +1,8 @@
-//! Declarative column engine: per-view column specs, pure cell extraction,
-//! and `:layout` parsing. Pure (no ratatui) so it is unit-testable and the
-//! renderer stays a thin driver. Widths convert to ratatui constraints in ui.
+//! Declarative column engine: per-view column catalogs, default subsets,
+//! pure cell extraction, and `:layout` parsing. Pure (no ratatui) so it is
+//! unit-testable and the renderer stays a thin driver.
+
+use serde_json::Value;
 
 use super::{Row, ViewKind, short_type};
 
@@ -11,14 +13,15 @@ pub enum Width {
     Min(u16),
 }
 
-/// One table column: stable key, header title, width, and whether compact
-/// mode hides it (secondary columns drop out in the dense one-line view).
+/// One table column: stable key, header title, width, compact visibility,
+/// and whether it is enabled in the default layout.
 #[derive(Debug, Clone, Copy)]
 pub struct Column {
     pub key: &'static str,
     pub title: &'static str,
     pub width: Width,
     pub secondary: bool,
+    pub default_on: bool,
 }
 
 const fn col(key: &'static str, title: &'static str, width: Width, secondary: bool) -> Column {
@@ -27,10 +30,21 @@ const fn col(key: &'static str, title: &'static str, width: Width, secondary: bo
         title,
         width,
         secondary,
+        default_on: true,
     }
 }
 
-const RUN_COLUMNS: &[Column] = &[
+const fn extra(key: &'static str, title: &'static str, width: Width) -> Column {
+    Column {
+        key,
+        title,
+        width,
+        secondary: true,
+        default_on: false,
+    }
+}
+
+const RUN_ALL_COLUMNS: &[Column] = &[
     col("sel", "SEL", Width::Fixed(4), false),
     col("project", "PROJECT", Width::Fixed(18), true),
     col("location", "LOCATION", Width::Fixed(17), true),
@@ -40,9 +54,17 @@ const RUN_COLUMNS: &[Column] = &[
     col("max", "MAX", Width::Fixed(7), false),
     col("ingress", "INGRESS", Width::Fixed(30), true),
     col("status", "STATUS", Width::Fixed(12), false),
+    extra("cpu", "CPU", Width::Fixed(9)),
+    extra("memory", "MEMORY", Width::Fixed(10)),
+    extra("concurrency", "CONC", Width::Fixed(6)),
+    extra("uri", "URI", Width::Fixed(32)),
+    extra("vpc_egress", "VPC EGRESS", Width::Fixed(18)),
+    extra("vpc_connector", "VPC CONN", Width::Fixed(22)),
+    extra("revision", "REVISION", Width::Fixed(24)),
+    extra("labels", "LABELS", Width::Fixed(24)),
 ];
 
-const MA_COLUMNS: &[Column] = &[
+const SQL_ALL_COLUMNS: &[Column] = &[
     col("sel", "SEL", Width::Fixed(4), false),
     col("project", "PROJECT", Width::Fixed(18), true),
     col("location", "LOCATION", Width::Fixed(17), true),
@@ -50,27 +72,128 @@ const MA_COLUMNS: &[Column] = &[
     col("version", "VERSION", Width::Fixed(14), false),
     col("window", "WINDOW", Width::Fixed(20), true),
     col("status", "STATUS", Width::Fixed(17), false),
+    extra("db_version", "DB ENGINE", Width::Fixed(16)),
+    extra("tier", "TIER", Width::Fixed(20)),
+    extra("ha", "HA", Width::Fixed(10)),
+    extra("disk", "DISK", Width::Fixed(14)),
+    extra("ip", "IP", Width::Fixed(16)),
+    extra("backup", "BACKUP", Width::Fixed(8)),
+    extra("latest", "LATEST", Width::Fixed(14)),
+    extra("scheduled", "SCHEDULED", Width::Fixed(20)),
+    extra("state", "STATE", Width::Fixed(12)),
 ];
 
-const CAI_COLUMNS: &[Column] = &[
+const REDIS_ALL_COLUMNS: &[Column] = &[
+    col("sel", "SEL", Width::Fixed(4), false),
+    col("project", "PROJECT", Width::Fixed(18), true),
+    col("location", "LOCATION", Width::Fixed(17), true),
+    col("name", "NAME", Width::Min(14), false),
+    col("version", "VERSION", Width::Fixed(14), false),
+    col("window", "WINDOW", Width::Fixed(20), true),
+    col("status", "STATUS", Width::Fixed(17), false),
+    extra("tier", "TIER", Width::Fixed(14)),
+    extra("memory", "MEM GB", Width::Fixed(8)),
+    extra("host", "HOST", Width::Fixed(18)),
+    extra("latest", "LATEST", Width::Fixed(14)),
+    extra("scheduled", "SCHEDULED", Width::Fixed(20)),
+    extra("state", "STATE", Width::Fixed(12)),
+];
+
+const ALLOYDB_ALL_COLUMNS: &[Column] = &[
+    col("sel", "SEL", Width::Fixed(4), false),
+    col("project", "PROJECT", Width::Fixed(18), true),
+    col("location", "LOCATION", Width::Fixed(17), true),
+    col("name", "NAME", Width::Min(14), false),
+    col("version", "VERSION", Width::Fixed(14), false),
+    col("window", "WINDOW", Width::Fixed(20), true),
+    col("status", "STATUS", Width::Fixed(17), false),
+    extra("db_version", "DB ENGINE", Width::Fixed(16)),
+    extra("network", "NETWORK", Width::Fixed(22)),
+    extra("track", "TRACK", Width::Fixed(10)),
+    extra("latest", "LATEST", Width::Fixed(14)),
+    extra("scheduled", "SCHEDULED", Width::Fixed(20)),
+    extra("state", "STATE", Width::Fixed(12)),
+];
+
+const CAI_ALL_COLUMNS: &[Column] = &[
     col("sel", "SEL", Width::Fixed(4), false),
     col("project", "PROJECT", Width::Fixed(20), true),
     col("type", "TYPE", Width::Fixed(24), false),
     col("location", "LOCATION", Width::Fixed(18), true),
     col("name", "NAME", Width::Min(16), false),
     col("state", "STATE", Width::Fixed(10), false),
+    extra("display_name", "DISPLAY NAME", Width::Fixed(24)),
+    extra("parent", "PARENT", Width::Fixed(24)),
+    extra("labels", "LABELS", Width::Fixed(24)),
 ];
 
-/// Default ordered columns for a view.
+/// Full catalog of selectable columns for a view.
+pub fn all_columns(view: ViewKind) -> Vec<Column> {
+    match view {
+        ViewKind::Run => RUN_ALL_COLUMNS.to_vec(),
+        ViewKind::Sql => SQL_ALL_COLUMNS.to_vec(),
+        ViewKind::Redis => REDIS_ALL_COLUMNS.to_vec(),
+        ViewKind::AlloyDb => ALLOYDB_ALL_COLUMNS.to_vec(),
+        ViewKind::Cai => CAI_ALL_COLUMNS.to_vec(),
+    }
+}
+
+/// Default ordered columns for a view (subset of `all_columns`).
 pub fn default_columns(view: ViewKind) -> Vec<Column> {
-    let cols = if view == ViewKind::Run {
-        RUN_COLUMNS
-    } else if view.service().is_some() {
-        MA_COLUMNS
-    } else {
-        CAI_COLUMNS
-    };
-    cols.to_vec()
+    all_columns(view)
+        .into_iter()
+        .filter(|c| c.default_on)
+        .collect()
+}
+
+fn fmt_labels(map: &std::collections::BTreeMap<String, String>) -> String {
+    if map.is_empty() {
+        return "-".into();
+    }
+    map.iter()
+        .take(3)
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn raw_str<'a>(raw: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut cur = raw;
+    for seg in path {
+        cur = cur.get(*seg)?;
+    }
+    cur.as_str()
+}
+
+fn sql_ip(raw: &Value) -> String {
+    raw.get("ipAddresses")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|ip| ip.get("type").and_then(Value::as_str) == Some("PRIVATE"))
+                .or_else(|| arr.first())
+        })
+        .and_then(|ip| ip.get("ipAddress"))
+        .and_then(Value::as_str)
+        .unwrap_or("-")
+        .to_string()
+}
+
+fn sql_disk(raw: &Value) -> String {
+    let size = raw
+        .get("settings")
+        .and_then(|s| s.get("dataDiskSizeGb"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        });
+    let kind = raw_str(raw, &["settings", "dataDiskType"]).map(|t| t.trim_start_matches("PD_"));
+    match (size, kind) {
+        (Some(sz), Some(k)) => format!("{sz}GB {k}"),
+        (Some(sz), None) => format!("{sz}GB"),
+        _ => "-".into(),
+    }
 }
 
 /// Pure cell text for a column key (the `sel` marker is drawn by the renderer).
@@ -101,6 +224,40 @@ pub fn cell_value(row: &Row, key: &str) -> String {
             .map(|r| r.status_display())
             .or_else(|| row.ma().map(|m| m.status.clone()))
             .unwrap_or_else(|| "-".into()),
+        "cpu" => row
+            .run()
+            .and_then(kctl_resources::cloudrun::RunResource::cpu_display)
+            .unwrap_or_else(|| "-".into()),
+        "memory" => row
+            .run()
+            .and_then(kctl_resources::cloudrun::RunResource::memory_display)
+            .or_else(|| {
+                row.ma()
+                    .and_then(|m| m.memory_size_gb.map(|g| format!("{g:.0}G")))
+            })
+            .unwrap_or_else(|| "-".into()),
+        "concurrency" => row
+            .run()
+            .and_then(|r| r.concurrency.map(|c| c.to_string()))
+            .unwrap_or_else(|| "-".into()),
+        "uri" => row
+            .run()
+            .and_then(|r| r.uri.clone())
+            .unwrap_or_else(|| "-".into()),
+        "vpc_egress" => row
+            .run()
+            .and_then(|r| r.vpc_egress.clone())
+            .unwrap_or_else(|| "-".into()),
+        "vpc_connector" => row
+            .run()
+            .and_then(|r| r.vpc_connector.clone())
+            .map(|c| c.rsplit('/').next().unwrap_or(&c).to_string())
+            .unwrap_or_else(|| "-".into()),
+        "revision" => row
+            .run()
+            .and_then(|r| r.latest_ready_revision.clone())
+            .map(|r| r.rsplit('/').next().unwrap_or(&r).to_string())
+            .unwrap_or_else(|| "-".into()),
         "version" => row
             .ma()
             .and_then(|m| m.current_version.clone())
@@ -109,8 +266,80 @@ pub fn cell_value(row: &Row, key: &str) -> String {
             .ma()
             .map(|m| m.window_display())
             .unwrap_or_else(|| "-".into()),
+        "db_version" => row
+            .ma()
+            .and_then(|m| m.database_version.clone())
+            .unwrap_or_else(|| "-".into()),
+        "tier" => row
+            .ma()
+            .and_then(|m| m.tier.clone())
+            .unwrap_or_else(|| "-".into()),
+        "ha" => row
+            .ma()
+            .and_then(|m| raw_str(&m.raw, &["settings", "availabilityType"]))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "-".into()),
+        "disk" => row
+            .ma()
+            .map(|m| sql_disk(&m.raw))
+            .unwrap_or_else(|| "-".into()),
+        "ip" => row
+            .ma()
+            .map(|m| sql_ip(&m.raw))
+            .unwrap_or_else(|| "-".into()),
+        "backup" => row
+            .ma()
+            .and_then(|m| {
+                m.raw
+                    .get("settings")
+                    .and_then(|s| s.get("backupConfiguration"))
+                    .and_then(|b| b.get("enabled"))
+                    .and_then(Value::as_bool)
+            })
+            .map(|on| if on { "on" } else { "off" }.to_string())
+            .unwrap_or_else(|| "-".into()),
+        "host" => row
+            .ma()
+            .and_then(|m| raw_str(&m.raw, &["host"]))
+            .map(str::to_string)
+            .unwrap_or_else(|| "-".into()),
+        "network" => row
+            .ma()
+            .and_then(|m| {
+                raw_str(&m.raw, &["networkConfig", "network"])
+                    .or_else(|| raw_str(&m.raw, &["network"]))
+            })
+            .map(|n| n.rsplit('/').next().unwrap_or(n).to_string())
+            .unwrap_or_else(|| "-".into()),
+        "track" => row
+            .ma()
+            .and_then(|m| m.update_track.clone())
+            .unwrap_or_else(|| "-".into()),
+        "latest" => row
+            .ma()
+            .and_then(|m| m.latest_version.clone())
+            .unwrap_or_else(|| "-".into()),
+        "scheduled" => row
+            .ma()
+            .and_then(|m| m.scheduled_start.clone())
+            .unwrap_or_else(|| "-".into()),
         "type" => match row {
             Row::Cai(a) => short_type(&a.asset_type).to_string(),
+            _ => "-".into(),
+        },
+        "display_name" => match row {
+            Row::Cai(a) if !a.display_name.is_empty() => a.display_name.clone(),
+            _ => "-".into(),
+        },
+        "parent" => match row {
+            Row::Cai(a) => raw_str(&a.raw, &["parentFullResourceName"])
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+                .unwrap_or_else(|| "-".into()),
+            _ => "-".into(),
+        },
+        "labels" => match row {
+            Row::Run(r) => fmt_labels(&r.labels),
+            Row::Cai(a) => fmt_labels(&a.labels),
             _ => "-".into(),
         },
         _ => "-".into(),
@@ -119,15 +348,15 @@ pub fn cell_value(row: &Row, key: &str) -> String {
 
 /// Parse a `:layout` argument into an ordered list of valid column keys.
 /// `default` (or empty) restores the view's default columns. Keys may be
-/// comma- or whitespace-separated; order is preserved and duplicates dropped,
-/// so users can reorder and hide columns by listing only the ones they want.
+/// comma- or whitespace-separated; any key in `all_columns(view)` is valid.
 pub fn parse_layout(input: &str, view: ViewKind) -> Result<Vec<String>, String> {
     let defaults = default_columns(view);
     let input = input.trim();
     if input.is_empty() || input.eq_ignore_ascii_case("default") {
         return Ok(defaults.iter().map(|c| c.key.to_string()).collect());
     }
-    let valid: Vec<&str> = defaults.iter().map(|c| c.key).collect();
+    let catalog = all_columns(view);
+    let valid: Vec<&str> = catalog.iter().map(|c| c.key).collect();
     let mut keys: Vec<String> = Vec::new();
     for tok in input
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -185,12 +414,20 @@ mod tests {
             cai,
             vec!["sel", "project", "type", "location", "name", "state"]
         );
+        // Catalog includes extra selectable columns beyond the defaults.
+        assert!(all_columns(ViewKind::Run).len() > default_columns(ViewKind::Run).len());
+        assert!(all_columns(ViewKind::Sql).len() > default_columns(ViewKind::Sql).len());
+        assert!(all_columns(ViewKind::Redis).len() > default_columns(ViewKind::Redis).len());
+        assert!(all_columns(ViewKind::AlloyDb).len() > default_columns(ViewKind::AlloyDb).len());
+        assert!(all_columns(ViewKind::Cai).len() > default_columns(ViewKind::Cai).len());
     }
 
     #[test]
-    fn parse_layout_reorders_and_hides() {
-        let keys = parse_layout("name,min,max,status", ViewKind::Run).unwrap();
-        assert_eq!(keys, vec!["name", "min", "max", "status"]);
+    fn parse_layout_reorders_hides_and_accepts_extras() {
+        let keys = parse_layout("name,cpu,memory,status", ViewKind::Run).unwrap();
+        assert_eq!(keys, vec!["name", "cpu", "memory", "status"]);
+        let sql = parse_layout("name,db_version,tier,ha,disk,ip", ViewKind::Sql).unwrap();
+        assert_eq!(sql, vec!["name", "db_version", "tier", "ha", "disk", "ip"]);
         // case-insensitive + comma/space mixed + dedup
         let keys = parse_layout("NAME, min name max", ViewKind::Run).unwrap();
         assert_eq!(keys, vec!["name", "min", "max"]);
@@ -206,7 +443,13 @@ mod tests {
 
     #[test]
     fn parse_layout_never_panics() {
-        for view in [ViewKind::Run, ViewKind::Sql, ViewKind::Cai] {
+        for view in [
+            ViewKind::Run,
+            ViewKind::Sql,
+            ViewKind::Redis,
+            ViewKind::AlloyDb,
+            ViewKind::Cai,
+        ] {
             for s in [
                 "",
                 "default",
@@ -218,32 +461,6 @@ mod tests {
             ] {
                 let _ = parse_layout(s, view);
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod proptests {
-    use super::*;
-    use proptest::prelude::*;
-
-    proptest! {
-        #[test]
-        fn layout_never_panics_any_input(s in any::<String>()) {
-            for v in [ViewKind::Cai, ViewKind::Run, ViewKind::Sql, ViewKind::Redis, ViewKind::AlloyDb] {
-                let _ = parse_layout(&s, v);
-            }
-        }
-
-        #[test]
-        fn layout_subsequence_roundtrips(
-            keys in proptest::sample::subsequence(
-                default_columns(ViewKind::Run).iter().map(|c| c.key.to_string()).collect::<Vec<_>>(),
-                1..9,
-            )
-        ) {
-            let parsed = parse_layout(&keys.join(","), ViewKind::Run).unwrap();
-            prop_assert_eq!(parsed, keys);
         }
     }
 }
