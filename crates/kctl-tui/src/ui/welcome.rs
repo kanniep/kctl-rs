@@ -1,6 +1,7 @@
 //! Service launcher landing page: lazy startup — zero API calls until the
 //! user picks a GCP service (Cloud Run, Cloud SQL, Redis, AlloyDB, or CAI).
-//! Degrades gracefully on short terminals.
+//! Shows the 3D block ASCII logo on roomy terminals; degrades gracefully
+//! (compact banner / no banner) on short or narrow ones.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -9,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, Paragraph};
 
 use crate::app::App;
+use crate::ui::logo;
 
 pub(super) fn render_welcome(f: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::bordered()
@@ -20,20 +22,43 @@ pub(super) fn render_welcome(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let items = app.welcome_items();
-    let header_h: u16 = if inner.height >= 12 {
+
+    // Logo tiers: wide block art (7 rows incl. tagline), compact banner (1),
+    // or none — always leaving room for the header and >= 4 service rows.
+    let show_wide_logo = logo::wide_fits(inner.width, inner.height);
+    let show_compact_logo = !show_wide_logo && inner.width >= 44 && inner.height >= 14;
+    let logo_h: u16 = if show_wide_logo {
+        logo::LOGO_WIDE_HEIGHT + 1
+    } else if show_compact_logo {
+        1
+    } else {
+        0
+    };
+
+    let header_h: u16 = if inner.height >= logo_h + 12 {
         3
-    } else if inner.height >= 8 {
+    } else if inner.height >= logo_h + 8 {
         2
     } else {
         1
     };
-    let show_hints = inner.height >= header_h + 4;
+    let show_hints = inner.height >= logo_h + header_h + 4;
     let rows = Layout::vertical([
+        Constraint::Length(logo_h),
         Constraint::Length(header_h),
         Constraint::Min(3),
         Constraint::Length(u16::from(show_hints)),
     ])
     .split(inner);
+
+    if show_wide_logo {
+        f.render_widget(
+            Paragraph::new(logo::wide_logo_lines(inner.width, &app.theme)),
+            rows[0],
+        );
+    } else if show_compact_logo {
+        f.render_widget(Paragraph::new(logo::compact_logo_line(&app.theme)), rows[0]);
+    }
 
     let header = vec![
         Line::from(Span::styled(
@@ -50,9 +75,9 @@ pub(super) fn render_welcome(f: &mut Frame, area: Rect, app: &mut App) {
         Line::from(" Press 1-5 or Enter to open · P to narrow scope first · : for commands").dim(),
     ];
     let header: Vec<Line> = header.into_iter().take(usize::from(header_h)).collect();
-    f.render_widget(Paragraph::new(header), rows[0]);
+    f.render_widget(Paragraph::new(header), rows[1]);
 
-    let list_inner_h = usize::from(rows[1].height.saturating_sub(2));
+    let list_inner_h = usize::from(rows[2].height.saturating_sub(2));
     let sel = app.welcome_sel.min(items.len().saturating_sub(1));
     let offset = if list_inner_h == 0 || items.len() <= list_inner_h {
         0
@@ -81,13 +106,13 @@ pub(super) fn render_welcome(f: &mut Frame, area: Rect, app: &mut App) {
             .border_style(Style::default().fg(app.theme.border))
             .title(Line::from(" Services ").bold()),
     );
-    f.render_widget(list, rows[1]);
+    f.render_widget(list, rows[2]);
 
     if show_hints {
         let hints = Line::from(
             " 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · P scope picker · : cmd · ? help ",
         )
         .dim();
-        f.render_widget(Paragraph::new(hints), rows[2]);
+        f.render_widget(Paragraph::new(hints), rows[3]);
     }
 }

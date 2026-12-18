@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="kctl — multi-scope GCP explorer &amp; ops" width="640">
+</p>
+
 # kctl-rs
 
 TUI-first (`k9s`-style) multi-scope cloud & platform operations explorer and CLI in Rust (GCP first).

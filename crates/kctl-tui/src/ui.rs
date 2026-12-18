@@ -20,6 +20,7 @@ use monitor::render_monitor;
 pub(crate) mod detail;
 mod drawer;
 mod help;
+mod logo;
 mod logs;
 mod modals;
 mod table;

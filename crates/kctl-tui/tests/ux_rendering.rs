@@ -147,17 +147,53 @@ fn welcome_launcher_renders_cleanly_on_standard_and_short_terminals() {
     app.welcome = true;
 
     let full = render_text(&mut app, 120, 36);
+    assert!(
+        full.contains("█████╔╝"),
+        "wide welcome must show the 3D block logo:\n{full}"
+    );
+    assert!(full.contains("multi-scope GCP explorer & ops"));
     assert!(full.contains("Cloud Run"));
+
+    // The logo must be colored: >= 3 distinct gradient colors across its rows.
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| kctl_tui::ui::render(f, &mut app)).unwrap();
+    let buf = term.backend().buffer();
+    let mut logo_colors = std::collections::HashSet::new();
+    for y in 0..36 {
+        for x in 0..120 {
+            let cell = &buf[(x, y)];
+            if cell.symbol().contains('█') || cell.symbol().contains('╗') {
+                logo_colors.insert(cell.fg);
+            }
+        }
+    }
+    assert!(
+        logo_colors.len() >= 3,
+        "logo gradient must use >= 3 distinct colors, got {logo_colors:?}"
+    );
     assert!(full.contains("Cloud SQL"));
     assert!(full.contains("Memorystore Redis"));
     assert!(full.contains("AlloyDB"));
     assert!(full.contains("Asset") || full.contains("CAI"));
 
     // Short terminal degrades gracefully without losing any service option.
-    let short = render_text(&mut app, 80, 20);
+    let short = render_text(&mut app, 80, 18);
+    assert!(
+        !short.contains("█████╔╝"),
+        "short terminal must not clip the wide logo"
+    );
+    assert!(
+        short.contains("multi-scope GCP explorer & ops"),
+        "compact banner tagline"
+    );
     assert!(short.contains("Cloud Run"));
     assert!(short.contains("Cloud SQL"));
     assert!(short.contains("AlloyDB"));
+
+    // Tiny terminal: no logo at all, services still usable.
+    let tiny = render_text(&mut app, 60, 12);
+    assert!(!tiny.contains("multi-scope GCP explorer & ops"));
+    assert!(tiny.contains("Cloud Run"));
 
     // Pressing '1' launches Cloud Run.
     assert!(matches!(
