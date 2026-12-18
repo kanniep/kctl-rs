@@ -535,7 +535,7 @@ fn agent_modal_snapshot() {
         },
     });
     if let kctl_tui::app::Modal::Agent(s) = &mut app.modal {
-        s.input = "scale api to min 1".into();
+        s.input = tui_input::Input::new("scale api to min 1".into());
         s.transcript.insert(
             0,
             kctl_tui::app::AgentEntry::User("any alerts in app-pro?".into()),

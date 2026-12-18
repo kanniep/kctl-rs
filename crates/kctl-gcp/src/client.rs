@@ -258,6 +258,11 @@ impl GcpClient {
         }
     }
 
+    /// Shared GCP token provider (reused by Vertex AI narration/agent clients).
+    pub fn tokens(&self) -> Arc<TokenProvider> {
+        self.tokens.clone()
+    }
+
     /// One REST call with retry/backoff, quota header (with auto-fallback on 403
     /// USER_PROJECT_DENIED for service accounts), and single 401 re-fetch.
     pub async fn request(

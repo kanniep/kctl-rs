@@ -269,6 +269,8 @@ where
 {
     let mut tick = tokio::time::interval(Duration::from_millis(33));
     let mut dirty = true;
+    let mut ai_cache: Option<(kctl_core::config::AiConfig, kctl_ai::Client)> = None;
+    let mut agent_cancel = cancel.child_token();
     loop {
         if dirty {
             terminal.draw(|f| ui::render(f, app))?;
@@ -311,7 +313,8 @@ where
                 Action::Nothing
             }
             _ = tick.tick() => {
-                if app.loading {
+                let agent_running = matches!(&app.modal, Modal::Agent(s) if s.running);
+                if app.loading || agent_running {
                     app.spinner = (app.spinner + 1) % SPINNER.len();
                     dirty = true;
                 }
@@ -413,7 +416,9 @@ where
             }
             Action::Apply { mutation, targets } => match (mutation, targets) {
                 (AnyMutation::Ma(m), AnyTargets::Ma(t)) => {
-                    if let Some(service) = app.view.service() {
+                    if let Some(service) =
+                        app.view.service().or_else(|| t.first().map(|r| r.service))
+                    {
                         worker::spawn_apply(
                             client.clone(),
                             service,
@@ -493,51 +498,103 @@ where
                 facts,
                 findings,
                 generation,
-            } => match kctl_ai::Client::new(&app.ai) {
-                Ok(ai_client) => worker::spawn_ai_explain(
-                    ai_client,
-                    *facts,
-                    findings,
-                    generation,
-                    tx.clone(),
-                    cancel.child_token(),
-                ),
-                Err(e) => {
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx
-                            .send(AppEvent::AiError {
-                                generation,
-                                message: e.to_string(),
-                            })
-                            .await;
-                    });
+            } => {
+                let ai_res = match &ai_cache {
+                    Some((cfg, cached)) if cfg == &app.ai => Ok(cached.clone()),
+                    _ => match kctl_ai::Client::build(
+                        &app.ai,
+                        Some(client.tokens()),
+                        client.quota_project(),
+                    )
+                    .await
+                    {
+                        Ok(built) => {
+                            ai_cache = Some((app.ai.clone(), built.clone()));
+                            Ok(built)
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                match ai_res {
+                    Ok(ai_client) => worker::spawn_ai_explain(
+                        ai_client,
+                        *facts,
+                        findings,
+                        generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    ),
+                    Err(e) => {
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx
+                                .send(AppEvent::AiError {
+                                    generation,
+                                    message: e.to_string(),
+                                })
+                                .await;
+                        });
+                    }
                 }
-            },
+            }
             Action::RunAgent {
-                question,
+                messages,
+                context,
                 generation,
-            } => match kctl_ai::Client::new(&app.ai) {
-                Ok(ai) => worker::spawn_agent(
-                    ai,
-                    client.clone(),
-                    question,
-                    generation,
-                    tx.clone(),
-                    cancel.child_token(),
-                ),
-                Err(e) => {
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx
-                            .send(AppEvent::AgentError {
-                                generation,
-                                message: e.to_string(),
-                            })
-                            .await;
-                    });
+                ..
+            } => {
+                agent_cancel.cancel();
+                agent_cancel = cancel.child_token();
+                let ai_res = match &ai_cache {
+                    Some((cfg, cached)) if cfg == &app.ai => Ok(cached.clone()),
+                    _ => match kctl_ai::Client::build(
+                        &app.ai,
+                        Some(client.tokens()),
+                        client.quota_project(),
+                    )
+                    .await
+                    {
+                        Ok(built) => {
+                            ai_cache = Some((app.ai.clone(), built.clone()));
+                            Ok(built)
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                match ai_res {
+                    Ok(ai) => worker::spawn_agent(
+                        ai,
+                        client.clone(),
+                        messages,
+                        *context,
+                        kctl_ai::AgentOptions {
+                            max_turns: app.ai.max_turns.max(1),
+                            context_window: app.ai.context_window,
+                            mask_keep_turns: app.ai.mask_keep_turns,
+                            compaction: app.ai.compaction,
+                            ..Default::default()
+                        },
+                        generation,
+                        tx.clone(),
+                        agent_cancel.clone(),
+                    ),
+                    Err(e) => {
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx
+                                .send(AppEvent::AgentError {
+                                    generation,
+                                    message: e.to_string(),
+                                })
+                                .await;
+                        });
+                    }
                 }
-            },
+            }
+            Action::CancelAgent => {
+                agent_cancel.cancel();
+                agent_cancel = cancel.child_token();
+            }
             Action::OpenInvestigate(target) => {
                 let range = match &app.modal {
                     Modal::Investigate(s) => s.range,

@@ -35,6 +35,26 @@ pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"
 const LOG_CAP: usize = 500;
 const RECENT_CAP: usize = 20;
 
+/// Trim multi-turn LLM history while keeping `messages[0]` (System) and aligning
+/// the cut point to a `Role::User` boundary so tool-call / tool-result pairs are never split.
+fn trim_agent_history(messages: &mut Vec<kctl_ai::Message>, max_messages: usize) {
+    if messages.len() <= max_messages || max_messages < 4 {
+        return;
+    }
+    let drop_target = messages.len() - max_messages;
+    let cut = messages
+        .iter()
+        .enumerate()
+        .skip(drop_target.max(1))
+        .find(|(_, m)| m.role == kctl_ai::Role::User)
+        .map(|(idx, _)| idx);
+    if let Some(idx) = cut
+        && idx > 1
+    {
+        messages.drain(1..idx);
+    }
+}
+
 mod columns;
 mod filter;
 mod parse;
@@ -181,6 +201,8 @@ pub struct App {
     pub quota_label: String,
     /// LLM narration settings (from config); gates the A key in the explain modal.
     pub ai: kctl_core::config::AiConfig,
+    /// Preserved multi-turn agent session across modal transitions (e.g. Ctrl-P -> Diff).
+    pub agent_session: Option<AgentState>,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -297,6 +319,7 @@ impl App {
             profile_name,
             quota_label,
             ai: kctl_core::config::AiConfig::default(),
+            agent_session: None,
         }
     }
 
@@ -504,12 +527,17 @@ impl App {
                     && state.generation == generation
                 {
                     match progress {
+                        kctl_ai::AgentProgress::AssistantDelta(chunk) => {
+                            state.streaming.push_str(&chunk);
+                        }
                         kctl_ai::AgentProgress::Assistant(text) => {
+                            state.streaming.clear();
                             if !text.is_empty() {
                                 state.transcript.push(AgentEntry::Assistant(text));
                             }
                         }
                         kctl_ai::AgentProgress::ToolCall { name, arguments } => {
+                            state.streaming.clear();
                             state.transcript.push(AgentEntry::ToolCall {
                                 name,
                                 arguments: arguments.to_string(),
@@ -526,14 +554,35 @@ impl App {
                                 blocked,
                             });
                         }
+                        kctl_ai::AgentProgress::ContextManaged { masked, compacted } => {
+                            let mut note =
+                                format!("context managed: {masked} older tool output(s) masked");
+                            if compacted {
+                                note.push_str(", history compacted");
+                            }
+                            state.transcript.push(AgentEntry::Note(note));
+                        }
                     }
                 }
             }
-            AppEvent::AgentDone { generation, .. } => {
+            AppEvent::AgentDone {
+                generation,
+                report,
+                proposals,
+            } => {
                 if let Modal::Agent(state) = &mut self.modal
                     && state.generation == generation
                 {
+                    state.streaming.clear();
                     state.running = false;
+                    if !report.messages.is_empty() {
+                        state.history = report.messages;
+                    }
+                    state.usage.add_assign(report.usage);
+                    if !proposals.is_empty() {
+                        state.proposals.extend(proposals);
+                        state.selected_proposal = state.proposals.len() - 1;
+                    }
                 }
             }
             AppEvent::AgentError {
@@ -543,6 +592,10 @@ impl App {
                 if let Modal::Agent(state) = &mut self.modal
                     && state.generation == generation
                 {
+                    if !state.streaming.is_empty() {
+                        let partial = std::mem::take(&mut state.streaming);
+                        state.transcript.push(AgentEntry::Assistant(partial));
+                    }
                     state.transcript.push(AgentEntry::Error(message));
                     state.running = false;
                 }
@@ -1223,40 +1276,267 @@ impl App {
         Action::Nothing
     }
 
-    /// Open the per-resource explain modal (X key): facts now, logs+alerts enrich async.
-    /// Open the tool-calling agent modal (`:agent`).
+    /// Build live redacted agent context from the current TUI scope, view, and row.
+    pub fn agent_context(&self) -> kctl_ai::AgentContext {
+        let scope_label = if !self.scope_label.is_empty() {
+            self.scope_label.clone()
+        } else {
+            self.spec.as_ref().map(|s| s.label()).unwrap_or_default()
+        };
+        let default_project = self
+            .current_row()
+            .map(|r| r.project().to_string())
+            .or_else(|| {
+                self.tree
+                    .as_ref()
+                    .and_then(|t| (t.projects.len() == 1).then(|| t.projects[0].project_id.clone()))
+            })
+            .or_else(|| {
+                self.spec
+                    .as_ref()
+                    .and_then(|s| (s.projects.len() == 1).then(|| s.projects[0].clone()))
+            });
+        let selected_resource = self.current_row().map(|row| match row {
+            Row::Run(r) => kctl_ai::SelectedResourceContext {
+                kind: format!("cloudrun/{:?}", r.kind),
+                name: r.name.clone(),
+                project: r.project.clone(),
+                location: r.location.clone(),
+                summary: Some(format!(
+                    "min={:?} max={:?} ingress={:?} egress={:?}",
+                    r.min_instances, r.max_instances, r.ingress, r.vpc_egress
+                )),
+            },
+            Row::Ma(r) => kctl_ai::SelectedResourceContext {
+                kind: format!("{:?}/Instance", r.service),
+                name: r.name.clone(),
+                project: r.project.clone(),
+                location: r.location.clone(),
+                summary: Some(format!(
+                    "state={:?} version={:?} pending_updates={}",
+                    r.state,
+                    r.current_version,
+                    r.available_versions.len()
+                )),
+            },
+            Row::Cai(a) => kctl_ai::SelectedResourceContext {
+                kind: a.asset_type.clone(),
+                name: a.display_name.clone(),
+                project: a.project.clone(),
+                location: a.location.clone(),
+                summary: Some(format!("state={}", a.state)),
+            },
+        });
+        kctl_ai::AgentContext {
+            scope_label: (!scope_label.is_empty()).then_some(scope_label),
+            scope_tree: self.tree.clone(),
+            default_project,
+            project_mode_map: self.mode_map.clone(),
+            active_view: Some(self.view.label().to_string()),
+            selected_resource,
+        }
+    }
+
+    /// Open (or resume) the tool-calling agent modal (`:agent`).
     pub fn open_agent(&mut self) {
-        self.modal = Modal::Agent(Box::new(AgentState::new(self.generation)));
+        let state = match self.agent_session.take() {
+            Some(mut saved) => {
+                saved.generation = self.generation;
+                saved.running = false;
+                saved.streaming.clear();
+                saved
+            }
+            None => AgentState::new(self.generation),
+        };
+        self.modal = Modal::Agent(Box::new(state));
+    }
+
+    /// Close the agent modal, preserving conversation history & cancelling any active turn.
+    pub fn close_agent(&mut self) -> Action {
+        let Modal::Agent(mut state) = std::mem::replace(&mut self.modal, Modal::None) else {
+            return Action::Nothing;
+        };
+        let was_running = state.running;
+        state.running = false;
+        state.streaming.clear();
+        self.agent_session = Some(*state);
+        if was_running {
+            Action::CancelAgent
+        } else {
+            Action::Nothing
+        }
+    }
+
+    /// Cancel an in-flight agent turn without closing the modal (`Ctrl-C`).
+    pub fn agent_cancel_turn(&mut self) -> Action {
+        if let Modal::Agent(state) = &mut self.modal
+            && state.running
+        {
+            if !state.streaming.is_empty() {
+                let mut partial = std::mem::take(&mut state.streaming);
+                partial.push_str(" …[cancelled]");
+                state.transcript.push(AgentEntry::Assistant(partial));
+            }
+            state.running = false;
+            state.generation = state.generation.wrapping_add(1);
+            return Action::CancelAgent;
+        }
+        Action::Nothing
+    }
+
+    /// Clear agent conversation history and staged proposals (`Ctrl-L` or `/clear`).
+    pub fn agent_clear(&mut self) -> Action {
+        self.agent_session = None;
+        if let Modal::Agent(state) = &mut self.modal {
+            let was_running = state.running;
+            state.clear();
+            if was_running {
+                state.generation = state.generation.wrapping_add(1);
+                return Action::CancelAgent;
+            }
+        }
+        Action::Nothing
+    }
+
+    /// Cycle through staged proposals when multiple dry-run plans exist (`Tab`).
+    pub fn agent_cycle_proposal(&mut self) {
+        if let Modal::Agent(state) = &mut self.modal
+            && !state.proposals.is_empty()
+        {
+            state.selected_proposal = (state.selected_proposal + 1) % state.proposals.len();
+        }
+    }
+
+    /// Hand off the selected staged proposal to the interactive `Modal::Diff` (`Ctrl-P` or `/review`).
+    pub fn agent_review_proposal(&mut self) -> Action {
+        if self.readonly {
+            self.status = "read-only mode — mutations disabled".into();
+            return Action::Nothing;
+        }
+        let proposal = match &self.modal {
+            Modal::Agent(state) => {
+                if state.running {
+                    self.status = "wait for agent turn to finish (or Ctrl-C to cancel)".into();
+                    return Action::Nothing;
+                }
+                if state.proposals.is_empty() {
+                    self.status = "no staged dry-run proposal to review".into();
+                    return Action::Nothing;
+                }
+                let idx = state
+                    .selected_proposal
+                    .min(state.proposals.len().saturating_sub(1));
+                state.proposals[idx].clone()
+            }
+            _ => return Action::Nothing,
+        };
+        if let Modal::Agent(mut state) = std::mem::replace(&mut self.modal, Modal::None) {
+            state.running = false;
+            state.streaming.clear();
+            self.agent_session = Some(*state);
+        }
+        match proposal.payload {
+            kctl_ai::StagedPayload::CloudRun { mutation, targets } => {
+                self.open_diff_with(
+                    proposal.plan,
+                    AnyMutation::Run(mutation),
+                    AnyTargets::Run(targets),
+                );
+            }
+            kctl_ai::StagedPayload::Maintenance {
+                mutation, targets, ..
+            } => {
+                self.open_diff_with(
+                    proposal.plan,
+                    AnyMutation::Ma(mutation),
+                    AnyTargets::Ma(targets),
+                );
+            }
+        }
+        Action::Nothing
     }
 
     /// Submit the typed question to the agent (Enter in the agent modal).
     pub fn agent_submit(&mut self) -> Action {
-        if let Modal::Agent(state) = &mut self.modal {
-            let question = state.input.trim().to_string();
-            if state.running || question.is_empty() {
-                return Action::Nothing;
+        let cmd_or_question = match &mut self.modal {
+            Modal::Agent(state) => {
+                let q = state.input.value().trim().to_string();
+                if state.running || q.is_empty() {
+                    return Action::Nothing;
+                }
+                state.input.reset();
+                q
             }
-            state.input.clear();
-            state.transcript.push(AgentEntry::User(question.clone()));
+            _ => return Action::Nothing,
+        };
+
+        match cmd_or_question.as_str() {
+            "/clear" => return self.agent_clear(),
+            "/review" | "/diff" => return self.agent_review_proposal(),
+            _ => {}
+        }
+
+        let context = self.agent_context();
+        let sys_prompt = kctl_ai::build_system_prompt(&context);
+
+        if let Modal::Agent(state) = &mut self.modal {
+            let mut messages = if state.history.is_empty() {
+                vec![kctl_ai::Message::system(sys_prompt)]
+            } else {
+                let mut m = state.history.clone();
+                if m.first().map(|x| x.role) == Some(kctl_ai::Role::System) {
+                    m[0] = kctl_ai::Message::system(sys_prompt);
+                } else {
+                    m.insert(0, kctl_ai::Message::system(sys_prompt));
+                }
+                trim_agent_history(&mut m, 60);
+                m
+            };
+            messages.push(kctl_ai::Message::user(cmd_or_question.clone()));
+            state
+                .transcript
+                .push(AgentEntry::User(cmd_or_question.clone()));
+            state.streaming.clear();
+            state.follow = true;
             state.running = true;
             return Action::RunAgent {
-                question,
+                question: cmd_or_question,
+                messages,
+                context: Box::new(context),
                 generation: state.generation,
             };
         }
         Action::Nothing
     }
 
-    /// Scroll the agent transcript.
+    /// Scroll the agent transcript (scrolling up disables auto-follow; reaching bottom re-enables).
     pub fn agent_scroll(&mut self, delta: i32) {
         if let Modal::Agent(state) = &mut self.modal {
-            let max = (state.transcript.len() as u16)
-                .saturating_mul(4)
-                .saturating_sub(1);
-            state.scroll = (state.scroll as i32 + delta).clamp(0, max as i32) as u16;
+            let line_est: usize = state
+                .transcript
+                .iter()
+                .map(|e| match e {
+                    AgentEntry::Assistant(t) => t.lines().count().max(1) + 1,
+                    _ => 2,
+                })
+                .sum::<usize>()
+                + state.streaming.lines().count();
+            let max = (line_est as u16).saturating_sub(1);
+            if delta < 0 {
+                if state.follow {
+                    state.scroll = max;
+                }
+                state.follow = false;
+            }
+            let next = (state.scroll as i32 + delta).clamp(0, max as i32) as u16;
+            state.scroll = next;
+            if delta > 0 && next >= max {
+                state.follow = true;
+            }
         }
     }
 
+    /// Open the per-resource explain modal (X key): facts now, logs+alerts enrich async.
     pub fn open_explain(&mut self) -> Action {
         let (facts, target) = match self.current_row() {
             Some(Row::Run(r)) => (explain::facts_from_run(r), Some(target_from_run(r))),
@@ -2547,12 +2827,12 @@ mod tests {
         app.execute_command(Command::Agent);
         assert!(matches!(app.modal, Modal::Agent(_)));
         if let Modal::Agent(s) = &mut app.modal {
-            s.input = "any alerts?".into();
+            s.input = Input::new("any alerts?".into());
         }
         let g = app.generation;
         assert!(matches!(
             app.agent_submit(),
-            Action::RunAgent { question, generation } if question == "any alerts?" && generation == g
+            Action::RunAgent { question, generation, .. } if question == "any alerts?" && generation == g
         ));
         app.apply(AppEvent::AgentProgress {
             generation: g,
@@ -2578,8 +2858,9 @@ mod tests {
             report: kctl_ai::AgentReport {
                 final_text: "checking".into(),
                 turns: 1,
-                actions: vec![],
+                ..Default::default()
             },
+            proposals: vec![],
         });
         match &app.modal {
             Modal::Agent(s) => {
@@ -2605,6 +2886,117 @@ mod tests {
         assert!(
             matches!(&app.modal, Modal::Agent(s) if matches!(s.transcript.last(), Some(AgentEntry::Error(m)) if m == "boom"))
         );
+    }
+
+    #[test]
+    fn agent_streaming_multi_turn_and_staged_proposal_diff_handoff() {
+        let mut app = loaded_app();
+        app.open_agent();
+        let g = app.generation;
+
+        // Turn 1: live AssistantDelta streaming -> Assistant flush + staged CloudRun proposal
+        if let Modal::Agent(s) = &mut app.modal {
+            s.input = Input::new("scale api to min 2".into());
+        }
+        let act = app.agent_submit();
+        assert!(matches!(
+            act,
+            Action::RunAgent { ref messages, .. } if messages.len() == 2 && messages[0].role == kctl_ai::Role::System
+        ));
+
+        app.apply(AppEvent::AgentProgress {
+            generation: g,
+            progress: kctl_ai::AgentProgress::AssistantDelta("Staging ".into()),
+        });
+        app.apply(AppEvent::AgentProgress {
+            generation: g,
+            progress: kctl_ai::AgentProgress::AssistantDelta("scale preview.".into()),
+        });
+        assert!(matches!(&app.modal, Modal::Agent(s) if s.streaming == "Staging scale preview."));
+
+        app.apply(AppEvent::AgentProgress {
+            generation: g,
+            progress: kctl_ai::AgentProgress::Assistant("Staging scale preview.".into()),
+        });
+        assert!(matches!(&app.modal, Modal::Agent(s) if s.streaming.is_empty()));
+
+        let target = cloudrun::parse_run_service("app-alpha", &run_raw("app-alpha", "api", 0));
+        let mutation = RunMutation::Scale {
+            min: Some(2),
+            max: None,
+        };
+        let plan = CloudRunAdapter::new()
+            .plan_mutation(std::slice::from_ref(&target), &mutation)
+            .unwrap();
+        let proposal = kctl_ai::StagedProposal {
+            tool: "scale_service".into(),
+            summary: "scale cloudrun/api (min=2)".into(),
+            plan,
+            payload: kctl_ai::StagedPayload::CloudRun {
+                mutation,
+                targets: vec![target],
+            },
+        };
+        app.apply(AppEvent::AgentDone {
+            generation: g,
+            report: kctl_ai::AgentReport {
+                final_text: "Staging scale preview.".into(),
+                turns: 2,
+                usage: kctl_ai::Usage {
+                    prompt_tokens: 100,
+                    completion_tokens: 40,
+                    total_tokens: 140,
+                    cached_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                messages: vec![
+                    kctl_ai::Message::system("sys"),
+                    kctl_ai::Message::user("scale api to min 2"),
+                    kctl_ai::Message::assistant("Staging scale preview."),
+                ],
+                ..Default::default()
+            },
+            proposals: vec![proposal],
+        });
+
+        // Turn 2 preserves multi-turn history
+        if let Modal::Agent(s) = &mut app.modal {
+            assert_eq!(s.proposals.len(), 1);
+            assert_eq!(s.usage.total_tokens, 140);
+            s.input = Input::new("why min 2?".into());
+        }
+        let act2 = app.agent_submit();
+        assert!(matches!(
+            act2,
+            Action::RunAgent { ref messages, .. } if messages.len() == 4
+        ));
+        // Cancel turn 2 cleanly
+        assert!(matches!(app.agent_cancel_turn(), Action::CancelAgent));
+
+        // Ctrl-P / agent_review_proposal transitions to Modal::Diff while saving agent_session
+        app.agent_review_proposal();
+        assert!(matches!(app.modal, Modal::Diff { .. }));
+        assert!(app.agent_session.is_some());
+
+        // Reopening :agent restores the multi-turn transcript and proposals
+        app.open_agent();
+        match &app.modal {
+            Modal::Agent(s) => {
+                assert_eq!(s.proposals.len(), 1);
+                assert_eq!(s.history.len(), 3);
+            }
+            _ => panic!("expected restored agent modal"),
+        }
+
+        // /clear resets the session
+        if let Modal::Agent(s) = &mut app.modal {
+            s.input = Input::new("/clear".into());
+        }
+        app.agent_submit();
+        assert!(matches!(
+            &app.modal,
+            Modal::Agent(s) if s.transcript.is_empty() && s.proposals.is_empty() && s.history.is_empty()
+        ));
     }
 
     #[test]

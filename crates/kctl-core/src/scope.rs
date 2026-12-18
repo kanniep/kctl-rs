@@ -256,10 +256,10 @@ pub struct ScopeArgs {
     #[arg(long, value_name = "ORG_ID")]
     pub org: Option<String>,
     /// Folder id(s), repeatable or comma-separated (recursive by default).
-    #[arg(long, value_name = "ID", value_delimiter = ',', num_args = 1..)]
+    #[arg(long, value_name = "ID", value_delimiter = ',')]
     pub folder: Vec<String>,
     /// Project id(s), repeatable or comma-separated.
-    #[arg(short = 'p', long, value_name = "ID", value_delimiter = ',', num_args = 1..)]
+    #[arg(short = 'p', long, value_name = "ID", value_delimiter = ',')]
     pub project: Vec<String>,
     /// File with one project id per line ('#' comments ignored).
     #[arg(short = 'f', long, value_name = "PATH")]

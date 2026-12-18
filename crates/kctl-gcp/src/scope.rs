@@ -294,11 +294,12 @@ impl<'a> ScopeResolver<'a> {
                 .and_then(|s| s.strip_prefix("folders/"))
                 .filter(|fid| folder_meta.contains_key(*fid))
                 .map(str::to_string);
-            let (anc_ids, anc_names) = match &parent_fid {
+            let (ancestor_ids, ancestor_names) = match &parent_fid {
                 Some(fid) => folder_ancestry(fid),
                 None => (vec![], vec![]),
             };
-            let leaves = ingest_projects(ctx, std::slice::from_ref(p), &anc_ids, &anc_names);
+            let leaves =
+                ingest_projects(ctx, std::slice::from_ref(p), &ancestor_ids, &ancestor_names);
             if let Some(fid) = parent_fid {
                 folder_projects.entry(fid).or_default().extend(leaves);
             } else {

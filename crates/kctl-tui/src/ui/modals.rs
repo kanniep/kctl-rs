@@ -391,25 +391,61 @@ pub(super) fn render_xray(f: &mut Frame, area: Rect, state: &XrayState, theme: &
     f.render_widget(p, inner);
 }
 
+fn push_assistant_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    text: &str,
+    streaming: bool,
+    theme: &Palette,
+) {
+    let badge_style = Style::default().fg(theme.info).add_modifier(Modifier::BOLD);
+    let mut first = true;
+    for raw_line in text.split('\n') {
+        let prefix = if first {
+            first = false;
+            Span::styled(" ai  ", badge_style)
+        } else {
+            Span::raw("     ")
+        };
+        let spans = vec![prefix, Span::raw(raw_line.to_string())];
+        lines.push(Line::from(spans));
+    }
+    if streaming && let Some(last) = lines.last_mut() {
+        last.spans
+            .push(Span::styled("▍", Style::default().fg(theme.info)));
+    }
+}
+
 pub(super) fn render_agent(
     f: &mut Frame,
     area: Rect,
     state: &crate::app::AgentState,
+    spinner: usize,
     theme: &Palette,
 ) {
     let rect = popup(area, 86, 86);
     f.render_widget(Clear, rect);
-    let title = " Agent — Enter ask, j/k scroll, Esc close ";
+    let title = " Agent — Enter ask, Up/Dn scroll, Ctrl-P review, Ctrl-L clear, Esc close ";
     let block = Block::bordered()
         .border_style(Style::default().fg(theme.border))
         .title(Line::from(title).bold());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
-    let parts = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).split(inner);
+
+    let has_proposals = !state.proposals.is_empty();
+    let parts = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(u16::from(has_proposals)),
+        Constraint::Length(3),
+    ])
+    .split(inner);
+
     let mut lines: Vec<Line> = Vec::new();
-    if state.transcript.is_empty() {
+    if state.transcript.is_empty() && state.streaming.is_empty() {
         lines.push(
-            Line::from(" Ask about your GCP estate, e.g. \"any open alerts in app-pro?\"").dim(),
+            Line::from(
+                " Ask about your GCP estate across scopes, e.g. \"investigate errors or alerts in this scope\"",
+            )
+            .dim(),
         );
     }
     for entry in &state.transcript {
@@ -423,13 +459,7 @@ pub(super) fn render_agent(
                 ),
                 Span::raw(t.clone()),
             ])),
-            AgentEntry::Assistant(t) => lines.push(Line::from(vec![
-                Span::styled(
-                    " ai  ",
-                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(t.clone()),
-            ])),
+            AgentEntry::Assistant(t) => push_assistant_lines(&mut lines, t, false, theme),
             AgentEntry::ToolCall { name, arguments } => lines.push(Line::from(vec![
                 Span::styled(" ->  ", Style::default().fg(theme.warn)),
                 Span::raw(format!("{name}({arguments})")),
@@ -444,7 +474,7 @@ pub(super) fn render_agent(
                 } else {
                     (" ok  ", theme.ok)
                 };
-                let preview: String = output.chars().take(200).collect();
+                let preview: String = output.chars().take(180).collect();
                 lines.push(Line::from(vec![
                     Span::styled(tag, Style::default().fg(color)),
                     Span::raw(format!("{name}: {preview}")),
@@ -454,26 +484,89 @@ pub(super) fn render_agent(
                 Span::styled(" err ", Style::default().fg(theme.error)),
                 Span::raw(t.clone()),
             ])),
+            AgentEntry::Note(t) => lines.push(Line::from(vec![
+                Span::styled(" ctx ", Style::default().fg(theme.dim)),
+                Span::styled(
+                    t.clone(),
+                    Style::default()
+                        .fg(theme.dim)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ])),
         }
     }
+    if !state.streaming.is_empty() {
+        push_assistant_lines(&mut lines, &state.streaming, true, theme);
+    }
+
+    let pane_w = parts[0].width.max(1) as usize;
+    let visual_lines: u16 = lines
+        .iter()
+        .map(|l| (l.width().max(1).div_ceil(pane_w)) as u16)
+        .sum();
+    let max_scroll = visual_lines.saturating_sub(parts[0].height);
+    let scroll = if state.follow {
+        max_scroll
+    } else {
+        state.scroll.min(max_scroll)
+    };
+
     f.render_widget(
         Paragraph::new(lines)
-            .scroll((state.scroll, 0))
+            .scroll((scroll, 0))
             .wrap(Wrap { trim: false }),
         parts[0],
     );
-    let status = if state.running {
-        format!(" {} thinking…", SPINNER[0])
+
+    if has_proposals {
+        let idx = state
+            .selected_proposal
+            .min(state.proposals.len().saturating_sub(1));
+        let prop = &state.proposals[idx];
+        let cycle_hint = if state.proposals.len() > 1 {
+            "  [Tab] cycle"
+        } else {
+            ""
+        };
+        let banner = Line::from(vec![
+            Span::styled(
+                format!(" staged {}/{} ", idx + 1, state.proposals.len()),
+                Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(prop.summary.clone()),
+            Span::styled(
+                format!(" — [Ctrl-P] review diff{cycle_hint}"),
+                Style::default().fg(theme.dim),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(banner), parts[1]);
+    }
+
+    let spin = SPINNER[spinner % SPINNER.len()];
+    let tok_suffix = if state.usage.total_tokens > 0 {
+        if state.usage.cached_tokens > 0 {
+            format!(
+                " · {} tok ({} cached)",
+                state.usage.total_tokens, state.usage.cached_tokens
+            )
+        } else {
+            format!(" · {} tok", state.usage.total_tokens)
+        }
     } else {
-        " ready".to_string()
+        String::new()
+    };
+    let status = if state.running {
+        format!(" {spin} thinking… (Ctrl-C cancel){tok_suffix}")
+    } else {
+        format!(" ready{tok_suffix}")
     };
     let input_line = Line::from(vec![
         Span::styled(" > ", Style::default().fg(theme.accent)),
-        Span::raw(state.input.clone()),
+        Span::raw(state.input.value().to_string()),
         Span::styled(status, Style::default().fg(theme.dim)),
     ]);
     let input_block = Block::bordered().border_style(Style::default().fg(theme.border));
-    f.render_widget(Paragraph::new(input_line).block(input_block), parts[1]);
+    f.render_widget(Paragraph::new(input_line).block(input_block), parts[2]);
 }
 
 pub(super) fn render_explain(

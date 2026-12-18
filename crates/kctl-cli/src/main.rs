@@ -303,6 +303,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 commands::explain::run_explain(args, cli.quota_project.as_deref()).await?;
                 Ok(ExitCode::SUCCESS)
             }
+            GcpCommand::Agent(args) => {
+                commands::agent::run_agent_cmd(args, cli.quota_project.as_deref()).await?;
+                Ok(ExitCode::SUCCESS)
+            }
         },
         Some(Command::Config { cmd }) => commands::config_cmd::dispatch(cmd).await,
         Some(Command::Update(args)) => {

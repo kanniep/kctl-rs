@@ -463,4 +463,106 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cell_value_extracts_all_views_and_extra_columns() {
+        use kctl_resources::cai::CaiAsset;
+        use kctl_resources::cloudrun::parse_run_service;
+        use kctl_resources::maintenance::{
+            parse_alloydb_cluster, parse_redis_instance, parse_sql_instance,
+        };
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let run_row = Row::Run(parse_run_service(
+            "demo-prod",
+            &json!({
+                "name": "projects/demo-prod/locations/us-central1/services/api",
+                "uri": "https://api.example.run.app",
+                "ingress": "INGRESS_TRAFFIC_ALL",
+                "latestReadyRevision": "projects/demo-prod/locations/us-central1/services/api/revisions/api-00001",
+                "labels": { "env": "prod" },
+                "template": {
+                    "maxInstanceRequestConcurrency": 40,
+                    "scaling": { "minInstanceCount": 1, "maxInstanceCount": 5 },
+                    "vpcAccess": { "connector": "projects/demo-prod/locations/us-central1/connectors/vpc-conn", "egress": "ALL_TRAFFIC" },
+                    "containers": [{ "resources": { "limits": { "cpu": "1", "memory": "512Mi" } } }]
+                }
+            }),
+        ));
+        let sql_row = Row::Ma(parse_sql_instance(
+            "demo-prod",
+            &json!({
+                "name": "db-1",
+                "region": "us-central1",
+                "databaseVersion": "POSTGRES_16",
+                "maintenanceVersion": "POSTGRES_16_4",
+                "state": "RUNNABLE",
+                "ipAddresses": [{ "type": "PRIVATE", "ipAddress": "10.0.0.2" }],
+                "settings": {
+                    "tier": "db-custom-2-8192",
+                    "availabilityType": "REGIONAL",
+                    "dataDiskSizeGb": "100",
+                    "dataDiskType": "PD_SSD",
+                    "backupConfiguration": { "enabled": true }
+                }
+            }),
+        ));
+        let redis_row = Row::Ma(parse_redis_instance(
+            "demo-prod",
+            &json!({
+                "name": "projects/demo-prod/locations/us-central1/instances/r-1",
+                "state": "READY",
+                "tier": "BASIC",
+                "memorySizeGb": 4,
+                "host": "10.0.1.5"
+            }),
+        ));
+        let alloy_row = Row::Ma(parse_alloydb_cluster(
+            "demo-prod",
+            &json!({
+                "name": "projects/demo-prod/locations/us-central1/clusters/a-1",
+                "state": "READY",
+                "databaseVersion": "POSTGRES_15",
+                "networkConfig": { "network": "projects/demo-prod/global/networks/vpc-a" }
+            }),
+            &[],
+        ));
+        let cai_row = Row::Cai(CaiAsset {
+            asset_type: "storage.googleapis.com/Bucket".into(),
+            project: "demo-prod".into(),
+            location: "us".into(),
+            name: "b-1".into(),
+            display_name: "Bucket One".into(),
+            full_name: "//storage.googleapis.com/b-1".into(),
+            state: "ACTIVE".into(),
+            labels: BTreeMap::from([("env".into(), "prod".into())]),
+            raw: json!({ "parentFullResourceName": "//cloudresourcemanager.googleapis.com/projects/demo-prod" }),
+        });
+
+        for (view, row) in [
+            (ViewKind::Run, &run_row),
+            (ViewKind::Sql, &sql_row),
+            (ViewKind::Redis, &redis_row),
+            (ViewKind::AlloyDb, &alloy_row),
+            (ViewKind::Cai, &cai_row),
+        ] {
+            for c in all_columns(view) {
+                let _ = cell_value(row, c.key);
+            }
+            assert_eq!(cell_value(row, "nonexistent_key"), "-");
+        }
+
+        assert_eq!(cell_value(&run_row, "vpc_connector"), "vpc-conn");
+        assert_eq!(cell_value(&run_row, "revision"), "api-00001");
+        assert_eq!(cell_value(&sql_row, "ip"), "10.0.0.2");
+        assert_eq!(cell_value(&sql_row, "disk"), "100GB SSD");
+        assert_eq!(cell_value(&sql_row, "backup"), "on");
+        assert_eq!(cell_value(&redis_row, "host"), "10.0.1.5");
+        assert_eq!(cell_value(&redis_row, "memory"), "4G");
+        assert_eq!(cell_value(&alloy_row, "network"), "vpc-a");
+        assert_eq!(cell_value(&cai_row, "display_name"), "Bucket One");
+        assert_eq!(cell_value(&cai_row, "parent"), "demo-prod");
+        assert_eq!(cell_value(&cai_row, "labels"), "env=prod");
+    }
 }

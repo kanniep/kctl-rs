@@ -665,11 +665,12 @@ fn build_run_lines(
     if let Some(cmek) = raw_str(&template, &["encryptionKey"]) {
         lines.push(kv("CMEK Key", cmek, theme));
     }
-    if let Some(ba) = raw_val(&r.raw, &["binaryAuthorization"]) {
-        let mode = if ba.get("useDefault").and_then(Value::as_bool) == Some(true) {
+    if let Some(binauth) = raw_val(&r.raw, &["binaryAuthorization"]) {
+        let mode = if binauth.get("useDefault").and_then(Value::as_bool) == Some(true) {
             "default policy"
         } else {
-            ba.get("policy")
+            binauth
+                .get("policy")
                 .and_then(Value::as_str)
                 .unwrap_or("configured")
         };

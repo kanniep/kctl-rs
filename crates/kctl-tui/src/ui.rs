@@ -166,7 +166,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::Explain(state) => render_explain(f, area, state, &app.theme),
         Modal::Xray(state) => render_xray(f, area, state, &app.theme),
         Modal::Gcs(state) => render_gcs(f, area, state, &app.theme),
-        Modal::Agent(state) => render_agent(f, area, state, &app.theme),
+        Modal::Agent(state) => render_agent(f, area, state, app.spinner, &app.theme),
         Modal::ScopePicker(state) => render_scope_picker(f, area, state, &app.theme),
         Modal::ColumnPicker(state) => render_column_picker(f, area, state, &app.theme),
     }

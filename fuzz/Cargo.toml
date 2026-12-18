@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 kctl-tui = { path = "../crates/kctl-tui" }
 kctl-core = { path = "../crates/kctl-core" }
+kctl-ai = { path = "../crates/kctl-ai" }
 toml = "1.2.3"
 
 # Detached from the parent workspace (nightly-only libFuzzer targets).
@@ -40,6 +41,13 @@ bench = false
 [[bin]]
 name = "config_toml"
 path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_sse"
+path = "fuzz_targets/parse_sse.rs"
 test = false
 doc = false
 bench = false

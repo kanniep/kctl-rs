@@ -413,7 +413,7 @@ pub fn spawn_ai_explain(
             }
         };
         use futures::StreamExt;
-        let mut stream = kctl_ai::provider::content_stream(resp);
+        let mut stream = kctl_ai::provider::content_stream_with(resp, client.backend());
         while let Some(chunk) = stream.next().await {
             if cancel.is_cancelled() {
                 return;
@@ -437,45 +437,72 @@ pub fn spawn_ai_explain(
     });
 }
 
-/// System prompt for the tool-calling agent.
-const AGENT_SYSTEM_PROMPT: &str = "You are kctl's operations agent. Investigate GCP resources by calling the provided read tools (list_alerts, list_traces, investigate_service). Mutating tools (scale_service) only produce dry-run previews and never execute; surface the preview and tell the user it requires --apply. Be concise: summarize findings, cite tool output, and recommend next steps. Do not invent data.";
-
-/// Spawn a tool-calling agent run, streaming progress to the TUI.
+/// Spawn a multi-turn streaming tool-calling agent run, forwarding all progress
+/// events in strict order and returning staged dry-run proposals on completion.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_agent(
     ai: kctl_ai::Client,
     gcp: Arc<GcpClient>,
-    question: String,
+    messages: Vec<kctl_ai::Message>,
+    context: kctl_ai::AgentContext,
+    opts: kctl_ai::AgentOptions,
     generation: u64,
     tx: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        let messages = vec![
-            kctl_ai::Message::system(AGENT_SYSTEM_PROMPT),
-            kctl_ai::Message::user(question),
-        ];
         let tools = kctl_ai::gcp_tools();
-        let mut exec = kctl_ai::GcpTools::new(gcp);
-        let progress_tx = tx.clone();
-        let result = kctl_ai::run_agent(
-            &ai,
-            messages,
-            &tools,
-            &mut exec,
-            kctl_ai::AgentOptions::default(),
-            move |p| {
-                if !cancel.is_cancelled() {
-                    let _ = progress_tx.try_send(AppEvent::AgentProgress {
-                        generation,
-                        progress: p,
-                    });
+        let exec = kctl_ai::GcpTools::with_context(gcp, context);
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<kctl_ai::AgentProgress>();
+        let forward_tx = tx.clone();
+        let forward_cancel = cancel.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(progress) = prog_rx.recv().await {
+                if forward_cancel.is_cancelled() {
+                    break;
                 }
-            },
-        )
-        .await;
+                if forward_tx
+                    .send(AppEvent::AgentProgress {
+                        generation,
+                        progress,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let cb_cancel = cancel.clone();
+        let maybe_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = kctl_ai::run_agent(&ai, messages, &tools, &exec, opts, move |p| {
+                if !cb_cancel.is_cancelled() {
+                    let _ = prog_tx.send(p);
+                }
+            }) => Some(res),
+        };
+        let _ = forwarder.await;
+
+        let Some(result) = maybe_result else {
+            return;
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
         match result {
             Ok(report) => {
-                let _ = tx.send(AppEvent::AgentDone { generation, report }).await;
+                let proposals = exec.take_proposals();
+                let _ = tx
+                    .send(AppEvent::AgentDone {
+                        generation,
+                        report,
+                        proposals,
+                    })
+                    .await;
             }
             Err(e) => {
                 let _ = tx

@@ -1,5 +1,6 @@
 //! CLI subcommand implementations.
 
+pub mod agent;
 pub mod config_cmd;
 pub mod explain;
 pub mod investigate;

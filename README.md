@@ -126,6 +126,8 @@ All mutations are dry-run by default: the TUI shows a field-level diff preview a
 ```sh
 kctl gcp explain -p app-pro --service run        # ranked findings per Cloud Run resource
 kctl gcp explain -p app-pro --service sql --resource ledger --json
+kctl gcp agent -p app-pro "triage open alerts and error groups"
+kctl gcp agent --backend anthropic -p app-pro "why is api returning 5xx?"   # openai | responses | anthropic
 kctl gcp investigate -p app-pro                  # fleet error-group triage
 kctl gcp metrics -p app-pro                      # curated dashboards
 kctl gcp logs -p app-pro                         # recent logs
@@ -141,3 +143,6 @@ Read `docs/plan/` in order before implementing:
 4. [`docs/plan/03-resource-adapters.md`](docs/plan/03-resource-adapters.md) — `ResourceAdapter` trait and exact GCP REST specifications for CAI, Cloud Run, Cloud SQL, Memorystore Redis, and AlloyDB.
 5. [`docs/plan/04-tui-and-cli-ux.md`](docs/plan/04-tui-and-cli-ux.md) — `k9s`-style TUI layout, keybindings, bulk update workflow, and scriptable CLI command tree.
 6. [`docs/plan/05-roadmap-and-distribution.md`](docs/plan/05-roadmap-and-distribution.md) — Vertical-slice milestones, parity testing gates, static binary builds, and Phase 2+ roadmap.
+7. [`docs/plan/06-observability.md`](docs/plan/06-observability.md) — Curated metrics and resource-scoped log drill-downs.
+8. [`docs/plan/07-investigation.md`](docs/plan/07-investigation.md) — Error-group triage, trace waterfalls, Pulse signals, and deterministic `explain`.
+9. [`docs/plan/08-ai-agent.md`](docs/plan/08-ai-agent.md) — Multi-scope streaming AI operations agent (`:agent` & `kctl gcp agent`) with staged dry-run `Modal::Diff` handoff, native OpenAI Responses / Anthropic Messages backends (strict schemas, prompt caching, thinking replay), observation masking + history compaction, spotlighting prompt-injection defense, OTel GenAI spans, and a trajectory eval harness.

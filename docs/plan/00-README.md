@@ -9,6 +9,9 @@ This directory defines the architecture, crate selection, multi-scope GCP engine
 3. [**03-resource-adapters.md**](03-resource-adapters.md) — `ResourceAdapter` trait and exact GCP REST specifications for Phase 1 domains: **Universal CAI Explorer**, **Cloud Run**, **Cloud SQL**, **Memorystore Redis**, and **AlloyDB**.
 4. [**04-tui-and-cli-ux.md**](04-tui-and-cli-ux.md) — `k9s`-style TUI-first explorer design (`ratatui 0.30`), keybindings, scope tree navigation, bulk update modal + live LRO drawer, and scriptable CLI command tree.
 5. [**05-roadmap-and-distribution.md**](05-roadmap-and-distribution.md) — Vertical-slice milestones (M0 → M4), testing & parity gates, static `musl`/`darwin-arm64` single-binary distribution, `kctl update`, and Phase 2+ expansion.
+6. [**06-observability.md**](06-observability.md) — Curated Cloud Monitoring metrics & Cloud Logging drill-down across scopes (`M` modal + `kctl gcp metrics|logs`).
+7. [**07-investigation.md**](07-investigation.md) — Root-cause cockpit correlating Error Reporting, firing alerts, Cloud Trace waterfalls, Pulse signals, and `explain` diagnostics (`I` / `X` modals + `kctl gcp investigate|explain`).
+8. [**08-ai-agent.md**](08-ai-agent.md) — Multi-scope streaming AI operations agent (`kctl-ai`), Vertex AI ADC / OpenAI / Gemini / Ollama support, 17-tool suite, and staged dry-run proposal handoff (`:agent` + `kctl gcp agent`).
 
 ---
 
