@@ -297,3 +297,80 @@ async fn cached_usage_accumulates_across_turns() {
     assert_eq!(report.usage.total_tokens, 30);
     assert_eq!(report.usage.cached_tokens, 15);
 }
+
+#[tokio::test]
+async fn multi_turn_agent_reuses_spotlight_nonce_without_duplicating_system_addendum() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(tool_call_response("c1"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(final_response("Turn 1 answer."))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(tool_call_response("c2"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(final_response("Turn 2 answer."))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(&cfg(&server.uri())).unwrap();
+    let opts = AgentOptions {
+        stream: false,
+        ..Default::default()
+    };
+
+    let r1 = run_agent(
+        &client,
+        vec![Message::system("Base prompt."), Message::user("first")],
+        &tools(),
+        &EchoExec,
+        opts,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let sys1 = r1.messages[0].content.clone();
+    assert_eq!(sys1.matches("Data-boundary protocol").count(), 1);
+    assert!(!sys1.contains("          "));
+
+    // Feed r1.messages + follow-up user question into turn 2 (TUI multi-turn flow).
+    let mut history = r1.messages;
+    history.push(Message::user("second"));
+    let r2 = run_agent(&client, history, &tools(), &EchoExec, opts, |_| {})
+        .await
+        .unwrap();
+
+    // System prompt stays byte-identical (preserves prompt cache prefix) and has one nonce.
+    assert_eq!(r2.messages[0].content, sys1);
+    assert_eq!(
+        r2.messages[0]
+            .content
+            .matches("Data-boundary protocol")
+            .count(),
+        1
+    );
+    // Both tool outputs carry the same session nonce.
+    let tool_msgs: Vec<&str> = r2
+        .messages
+        .iter()
+        .filter(|m| m.role == kctl_ai::Role::Tool)
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(tool_msgs.len(), 2);
+    assert_eq!(
+        tool_msgs[0].lines().next().unwrap_or(""),
+        tool_msgs[1].lines().next().unwrap_or("")
+    );
+}

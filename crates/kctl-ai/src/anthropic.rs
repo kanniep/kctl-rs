@@ -53,12 +53,26 @@ pub fn request_body(
     let mut msgs: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
 
-    let flush_tools = |pending: &mut Vec<Value>, msgs: &mut Vec<Value>| {
-        if !pending.is_empty() {
+    let push_user_blocks = |msgs: &mut Vec<Value>, mut blocks: Vec<Value>| {
+        if blocks.is_empty() {
+            return;
+        }
+        if let Some(last) = msgs.last_mut()
+            && last.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+        {
+            arr.append(&mut blocks);
+        } else {
             msgs.push(json!({
                 "role": "user",
-                "content": std::mem::take(pending),
+                "content": blocks,
             }));
+        }
+    };
+
+    let flush_tools = |pending: &mut Vec<Value>, msgs: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            push_user_blocks(msgs, std::mem::take(pending));
         }
     };
 
@@ -67,10 +81,10 @@ pub fn request_body(
             Role::System => system.push(json!({ "type": "text", "text": m.content })),
             Role::User => {
                 flush_tools(&mut pending_tool_results, &mut msgs);
-                msgs.push(json!({
-                    "role": "user",
-                    "content": [{ "type": "text", "text": m.content }],
-                }));
+                push_user_blocks(
+                    &mut msgs,
+                    vec![json!({ "type": "text", "text": m.content })],
+                );
             }
             Role::Assistant => {
                 flush_tools(&mut pending_tool_results, &mut msgs);

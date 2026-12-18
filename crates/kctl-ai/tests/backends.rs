@@ -314,10 +314,12 @@ async fn anthropic_replays_thinking_and_groups_tool_results() {
     assert_eq!(wire[1]["content"][0]["type"], "thinking");
     assert_eq!(wire[1]["content"][0]["signature"], "s");
     assert_eq!(wire[1]["content"][1]["type"], "tool_use");
-    // consecutive tool results grouped into one user message
+    // consecutive tool results + trailing user turn merged into one user message
     assert_eq!(wire[2]["role"], "user");
-    assert_eq!(wire[2]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(wire[2]["content"].as_array().unwrap().len(), 3);
     assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+    assert_eq!(wire[2]["content"][1]["type"], "tool_result");
+    assert_eq!(wire[2]["content"][2]["type"], "text");
     // rolling cache breakpoint on second-to-last message's last block
     let penult = &wire[wire.len() - 2];
     let blocks = penult["content"].as_array().unwrap();
@@ -448,4 +450,37 @@ async fn responses_json_fallback_when_proxy_ignores_stream() {
         .unwrap();
     assert_eq!(resp.content, "fallback");
     assert_eq!(deltas, "fallback");
+}
+
+#[test]
+fn anthropic_request_body_merges_consecutive_user_and_tool_messages() {
+    let msgs = vec![
+        Message::system("sys"),
+        Message::user("[Compacted prior conversation] summary"),
+        Message::user("newest question"),
+        Message::assistant_with_tool_calls(
+            "",
+            vec![kctl_ai::ToolCall {
+                id: "t1".into(),
+                name: "list_run".into(),
+                arguments: json!({}),
+                raw_arguments: None,
+                extra_content: None,
+            }],
+        ),
+        Message::tool("t1", r#"{"ok":true}"#),
+        Message::user("follow-up right after tool"),
+    ];
+    let body = kctl_ai::anthropic::request_body("claude-sonnet-4-5", &msgs, &[], false, 1024, None);
+    let arr = body["messages"].as_array().unwrap();
+    // Strict alternating user -> assistant -> user (never two consecutive user entries).
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["role"], "user");
+    assert_eq!(arr[0]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(arr[1]["role"], "assistant");
+    assert_eq!(arr[2]["role"], "user");
+    let third = arr[2]["content"].as_array().unwrap();
+    assert_eq!(third.len(), 2);
+    assert_eq!(third[0]["type"], "tool_result");
+    assert_eq!(third[1]["type"], "text");
 }
