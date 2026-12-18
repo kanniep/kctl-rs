@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" alt="kctl — multi-scope GCP explorer &amp; ops" width="640">
+  <img src="docs/assets/logo.svg?v=2" alt="kctl — multi-scope GCP explorer &amp; ops" width="640">
 </p>
 
 # kctl-rs
