@@ -3,14 +3,19 @@
 //! column resize/panning, detail search/caching, and view caching without
 //! needing manual terminal inspection.
 
+#![recursion_limit = "256"]
+
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use kctl_core::config::default_mode_map;
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::logging::LogEntry;
+use kctl_resources::cai::CaiAsset;
 use kctl_resources::cloudrun::{parse_run_job, parse_run_service};
-use kctl_resources::maintenance::parse_sql_instance;
+use kctl_resources::maintenance::{
+    parse_alloydb_cluster, parse_redis_instance, parse_sql_instance,
+};
 use kctl_tui::app::{Action, App, AppEvent, Focus, Modal, Row, ViewKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -521,4 +526,339 @@ fn drawer_separates_ops_api_and_log_with_tabs_and_badges() {
         }),
     );
     assert_eq!(app.drawer_tab, DrawerTab::Log);
+}
+
+#[test]
+fn detail_page_renders_all_resource_types_and_rich_fields() {
+    // 1. Rich Cloud Run Service (containers, probes, volumes, VPC, CMEK, binary auth, conditions)
+    let rich_svc = parse_run_service(
+        "demo-prod",
+        &json!({
+            "name": "projects/demo-prod/locations/us-central1/services/checkout-api",
+            "uid": "uid-checkout-1",
+            "generation": 4,
+            "uri": "https://checkout-api-demo.a.run.app",
+            "ingress": "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER",
+            "launchStage": "GA",
+            "createTime": "2026-01-01T00:00:00Z",
+            "updateTime": "2026-02-01T00:00:00Z",
+            "creator": "ci@demo-prod.iam.gserviceaccount.com",
+            "lastModifier": "deploy@demo-prod.iam.gserviceaccount.com",
+            "latestReadyRevision": "projects/demo-prod/locations/us-central1/services/checkout-api/revisions/checkout-api-00004",
+            "latestCreatedRevision": "projects/demo-prod/locations/us-central1/services/checkout-api/revisions/checkout-api-00004",
+            "binaryAuthorization": { "policy": "projects/demo-prod/policy" },
+            "customAudiences": ["https://api.example.com"],
+            "labels": { "env": "prod", "team": "checkout" },
+            "annotations": { "run.googleapis.com/description": "checkout service" },
+            "template": {
+                "serviceAccount": "checkout-sa@demo-prod.iam.gserviceaccount.com",
+                "executionEnvironment": "EXECUTION_ENVIRONMENT_GEN2",
+                "timeout": "300s",
+                "maxInstanceRequestConcurrency": 80,
+                "encryptionKey": "projects/demo-prod/locations/us-central1/keyRings/kr/cryptoKeys/k",
+                "scaling": { "minInstanceCount": 2, "maxInstanceCount": 20 },
+                "vpcAccess": {
+                    "egress": "PRIVATE_RANGES_ONLY",
+                    "networkInterfaces": [{
+                        "network": "projects/demo-prod/global/networks/vpc-main",
+                        "subnetwork": "projects/demo-prod/regions/us-central1/subnetworks/sub-a",
+                        "tags": ["run-egress", "prod"]
+                    }]
+                },
+                "volumes": [
+                    { "name": "cfg", "secret": { "secret": "app-cfg", "items": [{ "path": "cfg.yaml", "version": "latest" }] } },
+                    { "name": "cloudsql", "cloudSqlInstance": { "instances": ["demo-prod:us-central1:core-db"] } },
+                    { "name": "tmp", "emptyDir": { "medium": "MEMORY", "sizeLimit": "256Mi" } },
+                    { "name": "bucket", "gcs": { "bucket": "demo-assets", "readOnly": true } },
+                    { "name": "share", "nfs": { "server": "10.0.0.5", "path": "/exports", "readOnly": false } }
+                ],
+                "containers": [{
+                    "name": "app",
+                    "image": "us-central1-docker.pkg.dev/demo-prod/apps/checkout:v2",
+                    "command": ["/bin/checkout"],
+                    "args": ["--port=8080"],
+                    "workingDir": "/app",
+                    "ports": [{ "name": "http1", "containerPort": 8080 }],
+                    "resources": {
+                        "limits": { "cpu": "2", "memory": "1Gi" },
+                        "cpuIdle": false,
+                        "startupCpuBoost": true
+                    },
+                    "env": [
+                        { "name": "LOG_LEVEL", "value": "info" },
+                        { "name": "DB_PASSWORD", "value": "super-secret" },
+                        { "name": "API_TOKEN", "valueSource": { "secretKeyRef": { "secret": "api-tok", "version": "3" } } }
+                    ],
+                    "volumeMounts": [{ "name": "cfg", "mountPath": "/etc/cfg" }],
+                    "startupProbe": { "httpGet": { "path": "/healthz", "port": 8080 }, "initialDelaySeconds": 5, "periodSeconds": 10, "timeoutSeconds": 3, "failureThreshold": 3 },
+                    "livenessProbe": { "tcpSocket": { "port": 8080 }, "periodSeconds": 15 },
+                    "readinessProbe": { "grpc": { "port": 9090, "service": "health" } }
+                }]
+            },
+            "trafficStatuses": [
+                { "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100, "revision": "checkout-api-00004", "tag": "live", "uri": "https://live---checkout-api.a.run.app" }
+            ],
+            "conditions": [
+                { "type": "Ready", "state": "CONDITION_SUCCEEDED", "message": "all good" },
+                { "type": "RoutesReady", "state": "CONDITION_FAILED", "reason": "RouteError", "message": "transient" }
+            ]
+        }),
+    );
+
+    // 2. Rich Cloud Run Job
+    let rich_job = parse_run_job(
+        "demo-prod",
+        &json!({
+            "name": "projects/demo-prod/locations/us-central1/jobs/nightly-reconcile",
+            "uid": "uid-job-1",
+            "generation": 2,
+            "executionCount": 42,
+            "binaryAuthorization": { "useDefault": true },
+            "latestCreatedExecution": {
+                "name": "projects/demo-prod/locations/us-central1/jobs/nightly-reconcile/executions/nightly-0042",
+                "completionStatus": "EXECUTION_SUCCEEDED",
+                "createTime": "2026-02-01T01:00:00Z",
+                "completionTime": "2026-02-01T01:05:00Z"
+            },
+            "template": {
+                "taskCount": 4,
+                "parallelism": 2,
+                "template": {
+                    "maxRetries": 3,
+                    "timeout": "600s",
+                    "serviceAccount": "job-sa@demo-prod.iam.gserviceaccount.com",
+                    "containers": [{
+                        "name": "runner",
+                        "image": "us-central1-docker.pkg.dev/demo-prod/jobs/reconcile:v1",
+                        "resources": { "limits": { "cpu": "1000m", "memory": "512Mi" } }
+                    }]
+                }
+            },
+            "conditions": [{ "type": "Ready", "state": "CONDITION_SUCCEEDED" }]
+        }),
+    );
+
+    // 3. Rich Cloud SQL
+    let rich_sql = parse_sql_instance(
+        "demo-prod",
+        &json!({
+            "name": "core-db",
+            "region": "us-central1",
+            "gceZone": "us-central1-a",
+            "secondaryGceZone": "us-central1-b",
+            "createTime": "2025-06-01T00:00:00Z",
+            "databaseVersion": "POSTGRES_16",
+            "maintenanceVersion": "POSTGRES_16_4.R20260101",
+            "availableMaintenanceVersions": ["POSTGRES_16_4.R20260201"],
+            "state": "RUNNABLE",
+            "connectionName": "demo-prod:us-central1:core-db",
+            "ipAddresses": [
+                { "type": "PRIVATE", "ipAddress": "10.10.0.4" },
+                { "type": "PRIMARY", "ipAddress": "34.10.0.4" }
+            ],
+            "diskEncryptionConfiguration": {
+                "kmsKeyName": "projects/demo-prod/locations/us-central1/keyRings/kr/cryptoKeys/sql-key"
+            },
+            "settings": {
+                "edition": "ENTERPRISE_PLUS",
+                "tier": "db-perf-optimized-N-4",
+                "availabilityType": "REGIONAL",
+                "activationPolicy": "ALWAYS",
+                "pricingPlan": "PACKAGE",
+                "dataDiskSizeGb": "250",
+                "dataDiskType": "PD_SSD",
+                "storageAutoResize": true,
+                "storageAutoResizeLimit": "1000",
+                "deletionProtectionEnabled": true,
+                "insightsConfig": { "queryInsightsEnabled": true },
+                "maintenanceWindow": { "day": 7, "hour": 2, "updateTrack": "stable" },
+                "backupConfiguration": {
+                    "enabled": true,
+                    "startTime": "03:00",
+                    "location": "us",
+                    "pointInTimeRecoveryEnabled": true,
+                    "transactionLogRetentionDays": 7,
+                    "backupRetentionSettings": { "retainedBackups": 14 }
+                },
+                "ipConfiguration": {
+                    "ipv4Enabled": false,
+                    "privateNetwork": "projects/demo-prod/global/networks/vpc-main",
+                    "allocatedIpRange": "google-managed-services-vpc-main",
+                    "sslMode": "ENCRYPTED_ONLY",
+                    "pscConfig": { "pscEnabled": true },
+                    "authorizedNetworks": [{ "name": "bastion", "value": "198.51.100.0/24" }]
+                },
+                "databaseFlags": [
+                    { "name": "max_connections", "value": "500" },
+                    { "name": "log_min_duration_statement", "value": "1000" }
+                ],
+                "userLabels": { "env": "prod", "tier": "critical" }
+            }
+        }),
+    );
+
+    // 4. Rich Memorystore Redis
+    let rich_redis = parse_redis_instance(
+        "demo-prod",
+        &json!({
+            "name": "projects/demo-prod/locations/us-central1/instances/cache-primary",
+            "state": "READY",
+            "statusMessage": "healthy",
+            "createTime": "2025-07-01T00:00:00Z",
+            "alternativeLocationId": "us-central1-b",
+            "tier": "STANDARD_HA",
+            "memorySizeGb": 16,
+            "redisVersion": "REDIS_7_2",
+            "replicaCount": 2,
+            "readReplicasMode": "READ_REPLICAS_ENABLED",
+            "persistenceConfig": { "persistenceMode": "RDB", "rdbSnapshotPeriod": "TWELVE_HOURS" },
+            "nodes": [
+                { "id": "node-0", "zone": "us-central1-a" },
+                { "id": "node-1", "zone": "us-central1-b" }
+            ],
+            "host": "10.20.0.10",
+            "port": 6379,
+            "readEndpoint": "10.20.0.11",
+            "readEndpointPort": 6379,
+            "authorizedNetwork": "projects/demo-prod/global/networks/vpc-main",
+            "connectMode": "PRIVATE_SERVICE_ACCESS",
+            "reservedIpRange": "10.20.0.0/29",
+            "transitEncryptionMode": "SERVER_AUTHENTICATION",
+            "authEnabled": true,
+            "customerManagedKey": "projects/demo-prod/locations/us-central1/keyRings/kr/cryptoKeys/redis-key",
+            "redisConfigs": { "maxmemory-policy": "allkeys-lru" },
+            "labels": { "env": "prod" },
+            "maintenancePolicy": {
+                "weeklyMaintenanceWindow": [{ "day": "SUNDAY", "startTime": { "hours": 3 } }]
+            }
+        }),
+    );
+
+    // 5. Rich AlloyDB Cluster
+    let rich_alloy = parse_alloydb_cluster(
+        "demo-prod",
+        &json!({
+            "name": "projects/demo-prod/locations/us-central1/clusters/analytics-cluster",
+            "uid": "uid-alloy-1",
+            "state": "READY",
+            "clusterType": "PRIMARY",
+            "subscriptionType": "STANDARD",
+            "databaseVersion": "POSTGRES_15",
+            "createTime": "2025-08-01T00:00:00Z",
+            "updateTime": "2026-01-15T00:00:00Z",
+            "networkConfig": {
+                "network": "projects/demo-prod/global/networks/vpc-main",
+                "allocatedIpRange": "alloydb-range"
+            },
+            "pscConfig": { "pscEnabled": true },
+            "encryptionConfig": {
+                "kmsKeyName": "projects/demo-prod/locations/us-central1/keyRings/kr/cryptoKeys/alloy-key"
+            },
+            "automatedBackupPolicy": {
+                "enabled": true,
+                "location": "us-central1",
+                "weeklySchedule": { "daysOfWeek": ["SUNDAY"], "startTimes": [{ "hours": 4 }] }
+            },
+            "continuousBackupConfig": {
+                "enabled": true,
+                "recoveryWindowDays": 14
+            },
+            "maintenanceUpdatePolicy": {
+                "maintenanceWindows": [{ "day": "SATURDAY", "startTime": { "hours": 1 } }],
+                "denyMaintenancePeriods": [{
+                    "startDate": { "year": 2026, "month": 12, "day": 20 },
+                    "endDate": { "year": 2026, "month": 12, "day": 31 }
+                }]
+            },
+            "labels": { "env": "prod" }
+        }),
+        &["15.6".to_string()],
+    );
+
+    // 6. Rich CAI Asset with nested versionedResources JSON tree & secret redaction
+    let mut cai_labels = BTreeMap::new();
+    cai_labels.insert("env".into(), "prod".into());
+    let rich_cai = CaiAsset {
+        asset_type: "compute.googleapis.com/Instance".into(),
+        project: "demo-prod".into(),
+        location: "us-central1-a".into(),
+        name: "web-vm-1".into(),
+        display_name: "Web VM 1".into(),
+        full_name:
+            "//compute.googleapis.com/projects/demo-prod/zones/us-central1-a/instances/web-vm-1"
+                .into(),
+        state: "RUNNING".into(),
+        labels: cai_labels,
+        raw: json!({
+            "description": "front-end compute node",
+            "createTime": "2025-09-01T00:00:00Z",
+            "updateTime": "2026-01-10T00:00:00Z",
+            "parentFullResourceName": "//cloudresourcemanager.googleapis.com/projects/demo-prod",
+            "organization": "organizations/123456",
+            "folders": ["folders/111", "folders/222"],
+            "networkTags": ["http-server", "https-server"],
+            "additionalAttributes": { "machineType": "e2-standard-4", "zone": "us-central1-a" },
+            "versionedResources": [{
+                "version": "v1",
+                "resource": {
+                    "cpuPlatform": "Intel Cascade Lake",
+                    "deletionProtection": true,
+                    "id": 987654321,
+                    "api_secret": "must-be-redacted",
+                    "emptyArr": [],
+                    "emptyObj": {},
+                    "nullField": null,
+                    "tags": ["a", 1, true],
+                    "nested": { "l1": { "l2": { "l3": { "l4": { "l5": { "deep": "leaf" } } } } } },
+                    "items": [{ "k": "v" }]
+                }
+            }]
+        }),
+    };
+
+    let cases: Vec<(ViewKind, Row, &str)> = vec![
+        (ViewKind::Run, Row::Run(rich_svc), "Binary Auth"),
+        (ViewKind::Run, Row::Run(rich_job), "nightly-reconcile"),
+        (ViewKind::Sql, Row::Ma(rich_sql), "ENTERPRISE_PLUS"),
+        (ViewKind::Redis, Row::Ma(rich_redis), "STANDARD_HA"),
+        (ViewKind::AlloyDb, Row::Ma(rich_alloy), "analytics-cluster"),
+        (ViewKind::Cai, Row::Cai(rich_cai), "Web VM 1"),
+    ];
+
+    for (view, row, needle) in cases {
+        let mut app = App::new("demo".into(), "ops".into(), default_mode_map(), view);
+        app.welcome = false;
+        app.set_scope(ScopeSpec {
+            projects: vec!["demo-prod".into()],
+            ..Default::default()
+        });
+        let g = app.generation;
+        app.apply(AppEvent::DiscoveryDone {
+            generation: g,
+            rows: vec![row],
+            warnings: vec![],
+        });
+        app.focus = Focus::Table;
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.detail.is_some());
+        let out = render_text(&mut app, 130, 120);
+        assert!(
+            out.contains(needle),
+            "expected {needle:?} in {view:?} detail:\n{out}"
+        );
+
+        // Search inside detail page to exercise highlight_line + detail_match_lines.
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "prod".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        let _ = render_text(&mut app, 130, 60);
+
+        // Toggle raw JSON mode.
+        press(&mut app, KeyCode::Char('J'));
+        let raw_out = render_text(&mut app, 130, 40);
+        assert!(raw_out.contains("JSON") || raw_out.contains("demo-prod"));
+    }
 }
