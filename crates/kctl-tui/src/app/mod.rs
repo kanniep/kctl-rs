@@ -762,8 +762,12 @@ impl App {
                                 label: format!("All accessible ({} projects)", tree.projects.len()),
                                 detail: "auto-discover".into(),
                             });
-                            collect_picker_folders(&tree.roots, 0, &mut entries);
+                            let mut seen = std::collections::HashSet::new();
+                            collect_picker_scopes(&tree.roots, 0, &mut entries, &mut seen);
                             for p in &tree.projects {
+                                if !seen.insert(p.project_id.clone()) {
+                                    continue;
+                                }
                                 let detail = if p.ancestry_path.is_empty() {
                                     p.display_name.clone()
                                 } else {
@@ -2242,18 +2246,37 @@ impl App {
     }
 }
 
-/// Flatten accessible folders from a ScopeTree into ScopePicker entries.
-fn collect_picker_folders(nodes: &[HierarchyNode], depth: usize, out: &mut Vec<ScopePickerEntry>) {
+/// Flatten the accessible hierarchy into ScopePicker entries: folders with
+/// their projects interleaved (indented) in tree order, so projects are
+/// visible next to their parent folder instead of buried below every folder.
+fn collect_picker_scopes(
+    nodes: &[HierarchyNode],
+    depth: usize,
+    out: &mut Vec<ScopePickerEntry>,
+    seen: &mut std::collections::HashSet<String>,
+) {
     for n in nodes {
-        if n.kind == NodeKind::Folder {
-            let indent = "  ".repeat(depth);
-            out.push(ScopePickerEntry {
-                kind: ScopePickerKind::Folder,
-                id: n.id.clone(),
-                label: format!("{indent}folder/{}", n.id),
-                detail: n.display_name.clone(),
-            });
-            collect_picker_folders(&n.children, depth + 1, out);
+        let indent = "  ".repeat(depth);
+        match n.kind {
+            NodeKind::Folder => {
+                out.push(ScopePickerEntry {
+                    kind: ScopePickerKind::Folder,
+                    id: n.id.clone(),
+                    label: format!("{indent}folder/{}", n.id),
+                    detail: n.display_name.clone(),
+                });
+                collect_picker_scopes(&n.children, depth + 1, out, seen);
+            }
+            NodeKind::Project => {
+                seen.insert(n.id.clone());
+                out.push(ScopePickerEntry {
+                    kind: ScopePickerKind::Project,
+                    id: n.id.clone(),
+                    label: format!("{indent}proj/{}", n.id),
+                    detail: n.display_name.clone(),
+                });
+            }
+            NodeKind::Org => collect_picker_scopes(&n.children, depth, out, seen),
         }
     }
 }
@@ -2386,6 +2409,18 @@ mod tests {
                 .iter()
                 .any(|s| s.text == "go org/1" && s.hint == "recent scope")
         );
+    }
+
+    #[test]
+    fn picker_entries_interleave_projects_under_folders() {
+        let tree = fixture_tree();
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_picker_scopes(&tree.roots, 0, &mut entries, &mut seen);
+        let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["folder/100", "  proj/app-pro"]);
+        assert!(seen.contains("app-pro"));
+        assert!(matches!(entries[1].kind, ScopePickerKind::Project));
     }
 
     #[test]
