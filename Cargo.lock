@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-ai"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "jiff",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-aws"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dirs",
  "futures",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-azure"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jiff",
  "kctl-cloud",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-cloud"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "jiff",
@@ -1847,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "dirs",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-gcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "criterion",
  "dirs",
@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-hwc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jiff",
  "kctl-cloud",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-resources"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "criterion",
  "futures",
@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-tui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "criterion",
