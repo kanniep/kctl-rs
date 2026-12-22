@@ -15,7 +15,10 @@ fn version_flag_is_fast_and_correct() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicates::str::contains("kctl 0.1.0"));
+        .stdout(predicates::str::contains(format!(
+            "kctl {}",
+            env!("CARGO_PKG_VERSION")
+        )));
 }
 
 #[test]
