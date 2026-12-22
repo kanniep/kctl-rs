@@ -113,6 +113,7 @@ impl MaResource {
 impl ResourceSummary for MaResource {
     fn resource_id(&self) -> ResourceId {
         ResourceId {
+            provider: None,
             service: self.service.label().into(),
             project: self.project.clone(),
             location: self.location.clone(),

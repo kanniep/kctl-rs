@@ -22,4 +22,4 @@ jobs:
         with:
           tool: cargo-mutants
       - name: Mutation-test the pure crates
-        run: cargo mutants -p kctl-core -p kctl-resources --locked --jobs 4
+        run: cargo mutants -p kctl-core -p kctl-cloud -p kctl-resources --locked --jobs 4

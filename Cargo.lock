@@ -1788,6 +1788,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kctl-cloud"
+version = "0.2.2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kctl-core"
 version = "0.2.2"
 dependencies = [
@@ -1810,6 +1818,7 @@ dependencies = [
  "dirs",
  "futures",
  "jiff",
+ "kctl-cloud",
  "kctl-core",
  "regex",
  "reqwest",
@@ -1832,6 +1841,7 @@ dependencies = [
  "criterion",
  "futures",
  "jiff",
+ "kctl-cloud",
  "kctl-core",
  "kctl-gcp",
  "proptest",

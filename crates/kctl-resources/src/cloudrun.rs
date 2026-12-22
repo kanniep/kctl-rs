@@ -80,6 +80,7 @@ pub struct RunResource {
 impl ResourceSummary for RunResource {
     fn resource_id(&self) -> ResourceId {
         ResourceId {
+            provider: None,
             service: "run".into(),
             project: self.project.clone(),
             location: self.location.clone(),

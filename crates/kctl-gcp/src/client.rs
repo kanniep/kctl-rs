@@ -87,21 +87,9 @@ impl RequestOpts {
     }
 }
 
+pub use kctl_cloud::audit::{AUDIT_CAP, AuditEntry, AuditLog, new_audit_log, push_audit};
+
 /// Native GCP REST client (HTTP/2 + rustls). All reads and mutations go through it.
-/// One recorded API call for the TUI audit trail (method, URL, status, latency).
-#[derive(Clone, Debug)]
-pub struct AuditEntry {
-    pub method: String,
-    pub url: String,
-    pub status: u16,
-    pub ms: u64,
-}
-
-/// Shared, bounded ring of recent API calls; the TUI renders it in the drawer.
-pub type AuditLog = Arc<std::sync::Mutex<std::collections::VecDeque<AuditEntry>>>;
-
-const AUDIT_CAP: usize = 500;
-
 pub struct GcpClient {
     http: reqwest::Client,
     tokens: Arc<TokenProvider>,
@@ -235,19 +223,7 @@ impl GcpClient {
     }
 
     fn record_audit(&self, method: &Method, url: &str, status: u16, ms: u64) {
-        if let Some(log) = &self.audit
-            && let Ok(mut q) = log.lock()
-        {
-            if q.len() >= AUDIT_CAP {
-                q.pop_front();
-            }
-            q.push_back(AuditEntry {
-                method: method.as_str().to_string(),
-                url: url.to_string(),
-                status,
-                ms,
-            });
-        }
+        push_audit(self.audit.as_ref(), method.as_str(), url, status, ms);
     }
 
     pub fn quota_project(&self) -> Option<&str> {

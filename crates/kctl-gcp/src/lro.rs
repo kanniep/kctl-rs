@@ -39,6 +39,44 @@ pub enum OperationEvent {
     },
 }
 
+impl From<OperationEvent> for kctl_cloud::CloudOperationEvent {
+    fn from(ev: OperationEvent) -> Self {
+        match ev {
+            OperationEvent::Started { op_key, lro_name } => Self::Started {
+                op_key,
+                op_name: lro_name,
+            },
+            OperationEvent::Polled {
+                op_key,
+                phase,
+                elapsed_ms,
+            } => Self::Polled {
+                op_key,
+                phase,
+                elapsed_ms,
+            },
+            OperationEvent::Completed {
+                op_key,
+                outcome,
+                elapsed_ms,
+            } => Self::Completed {
+                op_key,
+                outcome,
+                elapsed_ms,
+            },
+            OperationEvent::Failed {
+                op_key,
+                error,
+                elapsed_ms,
+            } => Self::Failed {
+                op_key,
+                error,
+                elapsed_ms,
+            },
+        }
+    }
+}
+
 /// Poll cadence and deadline.
 #[derive(Debug, Clone, Copy)]
 pub struct PollOptions {

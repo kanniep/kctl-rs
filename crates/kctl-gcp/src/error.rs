@@ -121,6 +121,46 @@ pub fn normalize_error_message(status: u16, reason: Option<&str>, message: &str)
     msg
 }
 
+/// Bridge into the provider-neutral taxonomy (docs/plan/09, section 3.4).
+/// Canonical evaluator substrings are already baked into `message` by
+/// `normalize_error_message`, so classification carries over losslessly.
+impl From<GcpApiError> for kctl_cloud::CloudError {
+    fn from(e: GcpApiError) -> Self {
+        use kctl_cloud::{CloudError, CloudProvider, ErrorKind};
+        let kind = if e.status == 0 {
+            ErrorKind::Transport
+        } else if e.status == 401 {
+            ErrorKind::AuthExpired
+        } else if e.status == 403 && e.is_api_disabled() {
+            ErrorKind::ApiDisabled
+        } else if e.status == 403 {
+            ErrorKind::PermissionDenied
+        } else if e.status == 404 {
+            ErrorKind::NotFound
+        } else if e.status == 409 {
+            ErrorKind::Conflict
+        } else if e.status == 429 {
+            ErrorKind::RateLimited
+        } else if e.status == 400 {
+            ErrorKind::InvalidInput
+        } else if e.status >= 500 {
+            ErrorKind::Server
+        } else {
+            ErrorKind::Other
+        };
+        let minute_quota = e.is_minute_quota();
+        CloudError {
+            provider: CloudProvider::Gcp,
+            kind,
+            status: e.status,
+            reason: e.reason,
+            message: e.message,
+            details: e.details,
+            minute_quota,
+        }
+    }
+}
+
 /// Long-Running Operation failure or timeout.
 #[derive(Debug, thiserror::Error)]
 pub enum OperationError {
@@ -161,6 +201,34 @@ mod tests {
         );
         assert!(e.is_api_disabled());
         assert!(!e.is_permission_denied());
+    }
+
+    #[test]
+    fn bridges_to_neutral_taxonomy() {
+        let e = GcpApiError::from_body(
+            403,
+            r#"{"error":{"message":"Cloud SQL Admin API has not been used in project x before or it is disabled.","status":"PERMISSION_DENIED"}}"#,
+            None,
+        );
+        let c = kctl_cloud::CloudError::from(e);
+        assert_eq!(c.provider, kctl_cloud::CloudProvider::Gcp);
+        assert_eq!(c.kind, kctl_cloud::ErrorKind::ApiDisabled);
+        assert!(c.is_api_disabled());
+        assert!(!c.is_permission_denied());
+
+        let e = GcpApiError::from_body(
+            429,
+            r#"{"error":{"message":"Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute'","status":"RESOURCE_EXHAUSTED"}}"#,
+            None,
+        );
+        let c = kctl_cloud::CloudError::from(e);
+        assert_eq!(c.kind, kctl_cloud::ErrorKind::RateLimited);
+        assert!(c.is_minute_quota());
+        assert!(c.is_retryable());
+
+        let c = kctl_cloud::CloudError::from(GcpApiError::transport("dns boom"));
+        assert_eq!(c.kind, kctl_cloud::ErrorKind::Transport);
+        assert_eq!(c.status, 0);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "crates/kctl-core",
+  "crates/kctl-cloud",
   "crates/kctl-gcp",
   "crates/kctl-resources",
   "crates/kctl-ai",
@@ -23,6 +24,7 @@ repository = "https://github.com/kanniep/kctl-rs"
 # M2 landed: jiff. M3 added no new crates. M4 adds: flate2/tar/rustls-ring (csv/urlencoding/indicatif deferred).
 [workspace.dependencies]
 kctl-core = { path = "crates/kctl-core" }
+kctl-cloud = { path = "crates/kctl-cloud" }
 kctl-gcp = { path = "crates/kctl-gcp" }
 kctl-resources = { path = "crates/kctl-resources" }
 kctl-ai = { path = "crates/kctl-ai" }

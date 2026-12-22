@@ -12,6 +12,7 @@ This directory defines the architecture, crate selection, multi-scope GCP engine
 6. [**06-observability.md**](06-observability.md) — Curated Cloud Monitoring metrics & Cloud Logging drill-down across scopes (`M` modal + `kctl gcp metrics|logs`).
 7. [**07-investigation.md**](07-investigation.md) — Root-cause cockpit correlating Error Reporting, firing alerts, Cloud Trace waterfalls, Pulse signals, and `explain` diagnostics (`I` / `X` modals + `kctl gcp investigate|explain`).
 8. [**08-ai-agent.md**](08-ai-agent.md) — Multi-scope streaming AI operations agent (`kctl-ai`), Vertex AI ADC / OpenAI / Gemini / Ollama support, 17-tool suite, and staged dry-run proposal handoff (`:agent` + `kctl gcp agent`).
+9. [**09-multi-cloud.md**](09-multi-cloud.md) — Multi-cloud foundation (AWS, Azure, Huawei Cloud): research, provider-neutral contracts (`kctl-cloud`), reusable transport engines, unified error taxonomy, scope-model mapping, strangler migration plan, and the MC-0..MC-3 roadmap.
 
 ---
 

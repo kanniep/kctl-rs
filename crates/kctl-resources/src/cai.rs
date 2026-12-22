@@ -41,6 +41,7 @@ pub struct CaiAsset {
 impl ResourceSummary for CaiAsset {
     fn resource_id(&self) -> ResourceId {
         ResourceId {
+            provider: None,
             service: "cai".into(),
             project: self.project.clone(),
             location: self.location.clone(),
