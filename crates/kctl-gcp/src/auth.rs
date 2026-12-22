@@ -193,6 +193,7 @@ async fn has_impersonation_or_cred_override() -> bool {
 /// Fetch an OAuth bearer token from the GCE / Cloud Shell metadata server.
 /// Returns `None` on any network/HTTP error so callers fall back cleanly.
 async fn fetch_metadata_token(base_url: &str) -> Option<(String, Duration)> {
+    crate::ensure_crypto_provider();
     let url = format!(
         "{}/computeMetadata/v1/instance/service-accounts/default/token",
         base_url.trim_end_matches('/')
