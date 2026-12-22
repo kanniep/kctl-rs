@@ -166,7 +166,7 @@ impl CaiAdapter {
 
 /// Rewrite a `projects/<from>` path segment in a CAI full resource name to
 /// `projects/<to>` (segment-boundary aware). Non-matching names are unchanged.
-fn rewrite_project_in_name(full_name: &str, from: &str, to: &str) -> String {
+pub fn rewrite_project_in_name(full_name: &str, from: &str, to: &str) -> String {
     if from.is_empty() || from == to {
         return full_name.to_string();
     }

@@ -18,7 +18,7 @@ pub mod plan;
 pub mod pulse;
 
 pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
-pub use cai::{CaiAdapter, CaiAsset, CaiFilter};
+pub use cai::{CaiAdapter, CaiAsset, CaiFilter, rewrite_project_in_name};
 pub use cloudrun::{CloudRunAdapter, NatSummary, RunFilter, RunKind, RunMutation, RunResource};
 pub use explain::{Finding, Severity, explain, facts_from_cai, facts_from_ma, facts_from_run};
 pub use maintenance::{

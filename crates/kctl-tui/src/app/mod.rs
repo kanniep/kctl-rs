@@ -102,6 +102,9 @@ pub struct App {
     pub spec: Option<ScopeSpec>,
     pub scope_label: String,
     pub tree: Option<ScopeTree>,
+    /// Session scope cache: (spec, resolved-at, tree). Reused across view
+    /// switches / post-apply refreshes so the CRM hierarchy is walked once.
+    pub scope_cache: Option<(ScopeSpec, Instant, ScopeTree)>,
     pub tree_items: Vec<TreeItem<'static, String>>,
     pub tree_state: TreeState<String>,
     pub tree_visible: bool,
@@ -255,6 +258,7 @@ impl App {
             spec: None,
             scope_label: "-".into(),
             tree: None,
+            scope_cache: None,
             tree_items: vec![],
             tree_state: TreeState::default(),
             tree_visible: true,
@@ -399,6 +403,45 @@ impl App {
                 self.tree_state.select_first();
                 if let Some(root) = tree.roots.first() {
                     self.tree_state.open(vec![node_identifier(root)]);
+                }
+                if let Some(spec) = self.spec.clone() {
+                    self.scope_cache = Some((spec, Instant::now(), tree.clone()));
+                }
+                self.tree = Some(tree);
+            }
+            AppEvent::ScopeTreeUpdated { generation, tree } => {
+                if generation != self.generation {
+                    return;
+                }
+                for w in &tree.warnings {
+                    self.push_log(format!("[warning] {}: {}", w.scope, w.message));
+                }
+                self.tree_items = build_tree_items(&tree.roots);
+                self.tree_state.select_first();
+                if let Some(root) = tree.roots.first() {
+                    self.tree_state.open(vec![node_identifier(root)]);
+                }
+                // CAI-derived rows carry project numbers until the full tree
+                // lands; rewrite them (and their full names) to project IDs.
+                let mut remapped = false;
+                for row in &mut self.rows {
+                    let pid = row.project().to_string();
+                    let resolved = tree.project_id_for(&pid);
+                    if resolved != pid {
+                        row.remap_project(&resolved);
+                        remapped = true;
+                    }
+                }
+                if remapped {
+                    self.haystacks = self.rows.iter().map(|r| r.haystack()).collect();
+                    self.filter_base = String::new();
+                    self.recompute_filtered();
+                    if let Some(c) = self.view_cache.get_mut(&self.view) {
+                        c.rows = self.rows.clone();
+                    }
+                }
+                if let Some(spec) = self.spec.clone() {
+                    self.scope_cache = Some((spec, Instant::now(), tree.clone()));
                 }
                 self.tree = Some(tree);
             }
@@ -2182,6 +2225,15 @@ impl App {
         Action::LoadAccessibleScopes
     }
 
+    /// Fresh session scope cache for the given spec, if any (TTL-bounded).
+    pub fn fresh_scope_cache(&self, spec: &ScopeSpec) -> Option<ScopeTree> {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(600);
+        match &self.scope_cache {
+            Some((s, at, t)) if s == spec && at.elapsed() < TTL => Some(t.clone()),
+            _ => None,
+        }
+    }
+
     pub fn push_log(&mut self, msg: String) {
         if self.log.len() >= LOG_CAP {
             self.log.pop_front();
@@ -2334,6 +2386,43 @@ mod tests {
                 .iter()
                 .any(|s| s.text == "go org/1" && s.hint == "recent scope")
         );
+    }
+
+    #[test]
+    fn scope_tree_updated_remaps_numeric_projects() {
+        let mut app = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Cai);
+        app.generation = 1;
+        app.spec = Some(ScopeSpec {
+            org: Some("1".into()),
+            ..Default::default()
+        });
+        app.rows = vec![Row::Cai(kctl_resources::cai::CaiAsset {
+            asset_type: "run.googleapis.com/Service".into(),
+            project: "1234".into(),
+            location: "asia-southeast1".into(),
+            name: "api".into(),
+            display_name: "api".into(),
+            full_name: "//run.googleapis.com/projects/1234/locations/asia-southeast1/services/api"
+                .into(),
+            state: "READY".into(),
+            labels: BTreeMap::new(),
+            raw: json!({}),
+        })];
+        app.haystacks = app.rows.iter().map(|r| r.haystack()).collect();
+        app.apply(AppEvent::ScopeTreeUpdated {
+            generation: 1,
+            tree: fixture_tree(),
+        });
+        assert_eq!(app.rows[0].project(), "app-pro");
+        assert!(app.rows[0].full_name().contains("projects/app-pro/"));
+        assert!(app.scope_cache.is_some());
+        assert!(app.fresh_scope_cache(app.spec.as_ref().unwrap()).is_some());
+        // Stale generations never touch state.
+        app.apply(AppEvent::ScopeTreeUpdated {
+            generation: 99,
+            tree: fixture_tree(),
+        });
+        assert_eq!(app.rows[0].project(), "app-pro");
     }
 
     #[test]

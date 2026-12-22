@@ -95,10 +95,13 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         app.set_scope(spec.clone());
         worker::spawn_load(
             client.clone(),
-            spec,
-            mode_map.clone(),
-            app.view,
-            app.generation,
+            worker::LoadRequest {
+                spec,
+                mode_map: mode_map.clone(),
+                cached: None,
+                view: app.view,
+                generation: app.generation,
+            },
             tx.clone(),
             cancel.child_token(),
         );
@@ -153,23 +156,33 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
 }
 
 /// Cancel stale work and start a fresh load for the current scope+view.
+/// force bypasses the session scope cache (explicit reload / profile switch).
 fn reload_current(
     app: &mut App,
     client: &Arc<GcpClient>,
     mode_map: &BTreeMap<String, String>,
     tx: &mpsc::Sender<AppEvent>,
     cancel: &mut CancellationToken,
+    force: bool,
 ) {
     let Some(spec) = app.spec.clone() else { return };
     cancel.cancel();
     *cancel = CancellationToken::new();
     app.set_scope(spec.clone());
+    let cached = if force {
+        None
+    } else {
+        app.fresh_scope_cache(&spec)
+    };
     worker::spawn_load(
         client.clone(),
-        spec,
-        mode_map.clone(),
-        app.view,
-        app.generation,
+        worker::LoadRequest {
+            spec,
+            mode_map: mode_map.clone(),
+            cached,
+            view: app.view,
+            generation: app.generation,
+        },
         tx.clone(),
         cancel.child_token(),
     );
@@ -290,7 +303,7 @@ where
                         app.apply(ev);
                         if refresh {
                             app.view_cache.clear();
-                            reload_current(app, client, mode_map, tx, cancel);
+                            reload_current(app, client, mode_map, tx, cancel, false);
                         }
                     }
                     break;
@@ -308,7 +321,7 @@ where
                 if need_refresh {
                     // Re-discover after an apply so the table reflects new state.
                     app.view_cache.clear();
-                    reload_current(app, client, mode_map, tx, cancel);
+                    reload_current(app, client, mode_map, tx, cancel, false);
                 }
                 Action::Nothing
             }
@@ -381,13 +394,13 @@ where
                     }
                 }
                 app.spec = Some(spec);
-                reload_current(app, client, mode_map, tx, cancel);
+                reload_current(app, client, mode_map, tx, cancel, true);
             }
             Action::PrevScope(spec) => {
                 app.welcome = false;
                 app.view_cache.clear();
                 app.spec = Some(spec);
-                reload_current(app, client, mode_map, tx, cancel);
+                reload_current(app, client, mode_map, tx, cancel, false);
             }
             Action::SwitchView(view) => {
                 if app.view != view {
@@ -403,14 +416,14 @@ where
                     app.spec = Some(ScopeSpec::accessible());
                 }
                 if !app.restore_cached_view(view) {
-                    reload_current(app, client, mode_map, tx, cancel);
+                    reload_current(app, client, mode_map, tx, cancel, false);
                 }
             }
             Action::PrevView => {
                 if let Some(prev) = app.view_history.pop() {
                     app.view = prev;
                     if app.spec.is_some() && !app.restore_cached_view(prev) {
-                        reload_current(app, client, mode_map, tx, cancel);
+                        reload_current(app, client, mode_map, tx, cancel, false);
                     }
                 }
             }
@@ -653,7 +666,7 @@ where
                     app.mode_map = mode_map.clone();
                     app.profile_name = p.name.clone();
                     app.status = format!("profile: {}", p.name);
-                    reload_current(app, client, mode_map, tx, cancel);
+                    reload_current(app, client, mode_map, tx, cancel, true);
                 }
                 Err(e) => app.status = format!("profile error: {e}"),
             },

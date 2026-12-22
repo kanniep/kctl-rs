@@ -5,12 +5,14 @@
 //! with live LRO OperationEvent forwarding. CancellationToken drops stale work.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use kctl_core::scope::ScopeSpec;
+use kctl_core::scope::{ScopeSpec, ScopeTree};
 use kctl_gcp::{GcpClient, ScopeResolver};
 use kctl_resources::cloudrun::{RunMutation, RunResource};
 use kctl_resources::maintenance::MaMutation;
@@ -46,39 +48,40 @@ pub fn spawn_accessible_scopes(
     });
 }
 
+/// Parameters for one scope+discovery load.
+pub struct LoadRequest {
+    pub spec: ScopeSpec,
+    pub mode_map: BTreeMap<String, String>,
+    /// Session-cached scope tree: skips CRM resolution entirely.
+    pub cached: Option<ScopeTree>,
+    pub view: ViewKind,
+    pub generation: u64,
+}
+
+/// In-flight scope resolution (kept alive while early discovery runs).
+type ResolveFut<'a> =
+    Pin<Box<dyn Future<Output = Result<ScopeTree, kctl_gcp::GcpApiError>> + Send + 'a>>;
+
 /// Spawn a scope+discovery load for the active view.
+///
+/// cached reuses a session-resolved ScopeTree (zero CRM calls). Otherwise the
+/// resolver streams partial trees: discovery starts on the first usable tree
+/// (early) while the full hierarchy finishes in the background and arrives as
+/// ScopeTreeUpdated (scope pane refresh + project-number to ID remap).
 pub fn spawn_load(
     client: Arc<GcpClient>,
-    spec: ScopeSpec,
-    mode_map: BTreeMap<String, String>,
-    view: ViewKind,
-    generation: u64,
+    req: LoadRequest,
     tx: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
+    let LoadRequest {
+        spec,
+        mode_map,
+        cached,
+        view,
+        generation,
+    } = req;
     tokio::spawn(async move {
-        let tree = match ScopeResolver::new(&client).resolve(&spec, &mode_map).await {
-            Ok(tree) => tree,
-            Err(e) => {
-                let _ = tx
-                    .send(AppEvent::Error {
-                        generation,
-                        message: format!("scope: {e}"),
-                    })
-                    .await;
-                return;
-            }
-        };
-        if cancel.is_cancelled() {
-            return;
-        }
-        let _ = tx
-            .send(AppEvent::ScopeResolved {
-                generation,
-                tree: tree.clone(),
-            })
-            .await;
-
         let (disc_tx, mut disc_rx) = mpsc::channel::<DiscoveryEvent>(64);
         let fwd_tx = tx.clone();
         let fwd_cancel = cancel.clone();
@@ -105,36 +108,129 @@ pub fn spawn_load(
             }
         });
 
-        let result: Result<(Vec<Row>, Vec<String>), kctl_gcp::GcpApiError> = match view {
-            ViewKind::Run => {
-                let adapter = CloudRunAdapter::new();
-                adapter
-                    .discover(&client, &tree, &RunFilter::default(), Some(&disc_tx))
-                    .await
-                    .map(|b| (b.items.into_iter().map(Row::Run).collect(), b.warnings))
+        let resolver = ScopeResolver::new(&client);
+        let (ptx, mut prx) = mpsc::channel::<ScopeTree>(4);
+        let mut resolve_fut: Option<ResolveFut<'_>> = None;
+        let mut early = false;
+        let mut full_tree: Option<ScopeTree> = None;
+        let tree = if let Some(t) = cached {
+            let _ = tx
+                .send(AppEvent::ScopeResolved {
+                    generation,
+                    tree: t.clone(),
+                })
+                .await;
+            t
+        } else {
+            resolve_fut = Some(Box::pin(resolver.resolve_with_progress(
+                &spec,
+                &mode_map,
+                Some(&ptx),
+            )));
+            let mut first: Option<ScopeTree> = None;
+            loop {
+                tokio::select! {
+                    r = resolve_fut.as_mut().expect("resolve future alive") => {
+                        match r {
+                            Ok(t) => {
+                                full_tree = Some(t.clone());
+                                if first.is_none() {
+                                    let _ = tx
+                                        .send(AppEvent::ScopeResolved { generation, tree: t })
+                                        .await;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(AppEvent::Error {
+                                        generation,
+                                        message: format!("scope: {e}"),
+                                    })
+                                    .await;
+                                drop(disc_tx);
+                                let _ = forwarder.await;
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                    p = prx.recv() => {
+                        if let Some(t) = p
+                            && first.is_none()
+                        {
+                            first = Some(t.clone());
+                            let _ = tx
+                                .send(AppEvent::ScopeResolved { generation, tree: t })
+                                .await;
+                            break;
+                        }
+                    }
+                }
             }
-            ViewKind::Cai => {
-                let adapter = CaiAdapter::default();
-                adapter
-                    .discover(&client, &tree, &CaiFilter::default(), Some(&disc_tx))
-                    .await
-                    .map(|b| (b.items.into_iter().map(Row::Cai).collect(), b.warnings))
-            }
-            _ => {
-                let service = view.service().expect("sql/redis/alloydb view");
-                let adapter = MaintenanceAdapter::new(service);
-                adapter
-                    .discover(
-                        &client,
-                        &tree,
-                        &kctl_resources::MaFilter::default(),
-                        Some(&disc_tx),
-                    )
-                    .await
-                    .map(|b| (b.items.into_iter().map(Row::Ma).collect(), b.warnings))
+            match first {
+                Some(t) => {
+                    early = true;
+                    t
+                }
+                None => full_tree
+                    .clone()
+                    .expect("resolve finished without progress"),
             }
         };
-        drop(disc_tx);
+        if cancel.is_cancelled() {
+            drop(disc_tx);
+            let _ = forwarder.await;
+            return;
+        }
+
+        // Discovery runs concurrently with the remainder of scope resolution.
+        let disc_client = client.clone();
+        let disc_tree = tree.clone();
+        let disc_cancel = cancel.clone();
+        let discovery = tokio::spawn(async move {
+            discover_rows(disc_client, disc_tree, view, Some(disc_tx), disc_cancel).await
+        });
+
+        if early && let Some(f) = resolve_fut.as_mut() {
+            match f.await {
+                Ok(t) => {
+                    full_tree = Some(t.clone());
+                    let _ = tx
+                        .send(AppEvent::ScopeTreeUpdated {
+                            generation,
+                            tree: t,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(AppEvent::Error {
+                            generation,
+                            message: format!("scope: {e}"),
+                        })
+                        .await;
+                }
+            }
+        }
+
+        let mut result = discovery.await.expect("discovery task");
+        if cancel.is_cancelled() {
+            let _ = forwarder.await;
+            return;
+        }
+        // Early org/folder roots hit session-cached CAI denial: only the full
+        // tree's per-project fan-out can list resources — redo discovery.
+        if early
+            && matches!(&result, Ok((rows, _)) if rows.is_empty())
+            && !tree.cai_roots.is_empty()
+            && tree
+                .cai_roots
+                .iter()
+                .all(|r| client.is_cai_denied(&r.as_path()))
+            && let Some(t) = &full_tree
+        {
+            result = discover_rows(client.clone(), t.clone(), view, None, cancel.clone()).await;
+        }
         let _ = forwarder.await;
         if cancel.is_cancelled() {
             return;
@@ -159,6 +255,44 @@ pub fn spawn_load(
             }
         }
     });
+}
+
+/// Discover rows for one view against a resolved (or partial) scope tree.
+async fn discover_rows(
+    client: Arc<GcpClient>,
+    tree: ScopeTree,
+    view: ViewKind,
+    events: Option<mpsc::Sender<DiscoveryEvent>>,
+    cancel: CancellationToken,
+) -> Result<(Vec<Row>, Vec<String>), kctl_gcp::GcpApiError> {
+    if cancel.is_cancelled() {
+        return Ok((vec![], vec![]));
+    }
+    let ev = events.as_ref();
+    match view {
+        ViewKind::Run => {
+            let adapter = CloudRunAdapter::new();
+            adapter
+                .discover(&client, &tree, &RunFilter::default(), ev)
+                .await
+                .map(|b| (b.items.into_iter().map(Row::Run).collect(), b.warnings))
+        }
+        ViewKind::Cai => {
+            let adapter = CaiAdapter::default();
+            adapter
+                .discover(&client, &tree, &CaiFilter::default(), ev)
+                .await
+                .map(|b| (b.items.into_iter().map(Row::Cai).collect(), b.warnings))
+        }
+        _ => {
+            let service = view.service().expect("sql/redis/alloydb view");
+            let adapter = MaintenanceAdapter::new(service);
+            adapter
+                .discover(&client, &tree, &kctl_resources::MaFilter::default(), ev)
+                .await
+                .map(|b| (b.items.into_iter().map(Row::Ma).collect(), b.warnings))
+        }
+    }
 }
 
 /// Spawn a confirmed mutation apply with live LRO event forwarding.
@@ -969,10 +1103,13 @@ mod tests {
         };
         spawn_load(
             client.clone(),
-            spec,
-            BTreeMap::new(),
-            ViewKind::Run,
-            8,
+            LoadRequest {
+                spec: spec.clone(),
+                mode_map: BTreeMap::new(),
+                cached: None,
+                view: ViewKind::Run,
+                generation: 8,
+            },
             tx,
             cancel.child_token(),
         );
@@ -981,6 +1118,47 @@ mod tests {
         assert!(evs.iter().any(
             |e| matches!(e, AppEvent::DiscoveryDone { generation: 8, rows, .. } if rows.len() == 1)
         ));
+
+        // --- spawn_load with a cached tree: discovery without any CRM call ---
+        let crm_only = MockServer::start().await;
+        let prev_crm = std::env::var("KCTL_CRM_ENDPOINT").unwrap();
+        unsafe { std::env::set_var("KCTL_CRM_ENDPOINT", crm_only.uri()) };
+        let (tx, mut rx) = mpsc::channel(64);
+        let cached_tree = ScopeTree {
+            projects: vec![kctl_core::scope::ProjectNode {
+                project_id: "app-pro".into(),
+                project_number: "123".into(),
+                display_name: "app-pro".into(),
+                parent: None,
+                ancestry_path: vec![],
+                ancestry_ids: vec![],
+                labels: BTreeMap::new(),
+                inferred_mode: None,
+            }],
+            cai_roots: vec![kctl_core::scope::CaiScope::Project("app-pro".into())],
+            ..Default::default()
+        };
+        spawn_load(
+            client.clone(),
+            LoadRequest {
+                spec,
+                mode_map: BTreeMap::new(),
+                cached: Some(cached_tree),
+                view: ViewKind::Run,
+                generation: 9,
+            },
+            tx,
+            cancel.child_token(),
+        );
+        let evs = recv_until(&mut rx, |e| matches!(e, AppEvent::DiscoveryDone { .. })).await;
+        assert!(evs.iter().any(
+            |e| matches!(e, AppEvent::ScopeResolved { generation: 9, tree } if tree.projects.len() == 1)
+        ));
+        assert!(evs.iter().any(
+            |e| matches!(e, AppEvent::DiscoveryDone { generation: 9, rows, .. } if rows.len() == 1)
+        ));
+        assert!(crm_only.received_requests().await.unwrap().is_empty());
+        unsafe { std::env::set_var("KCTL_CRM_ENDPOINT", prev_crm) };
 
         // --- cancellation: a cancelled token yields no terminal event ---
         let (tx, mut rx) = mpsc::channel(64);

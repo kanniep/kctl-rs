@@ -395,6 +395,32 @@ impl Row {
     pub fn mode(&self, map: &BTreeMap<String, String>) -> Option<String> {
         infer_mode(self.project(), map)
     }
+    /// Rewrite a numeric project reference to a project ID once the full scope
+    /// tree resolves (CAI assets carry project numbers in name/ancestors).
+    pub fn remap_project(&mut self, project_id: &str) {
+        let old = self.project().to_string();
+        if old == project_id {
+            return;
+        }
+        match self {
+            Row::Cai(a) => {
+                a.project = project_id.to_string();
+                a.full_name =
+                    kctl_resources::rewrite_project_in_name(&a.full_name, &old, project_id);
+            }
+            Row::Ma(m) => {
+                m.project = project_id.to_string();
+                m.full_name =
+                    kctl_resources::rewrite_project_in_name(&m.full_name, &old, project_id);
+            }
+            Row::Run(r) => {
+                r.project = project_id.to_string();
+                r.full_name =
+                    kctl_resources::rewrite_project_in_name(&r.full_name, &old, project_id);
+            }
+        }
+    }
+
     pub(crate) fn haystack(&self) -> String {
         match self {
             Self::Cai(a) => format!(
@@ -432,6 +458,12 @@ impl Row {
 #[derive(Debug)]
 pub enum AppEvent {
     ScopeResolved {
+        generation: u64,
+        tree: ScopeTree,
+    },
+    /// Full hierarchy arrived after an early (partial) scope tree: refresh the
+    /// scope pane and remap numeric project references in already-loaded rows.
+    ScopeTreeUpdated {
         generation: u64,
         tree: ScopeTree,
     },
