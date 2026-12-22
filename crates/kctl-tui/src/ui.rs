@@ -39,6 +39,10 @@ use welcome::render_welcome;
 /// Draw one frame.
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    app.screen_area = area;
+    app.view_tab_rects.clear();
+    app.pane_rects.clear();
+    app.diff_btn_rects.clear();
     let input_active = app.input_mode != InputMode::Normal;
     // Full screen mode hides the status/hints chrome (sofka/lazygit pattern).
     let chrome = app.screen_mode != ScreenMode::Full;
@@ -80,6 +84,16 @@ pub fn render(f: &mut Frame, app: &mut App) {
         } else {
             render_table(f, content, app);
         }
+        app.pane_rects.push((
+            content,
+            if app.inspector.is_some() && app.focus == Focus::Inspector {
+                Focus::Inspector
+            } else if app.focus == Focus::Tree && tree_shown {
+                Focus::Tree
+            } else {
+                Focus::Table
+            },
+        ));
         app.pane_layout = PaneLayout {
             content,
             tree_border_x: None,
@@ -121,6 +135,15 @@ pub fn render(f: &mut Frame, app: &mut App) {
         } else if app.drawer_open {
             render_drawer(f, right[1], app);
         }
+        if tree_shown {
+            app.pane_rects.push((cols[0], Focus::Tree));
+        }
+        app.pane_rects.push((right[0], Focus::Table));
+        if app.inspector.is_some() {
+            app.pane_rects.push((right[1], Focus::Inspector));
+        } else if app.drawer_open {
+            app.pane_rects.push((right[1], Focus::Table));
+        }
         // Publish geometry for mouse border-drag hit-testing (keys.rs).
         app.pane_layout = PaneLayout {
             content,
@@ -138,6 +161,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if chrome {
         render_hints(f, rows[3], app);
     }
+    let mut diff_btns: Vec<(Rect, bool)> = Vec::new();
     match &app.modal {
         Modal::None => {}
         Modal::Form { kind, input, hint } => {
@@ -150,7 +174,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             targets,
             ..
         } => {
-            render_diff(
+            diff_btns = render_diff(
                 f,
                 area,
                 plan,
@@ -171,12 +195,13 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::ScopePicker(state) => render_scope_picker(f, area, state, &app.theme),
         Modal::ColumnPicker(state) => render_column_picker(f, area, state, &app.theme),
     }
+    app.diff_btn_rects = diff_btns;
     if app.help_open {
-        render_help(f, area);
+        render_help(f, area, app.help_scroll);
     }
 }
 
-fn render_status(f: &mut Frame, area: Rect, app: &App) {
+fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
     let mut spans = vec![
         Span::styled(
             " kctl ",
@@ -186,14 +211,47 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            " {} │ profile: {} │ quota: {} │ scope: {} │ view: {} ",
+            " {} │ profile: {} │ quota: {} │ scope: {} ",
             env!("CARGO_PKG_VERSION"),
             app.profile_name,
             app.quota_label,
-            app.scope_label,
-            app.view.label()
+            app.scope_label
         )),
     ];
+    // Clickable view pills (mouse parity with keys 1-5).
+    let pills: Vec<(String, ViewKind)> = [
+        ViewKind::Run,
+        ViewKind::Sql,
+        ViewKind::Redis,
+        ViewKind::AlloyDb,
+        ViewKind::Cai,
+    ]
+    .into_iter()
+    .map(|v| {
+        let short = match v {
+            ViewKind::Run => "Run",
+            ViewKind::Sql => "SQL",
+            ViewKind::Redis => "Redis",
+            ViewKind::AlloyDb => "AlloyDB",
+            ViewKind::Cai => "CAI",
+        };
+        (format!(" {short} "), v)
+    })
+    .collect();
+    spans.push(Span::raw("│"));
+    for (text, v) in &pills {
+        spans.push(Span::styled(
+            text.clone(),
+            if *v == app.view {
+                Style::default()
+                    .fg(app.theme.selection_fg)
+                    .bg(app.theme.selection_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.dim)
+            },
+        ));
+    }
     if !app.view_history.is_empty() {
         let trail: Vec<&str> = app
             .view_history
@@ -228,10 +286,27 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
         ),
         Style::default().fg(app.theme.dim),
     ));
-    f.render_widget(
-        Paragraph::new(Line::from(fit_spans(spans, area.width))),
-        area,
-    );
+    let fitted = fit_spans(spans, area.width);
+    // Record pill hit rects from the *fitted* line so truncation stays honest.
+    let mut x = area.x;
+    for s in &fitted {
+        let w = s.content.chars().count() as u16;
+        if let Some((_, v)) = pills.iter().find(|(text, _)| *text == s.content)
+            && x + w <= area.right()
+        {
+            app.view_tab_rects.push((
+                Rect {
+                    x,
+                    y: area.y,
+                    width: w,
+                    height: 1,
+                },
+                *v,
+            ));
+        }
+        x += w;
+    }
+    f.render_widget(Paragraph::new(Line::from(fitted)), area);
 }
 
 /// Split raw text into lines for wrap counting.
@@ -372,10 +447,11 @@ fn render_input(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(line), area);
 }
 
-fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
+/// Command-palette suggestion popup geometry (shared with mouse hit-testing).
+pub(crate) fn suggestions_rect(area: Rect, app: &App) -> Option<Rect> {
     let n = app.suggestions.len();
     if n == 0 {
-        return;
+        return None;
     }
     let height = (n as u16 + 2).min(12).min(area.height.saturating_sub(2));
     // Width follows the widest suggestion (14-char command column + hint),
@@ -388,11 +464,17 @@ fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
         .unwrap_or(40) as u16;
     let width = (content_w + 4).min(area.width.saturating_sub(2)).max(1);
     let input_y = area.height.saturating_sub(2);
-    let rect = Rect {
+    Some(Rect {
         x: area.x + 1,
         y: input_y.saturating_sub(height),
         width,
         height,
+    })
+}
+
+fn render_suggestions(f: &mut Frame, area: Rect, app: &App) {
+    let Some(rect) = suggestions_rect(area, app) else {
+        return;
     };
     f.render_widget(Clear, rect);
     let items: Vec<ListItem> = app
@@ -484,7 +566,7 @@ fn render_hints(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(Line::from(text).dim()), area);
 }
 
-pub(super) fn popup(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
+pub(crate) fn popup(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
     // Percentage-based, clamped so modals stay usable on small terminals:
     // at least min(available, 60x20), never larger than the available area.
     let avail_w = area.width.saturating_sub(2);

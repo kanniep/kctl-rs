@@ -137,6 +137,18 @@ pub struct App {
     pub drawer_scroll: u16,
     /// Clickable tab pill hitboxes published by `render_drawer` each frame.
     pub drawer_tab_rects: Vec<(ratatui::layout::Rect, DrawerTab)>,
+    /// Clickable view pills in the status bar (published each render).
+    pub view_tab_rects: Vec<(ratatui::layout::Rect, ViewKind)>,
+    /// Pane hit areas for click-to-focus (published each render).
+    pub pane_rects: Vec<(ratatui::layout::Rect, Focus)>,
+    /// Diff-modal footer buttons: `(rect, is_confirm)`.
+    pub diff_btn_rects: Vec<(ratatui::layout::Rect, bool)>,
+    /// Last left-click `(time, column, row)` for double-click detection.
+    pub last_click: Option<(std::time::Instant, u16, u16)>,
+    /// Help overlay scroll offset (mouse wheel).
+    pub help_scroll: u16,
+    /// Terminal area of the last rendered frame (modal hit-testing).
+    pub screen_area: ratatui::layout::Rect,
     pub ops: Vec<OpState>,
     pub log: VecDeque<String>,
     pub loading: bool,
@@ -285,6 +297,12 @@ impl App {
             drawer_tab: DrawerTab::All,
             drawer_scroll: 0,
             drawer_tab_rects: Vec::new(),
+            view_tab_rects: Vec::new(),
+            pane_rects: Vec::new(),
+            diff_btn_rects: Vec::new(),
+            last_click: None,
+            help_scroll: 0,
+            screen_area: ratatui::layout::Rect::default(),
             ops: vec![],
             log: VecDeque::new(),
             bookmarks: std::collections::BTreeMap::new(),

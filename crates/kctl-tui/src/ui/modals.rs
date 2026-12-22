@@ -233,7 +233,7 @@ pub(super) fn render_diff(
     target_count: usize,
     fullscreen: bool,
     theme: &Palette,
-) {
+) -> Vec<(Rect, bool)> {
     let rect = if fullscreen {
         area
     } else {
@@ -285,6 +285,15 @@ pub(super) fn render_diff(
         lines.push(Line::from(format!(" … {} more", plan.len() - 18)).dim());
     }
     lines.push(Line::from(""));
+    let inner = Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.accent))
+        .title(Line::from(" Dry-run diff preview ").bold());
     if need_typed_confirm {
         lines.push(Line::from(Span::styled(
             " ⚠ multi-project pro-mode mutation — type apply to confirm:",
@@ -297,17 +306,60 @@ pub(super) fn render_diff(
             Span::raw(confirm_value.to_string()),
             Span::styled("█", Style::default().fg(theme.dim)),
         ]));
-    } else {
-        lines.push(Line::from(" Enter: APPLY   Esc: cancel").bold());
+        f.render_widget(block, rect);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        return Vec::new();
     }
-    let p = Paragraph::new(lines)
-        .block(
-            Block::bordered()
-                .border_style(Style::default().fg(theme.accent))
-                .title(Line::from(" Dry-run diff preview ").bold()),
-        )
-        .wrap(Wrap { trim: false });
-    f.render_widget(p, rect);
+    // Clickable footer buttons pinned to the last inner row (wrap-proof).
+    f.render_widget(block, rect);
+    let body = Rect {
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+    let apply = Span::styled(
+        " Enter: APPLY ",
+        Style::default()
+            .fg(theme.selection_fg)
+            .bg(theme.ok)
+            .add_modifier(Modifier::BOLD),
+    );
+    let cancel = Span::styled(
+        " Esc: cancel ",
+        Style::default().fg(theme.selection_fg).bg(theme.dim),
+    );
+    let w1 = apply.content.chars().count() as u16;
+    let w2 = cancel.content.chars().count() as u16;
+    let y = inner.bottom().saturating_sub(1);
+    f.render_widget(
+        Line::from(vec![apply, Span::raw("  "), cancel]),
+        Rect {
+            x: inner.x,
+            y,
+            width: inner.width,
+            height: 1,
+        },
+    );
+    vec![
+        (
+            Rect {
+                x: inner.x,
+                y,
+                width: w1,
+                height: 1,
+            },
+            true,
+        ),
+        (
+            Rect {
+                x: inner.x + w1 + 2,
+                y,
+                width: w2,
+                height: 1,
+            },
+            false,
+        ),
+    ]
 }
 
 pub(super) fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary, theme: &Palette) {

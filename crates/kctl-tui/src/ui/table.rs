@@ -117,6 +117,8 @@ pub(super) fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
         .split(columns_area);
     app.table_geom = TableGeom {
         inner,
+        offset: 0,
+        first_row_y: inner.y + 1,
         borders: cols
             .iter()
             .enumerate()
@@ -141,6 +143,8 @@ pub(super) fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
         (sel + 1 - visible).min(total - visible)
     };
     let end = (offset + visible).min(total);
+    app.table_geom.offset = offset;
+    app.table_geom.first_row_y = inner.y + 1;
     let rows: Vec<Row> = app.filtered[offset..end]
         .iter()
         .map(|&idx| {

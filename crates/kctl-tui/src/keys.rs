@@ -3,6 +3,7 @@
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::{Position, Rect};
 use tui_input::backend::crossterm::EventHandler;
 
 use crate::app::{
@@ -20,50 +21,13 @@ pub fn handle(app: &mut App, event: Event) -> Action {
     }
 }
 
-/// Mouse: drag pane borders to resize; wheel scrolls the explain modal, the
-/// ops drawer, the inspector, or the focused pane.
+/// Mouse: click selects/focuses (double-click activates), drag resizes panes
+/// and columns, wheel scrolls every scrollable surface (Shift+wheel pans cols).
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if matches!(app.modal, Modal::None)
-                && !app.help_open
-                && !app.welcome
-                && app.detail.is_none()
-                && app.logs.is_none()
-            {
-                // Drawer tab pills: clicking All / Ops / API / Log switches tabs directly.
-                if app.drawer_open
-                    && let Some((_, tab)) = app.drawer_tab_rects.iter().find(|(r, _)| {
-                        mouse.row >= r.y
-                            && mouse.row < r.bottom()
-                            && mouse.column >= r.x
-                            && mouse.column < r.right()
-                    })
-                {
-                    app.drawer_tab = *tab;
-                    app.drawer_scroll = 0;
-                    return Action::Nothing;
-                }
-                // Column separators take priority (they live inside the table).
-                let g = &app.table_geom;
-                if mouse.row >= g.inner.y
-                    && mouse.row < g.inner.bottom()
-                    && let Some(b) = g.borders.iter().find(|b| {
-                        // ±1 tolerance: the separator gap is only one cell wide.
-                        mouse.column >= b.x.saturating_sub(1)
-                            && mouse.column <= b.x.saturating_add(1)
-                    })
-                {
-                    app.col_drag = Some(ColDrag {
-                        key: b.key.clone(),
-                        anchor: mouse.column,
-                        base: b.width,
-                    });
-                    return Action::Nothing;
-                }
-                app.resizing = hit_border(app, mouse.column, mouse.row);
-            }
-            return Action::Nothing;
+            let dbl = register_click(app, &mouse);
+            return handle_left_down(app, mouse, dbl);
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             if let Some(d) = app.col_drag.clone() {
@@ -84,11 +48,27 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
         }
         _ => {}
     }
-    let delta = match mouse.kind {
-        MouseEventKind::ScrollUp => -3,
-        MouseEventKind::ScrollDown => 3,
+    let (delta, horiz): (i32, bool) = match mouse.kind {
+        MouseEventKind::ScrollUp => (-3, false),
+        MouseEventKind::ScrollDown => (3, false),
+        MouseEventKind::ScrollLeft => (-1, true),
+        MouseEventKind::ScrollRight => (1, true),
         _ => return Action::Nothing,
     };
+    let horiz = horiz || mouse.modifiers.contains(KeyModifiers::SHIFT);
+    if horiz {
+        // Shift+wheel / horizontal wheel: pan columns like Left/Right.
+        if matches!(app.modal, Modal::None)
+            && !app.help_open
+            && !app.welcome
+            && app.detail.is_none()
+            && app.logs.is_none()
+            && app.focus == Focus::Table
+        {
+            app.col_scroll = (app.col_scroll as i32 + delta.signum()).max(0) as usize;
+        }
+        return Action::Nothing;
+    }
     if let Some(s) = &mut app.logs {
         if delta < 0 {
             s.follow = false;
@@ -112,6 +92,46 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
         app.agent_scroll(delta);
         return Action::Nothing;
     }
+    if app.help_open {
+        app.help_scroll = (app.help_scroll as i32 + delta).max(0) as u16;
+        return Action::Nothing;
+    }
+    match &mut app.modal {
+        Modal::ScopePicker(s) => {
+            s.move_selection(delta);
+            return Action::Nothing;
+        }
+        Modal::ColumnPicker(s) => {
+            if !s.items.is_empty() {
+                s.cursor = (s.cursor as i32 + delta).clamp(0, s.items.len() as i32 - 1) as usize;
+            }
+            return Action::Nothing;
+        }
+        Modal::Investigate(_) => {
+            app.investigate_nav(delta);
+            return Action::Nothing;
+        }
+        Modal::Xray(s) => {
+            s.scroll = (s.scroll as i32 + delta).max(0) as u16;
+            return Action::Nothing;
+        }
+        Modal::Gcs(s) => {
+            let len = match &s.listing {
+                None => s.buckets.len(),
+                Some(l) => l.prefixes.len() + l.objects.len(),
+            };
+            if len > 0 {
+                s.selected = (s.selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+            }
+            return Action::Nothing;
+        }
+        _ => {}
+    }
+    if app.input_mode == InputMode::Command && !app.suggestions.is_empty() {
+        app.suggestion_sel =
+            (app.suggestion_sel as i32 + delta).clamp(0, app.suggestions.len() as i32 - 1) as usize;
+        return Action::Nothing;
+    }
     if !matches!(app.modal, Modal::None) {
         return Action::Nothing;
     }
@@ -124,6 +144,232 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
         return Action::Nothing;
     }
     nav(app, delta);
+    Action::Nothing
+}
+
+/// Track left-clicks; two clicks on the same cell within 400ms = double-click.
+fn register_click(app: &mut App, mouse: &MouseEvent) -> bool {
+    let now = std::time::Instant::now();
+    let dbl = app.last_click.is_some_and(|(t, c, r)| {
+        now.duration_since(t) <= std::time::Duration::from_millis(400)
+            && c == mouse.column
+            && r == mouse.row
+    });
+    app.last_click = Some((now, mouse.column, mouse.row));
+    dbl
+}
+
+/// Left-click routing: overlays/modals first, then chrome pills, separators,
+/// pane borders, and finally pane bodies (focus + row/node selection).
+fn handle_left_down(app: &mut App, mouse: MouseEvent, dbl: bool) -> Action {
+    let pos = Position {
+        x: mouse.column,
+        y: mouse.row,
+    };
+    let area = app.screen_area;
+    if app.help_open {
+        // Click outside the help popup dismisses it.
+        if !crate::ui::popup(area, 70, 76).contains(pos) {
+            app.help_open = false;
+        }
+        return Action::Nothing;
+    }
+    if !matches!(app.modal, Modal::None) {
+        return modal_left_down(app, mouse, dbl, area);
+    }
+    if app.input_mode == InputMode::Command
+        && let Some(rect) = crate::ui::suggestions_rect(area, app)
+    {
+        let y0 = rect.y + 1;
+        if mouse.row >= y0 && mouse.row < rect.bottom().saturating_sub(1) {
+            let idx = usize::from(mouse.row - y0);
+            if idx < app.suggestions.len() {
+                app.suggestion_sel = idx;
+                if dbl {
+                    return handle_key(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            }
+            return Action::Nothing;
+        }
+    }
+    if app.welcome || app.detail.is_some() || app.logs.is_some() {
+        return Action::Nothing;
+    }
+    // Status-bar view pills switch views (mouse parity with keys 1-5).
+    if let Some((_, v)) = app.view_tab_rects.iter().find(|(r, _)| r.contains(pos)) {
+        return Action::SwitchView(*v);
+    }
+    // Drawer tab pills: clicking All / Ops / API / Log switches tabs directly.
+    if app.drawer_open
+        && let Some((_, tab)) = app.drawer_tab_rects.iter().find(|(r, _)| r.contains(pos))
+    {
+        app.drawer_tab = *tab;
+        app.drawer_scroll = 0;
+        return Action::Nothing;
+    }
+    // Column separators take priority (they live inside the table).
+    let g = app.table_geom.clone();
+    if mouse.row >= g.inner.y
+        && mouse.row < g.inner.bottom()
+        && let Some(b) = g.borders.iter().find(|b| {
+            // ±1 tolerance: the separator gap is only one cell wide.
+            mouse.column >= b.x.saturating_sub(1) && mouse.column <= b.x.saturating_add(1)
+        })
+    {
+        app.col_drag = Some(ColDrag {
+            key: b.key.clone(),
+            anchor: mouse.column,
+            base: b.width,
+        });
+        return Action::Nothing;
+    }
+    app.resizing = hit_border(app, mouse.column, mouse.row);
+    if app.resizing.is_some() {
+        return Action::Nothing;
+    }
+    // Pane bodies: click focuses; table rows select (double-click = detail),
+    // tree nodes select (double-click = rescope), like Enter on each pane.
+    match app
+        .pane_rects
+        .iter()
+        .find(|(r, _)| r.contains(pos))
+        .map(|(_, f)| *f)
+    {
+        Some(Focus::Tree) => {
+            app.focus = Focus::Tree;
+            if dbl {
+                if let Some(id) = app.tree_state.rendered_at(pos) {
+                    app.tree_state.select(id.to_vec());
+                }
+                if let Some(spec) = app.selected_tree_scope() {
+                    return Action::Reload(spec);
+                }
+            } else {
+                app.tree_state.click_at(pos);
+            }
+        }
+        Some(Focus::Table) => {
+            app.focus = Focus::Table;
+            let g = &app.table_geom;
+            if mouse.row >= g.first_row_y && mouse.row < g.inner.bottom() {
+                let idx = g.offset + usize::from(mouse.row - g.first_row_y);
+                if idx < app.filtered.len() {
+                    app.table_state.select(Some(idx));
+                    if dbl {
+                        app.open_inspector();
+                    }
+                }
+            }
+        }
+        Some(Focus::Inspector) => app.focus = Focus::Inspector,
+        None => {}
+    }
+    Action::Nothing
+}
+
+/// Clicks inside modal popups: list rows select (double-click activates via
+/// the same path as Enter), diff footer buttons confirm/cancel.
+fn modal_left_down(app: &mut App, mouse: MouseEvent, dbl: bool, area: Rect) -> Action {
+    let pos = Position {
+        x: mouse.column,
+        y: mouse.row,
+    };
+    let mut activate = false;
+    let mut cancel = false;
+    match &mut app.modal {
+        Modal::Diff { .. } => {
+            if let Some((_, confirm)) = app.diff_btn_rects.iter().find(|(r, _)| r.contains(pos)) {
+                if *confirm {
+                    activate = true;
+                } else {
+                    cancel = true;
+                }
+            }
+        }
+        Modal::ScopePicker(s) => {
+            let rect = crate::ui::popup(area, 76, 80);
+            let inner = Rect {
+                x: rect.x + 1,
+                y: rect.y + 1,
+                width: rect.width.saturating_sub(2),
+                height: rect.height.saturating_sub(2),
+            };
+            // Two filter rows above the list; scroll follows the selection.
+            let list_y = inner.y + 2;
+            let list_h = inner.height.saturating_sub(2);
+            let h = usize::from(list_h);
+            let scroll = if h > 0 && s.selected >= h {
+                s.selected - h + 1
+            } else {
+                0
+            };
+            let filtered = s.filtered_indices();
+            if mouse.row >= list_y && mouse.row < list_y + list_h {
+                let idx = scroll + usize::from(mouse.row - list_y);
+                if idx < filtered.len() {
+                    s.selected = idx;
+                    activate = dbl;
+                }
+            }
+        }
+        Modal::ColumnPicker(s) => {
+            let rect = crate::ui::popup(area, 56, 75);
+            let inner = Rect {
+                x: rect.x + 1,
+                y: rect.y + 1,
+                width: rect.width.saturating_sub(2),
+                height: rect.height.saturating_sub(2),
+            };
+            let h = usize::from(inner.height);
+            let offset = if s.items.len() <= h {
+                0
+            } else {
+                s.cursor.saturating_sub(h / 2).min(s.items.len() - h)
+            };
+            if mouse.row >= inner.y && mouse.row < inner.bottom() {
+                let idx = offset + usize::from(mouse.row - inner.y);
+                if idx < s.items.len() {
+                    s.cursor = idx;
+                    s.items[idx].2 = !s.items[idx].2;
+                    activate = dbl;
+                }
+            }
+        }
+        Modal::Gcs(s) => {
+            let rect = crate::ui::popup(area, 80, 90);
+            let inner = Rect {
+                x: rect.x + 1,
+                y: rect.y + 1,
+                width: rect.width.saturating_sub(2),
+                height: rect.height.saturating_sub(2),
+            };
+            let len = match &s.listing {
+                None => s.buckets.len(),
+                Some(l) => l.prefixes.len() + l.objects.len(),
+            };
+            let h = usize::from(inner.height);
+            let scroll = if h > 0 && s.selected >= h {
+                s.selected - h + 1
+            } else {
+                0
+            };
+            if mouse.row >= inner.y && mouse.row < inner.bottom() {
+                let idx = scroll + usize::from(mouse.row - inner.y);
+                if idx < len {
+                    s.selected = idx;
+                    activate = dbl;
+                }
+            }
+        }
+        _ => {}
+    }
+    if cancel {
+        app.modal = Modal::None;
+        return Action::Nothing;
+    }
+    if activate {
+        return handle_key(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
     Action::Nothing
 }
 
@@ -1811,6 +2057,153 @@ mod tests {
     }
 
     #[test]
+    fn mouse_click_row_selects_and_double_click_opens_detail() {
+        use ratatui::layout::Rect;
+        let mut app = cai_app();
+        app.screen_area = Rect::new(0, 0, 120, 40);
+        app.table_geom = crate::app::TableGeom {
+            inner: Rect::new(31, 2, 88, 28),
+            offset: 0,
+            first_row_y: 3,
+            borders: vec![],
+        };
+        app.pane_rects = vec![(Rect::new(31, 2, 88, 28), Focus::Table)];
+        app.focus = Focus::Tree;
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 40, 4),
+        );
+        assert_eq!(app.focus, Focus::Table);
+        assert_eq!(app.table_state.selected(), Some(1));
+        assert!(app.detail.is_none());
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), 40, 4),
+        );
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 40, 4),
+        );
+        assert!(
+            app.detail.is_some(),
+            "double-click must open the detail page"
+        );
+    }
+
+    #[test]
+    fn mouse_view_pill_switches_and_shift_wheel_pans_columns() {
+        use ratatui::layout::Rect;
+        let mut app = cai_app();
+        app.screen_area = Rect::new(0, 0, 120, 40);
+        app.view_tab_rects = vec![(Rect::new(60, 0, 6, 1), ViewKind::Sql)];
+        assert!(matches!(
+            handle(
+                &mut app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 62, 0)
+            ),
+            Action::SwitchView(ViewKind::Sql)
+        ));
+        app.focus = Focus::Table;
+        handle(
+            &mut app,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 40,
+                row: 10,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+        );
+        assert_eq!(app.col_scroll, 1);
+        handle(&mut app, mouse(MouseEventKind::ScrollLeft, 40, 10));
+        assert_eq!(app.col_scroll, 0);
+    }
+
+    #[test]
+    fn mouse_wheel_and_clicks_drive_scope_picker_and_help() {
+        use ratatui::layout::Rect;
+        let mut app = cai_app();
+        app.screen_area = Rect::new(0, 0, 120, 40);
+        press(&mut app, KeyCode::Char('P'));
+        // Seed accessible scopes (headless app has no live discovery).
+        if let Modal::ScopePicker(s) = &mut app.modal {
+            s.entries = (0..5)
+                .map(|i| crate::app::ScopePickerEntry {
+                    kind: crate::app::ScopePickerKind::Project,
+                    id: format!("demo-{i}"),
+                    label: format!("demo-{i}"),
+                    detail: "project".into(),
+                })
+                .collect();
+            s.loading = false;
+        }
+        let len = match &app.modal {
+            Modal::ScopePicker(s) => s.entries.len(),
+            _ => 0,
+        };
+        assert!(len > 0);
+        handle(&mut app, mouse(MouseEventKind::ScrollDown, 60, 20));
+        let sel = match &app.modal {
+            Modal::ScopePicker(s) => s.selected,
+            _ => 99,
+        };
+        assert_eq!(sel, 3.min(len - 1));
+        // Click the first list row to select; double-click applies (Reload).
+        let rect = crate::ui::popup(app.screen_area, 76, 80);
+        let list_y = rect.y + 3;
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), rect.x + 3, list_y),
+        );
+        let sel = match &app.modal {
+            Modal::ScopePicker(s) => s.selected,
+            _ => 99,
+        };
+        assert_eq!(sel, 0);
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), rect.x + 3, list_y),
+        );
+        let action = handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), rect.x + 3, list_y),
+        );
+        assert!(matches!(action, Action::Reload(_)));
+        app.help_open = true;
+        handle(&mut app, mouse(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(app.help_scroll, 3);
+    }
+
+    #[test]
+    fn mouse_diff_footer_buttons_cancel_and_confirm() {
+        use ratatui::layout::Rect;
+        let mut app = run_app();
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Diff { .. }));
+        app.diff_btn_rects = vec![
+            (Rect::new(10, 30, 14, 1), true),
+            (Rect::new(26, 30, 13, 1), false),
+        ];
+        handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 30, 30),
+        );
+        assert!(matches!(app.modal, Modal::None));
+        // Re-open the diff and click the confirm pill: must dispatch the apply.
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Diff { .. }));
+        app.diff_btn_rects = vec![(Rect::new(10, 30, 14, 1), true)];
+        let action = handle(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 12, 30),
+        );
+        assert!(!matches!(action, Action::Nothing));
+    }
+
+    #[test]
     fn welcome_page_navigates_and_activates_lazily() {
         let mut app = cai_app();
         app.welcome = true;
@@ -1893,6 +2286,8 @@ mod tests {
         let mut app = cai_app();
         app.table_geom = crate::app::TableGeom {
             inner: Rect::new(31, 2, 88, 28),
+            offset: 0,
+            first_row_y: 3,
             borders: vec![crate::app::ColBorder {
                 x: 50,
                 key: "project".into(),

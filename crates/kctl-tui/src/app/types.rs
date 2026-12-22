@@ -35,6 +35,10 @@ pub struct ColBorder {
 pub struct TableGeom {
     pub inner: Rect,
     pub borders: Vec<ColBorder>,
+    /// First visible row index into `filtered` (render scroll offset).
+    pub offset: usize,
+    /// Terminal y of the first data row (header occupies `inner.y`).
+    pub first_row_y: u16,
 }
 
 /// Full-screen resource detail page (`Enter` on a table row).

@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.2.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ view: Cloud SQL 2 resources │ 2/2 shown │ 0 sel        "
+" kctl  0.2.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI 2 resources              "
 "┌ Scope [t] ─────────────────┐┌ Cloud SQL — /: - · auto-compact ───────────────────────────────────────────────────────┐"
 "│▼ org/1                     ││  SEL  NAME                                            │VERSION       │STATUS           │"
 "│  ▶ Production              ││▶ [ ]  db0                                             ┊PG_16_1       ┊UPDATE_AVAILABLE │"
@@ -13,7 +13,6 @@ expression: draw(&mut app)
 "│       │                                                                                                     │        │"
 "│       │ CHANGE app-pro/asia-southeast1/db0  maintenanceVersion: PG_16_1 -> PG_16_2                          │        │"
 "│       │                                                                                                     │        │"
-"│       │ Enter: APPLY   Esc: cancel                                                                          │        │"
 "│       │                                                                                                     │        │"
 "│       │                                                                                                     │        │"
 "│       │                                                                                                     │        │"
@@ -35,6 +34,7 @@ expression: draw(&mut app)
 "│       │                                                                                                     │        │"
 "│       │                                                                                                     │        │"
 "│       │                                                                                                     │        │"
+"│       │ Enter: APPLY    Esc: cancel                                                                         │        │"
 "│       └─────────────────────────────────────────────────────────────────────────────────────────────────────┘        │"
 "│                            ││                                                       ┊              ┊                 │"
 "│                            ││                                                       ┊              ┊                 │"

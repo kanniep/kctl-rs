@@ -898,3 +898,131 @@ fn detail_page_renders_all_resource_types_and_rich_fields() {
         assert!(raw_out.contains("JSON") || raw_out.contains("demo-prod"));
     }
 }
+
+fn click(app: &mut App, kind: MouseEventKind, x: u16, y: u16) -> Action {
+    kctl_tui::keys::handle(
+        app,
+        Event::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }),
+    )
+}
+
+#[test]
+fn mouse_click_selects_row_double_click_opens_detail_and_pills_switch_view() {
+    let mut app = loaded_run_app();
+    let _ = render_text(&mut app, 120, 36);
+    let g = app.table_geom.clone();
+    assert!(g.first_row_y > g.inner.y);
+    let pane = app
+        .pane_rects
+        .iter()
+        .find(|(_, f)| *f == Focus::Table)
+        .unwrap()
+        .0;
+    let row_y = g.first_row_y + 1;
+    app.focus = Focus::Tree;
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        pane.x + 5,
+        row_y,
+    );
+    assert_eq!(app.focus, Focus::Table);
+    assert_eq!(app.table_state.selected(), Some(g.offset + 1));
+    assert!(app.detail.is_none());
+    click(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        pane.x + 5,
+        row_y,
+    );
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        pane.x + 5,
+        row_y,
+    );
+    assert!(
+        app.detail.is_some(),
+        "double-click must open the detail page"
+    );
+    // Status-bar view pills switch views with the mouse.
+    app.detail = None;
+    app.focus = Focus::Table;
+    let _ = render_text(&mut app, 120, 36);
+    let r = app
+        .view_tab_rects
+        .iter()
+        .find(|(_, v)| *v == ViewKind::Sql)
+        .expect("sql view pill rect")
+        .0;
+    let action = click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        r.x + 1,
+        r.y,
+    );
+    assert!(matches!(action, Action::SwitchView(ViewKind::Sql)));
+}
+
+#[test]
+fn mouse_tree_double_click_rescopes_and_wheel_scrolls_help() {
+    let mut app = loaded_run_app();
+    // Give the scope pane a real hierarchy (org -> project) to click on.
+    let g = app.generation;
+    app.apply(AppEvent::ScopeResolved {
+        generation: g,
+        tree: kctl_core::scope::ScopeTree {
+            roots: vec![kctl_core::scope::HierarchyNode {
+                kind: kctl_core::scope::NodeKind::Org,
+                id: "1".into(),
+                display_name: "org/1".into(),
+                children: vec![kctl_core::scope::HierarchyNode {
+                    kind: kctl_core::scope::NodeKind::Project,
+                    id: "demo-pro".into(),
+                    display_name: "demo-pro".into(),
+                    children: vec![],
+                }],
+            }],
+            ..Default::default()
+        },
+    });
+    let _ = render_text(&mut app, 120, 36);
+    let tree = app
+        .pane_rects
+        .iter()
+        .find(|(_, f)| *f == Focus::Tree)
+        .expect("tree pane")
+        .0;
+    let y = tree.y + 1;
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        tree.x + 2,
+        y,
+    );
+    assert_eq!(app.focus, Focus::Tree);
+    click(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        tree.x + 2,
+        y,
+    );
+    let action = click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        tree.x + 2,
+        y,
+    );
+    assert!(
+        matches!(action, Action::Reload(_)),
+        "double-click on a scope node must rescope, got {action:?}"
+    );
+    app.help_open = true;
+    click(&mut app, MouseEventKind::ScrollDown, 5, 5);
+    assert_eq!(app.help_scroll, 3);
+}
