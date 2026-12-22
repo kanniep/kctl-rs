@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.1.0 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ view: Cloud SQL 2 resources │ 2/2 shown │ 0 sel        "
+" kctl  0.2.0 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ view: Cloud SQL 2 resources │ 2/2 shown │ 0 sel        "
 "┌ Scope [t] ─────────────────┐┌ Cloud SQL — /: - · auto-compact ───────────────────────────────────────────────────────┐"
 "│▼ org/1                     ││  SEL  NAME                                            │VERSION       │STATUS           │"
 "│  ▶ Production              ││▶ [ ]  db0                                             ┊PG_16_1       ┊UPDATE_AVAILABLE │"
