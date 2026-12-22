@@ -1,0 +1,37 @@
+name: Collaborator PR Gate
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  collaborator-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify PR author is a collaborator
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "$PR_AUTHOR" == "$REPO_OWNER" || "$PR_AUTHOR" == "dependabot[bot]" ]]; then
+            echo "Authorized PR author: $PR_AUTHOR"
+            exit 0
+          fi
+          if gh api "repos/${REPO}/collaborators/${PR_AUTHOR}" --silent 2>/dev/null; then
+            echo "Authorized collaborator: $PR_AUTHOR"
+            exit 0
+          fi
+          gh pr comment "$PR_NUMBER" --repo "$REPO" \
+            --body "Closing PR: only repository collaborators may open pull requests on \`${REPO}\`."
+          gh pr close "$PR_NUMBER" --repo "$REPO"
+          echo "Blocked non-collaborator PR from $PR_AUTHOR" >&2
+          exit 1
