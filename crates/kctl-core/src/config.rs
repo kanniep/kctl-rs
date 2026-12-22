@@ -311,6 +311,60 @@ pub struct DistributionProfile {
     pub binary_ar_repo: Option<String>,
 }
 
+/// `[aws]` profile section (user-local org conventions; zero org branding in code).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AwsProfile {
+    pub profile: Option<String>,
+    pub assume_role_name: Option<String>,
+    pub external_id: Option<String>,
+    pub aggregator_region: Option<String>,
+    pub default_regions: Vec<String>,
+}
+
+impl Default for AwsProfile {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            assume_role_name: None,
+            external_id: None,
+            aggregator_region: None,
+            default_regions: vec!["us-east-1".to_string()],
+        }
+    }
+}
+
+/// `[azure]` profile section (user-local org conventions).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AzureProfile {
+    pub default_management_group: Option<String>,
+    pub tenant_id: Option<String>,
+    pub exclude_subscriptions: Vec<String>,
+}
+
+/// `[hwc]` profile section (user-local org conventions).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HwcProfile {
+    pub domain_name: Option<String>,
+    /// `"aksk"` (SDK-HMAC-SHA256, preferred) or `"token"` (IAM X-Subject-Token).
+    pub auth_mode: String,
+    pub default_regions: Vec<String>,
+    pub default_enterprise_project: String,
+}
+
+impl Default for HwcProfile {
+    fn default() -> Self {
+        Self {
+            domain_name: None,
+            auth_mode: "aksk".to_string(),
+            default_regions: vec!["ap-southeast-3".to_string()],
+            default_enterprise_project: "0".to_string(),
+        }
+    }
+}
+
 /// A switchable org profile (profiles/`<name>`.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -333,6 +387,9 @@ pub struct Profile {
     /// `[iam]` is consumed in Phase 2; kept as opaque TOML/JSON for forward compat.
     pub iam: serde_json::Value,
     pub distribution: DistributionProfile,
+    pub aws: AwsProfile,
+    pub azure: AzureProfile,
+    pub hwc: HwcProfile,
 }
 
 impl Default for Profile {
@@ -355,6 +412,9 @@ impl Default for Profile {
             harden: HardenProfile::default(),
             iam: serde_json::Value::Null,
             distribution: DistributionProfile::default(),
+            aws: AwsProfile::default(),
+            azure: AzureProfile::default(),
+            hwc: HwcProfile::default(),
         }
     }
 }

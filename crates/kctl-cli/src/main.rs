@@ -44,6 +44,24 @@ enum Command {
         #[command(subcommand)]
         cmd: GcpCommand,
     },
+    /// AWS operations (resources, ec2, rds).
+    #[cfg(feature = "aws")]
+    Aws {
+        #[command(subcommand)]
+        cmd: commands::aws::AwsCommand,
+    },
+    /// Explore and operate Azure resources across Management Groups and Subscriptions.
+    #[cfg(feature = "azure")]
+    Azure {
+        #[command(subcommand)]
+        cmd: commands::azure::AzureCommand,
+    },
+    /// Explore and operate Huawei Cloud resources across Domains and Enterprise Projects.
+    #[cfg(feature = "hwc")]
+    Hwc {
+        #[command(subcommand)]
+        cmd: commands::hwc::HwcCommand,
+    },
     /// Manage kctl configuration and organization profiles.
     Config {
         #[command(subcommand)]
@@ -308,6 +326,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        #[cfg(feature = "aws")]
+        Some(Command::Aws { cmd }) => {
+            commands::aws::run(cmd, cli.readonly).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "azure")]
+        Some(Command::Azure { cmd }) => {
+            commands::azure::run(cmd, cli.readonly).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "hwc")]
+        Some(Command::Hwc { cmd }) => {
+            commands::hwc::run(cmd, cli.readonly).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(Command::Config { cmd }) => commands::config_cmd::dispatch(cmd).await,
         Some(Command::Update(args)) => {
             commands::update::run(args).await?;

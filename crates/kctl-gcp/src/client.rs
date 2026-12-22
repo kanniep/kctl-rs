@@ -111,9 +111,8 @@ pub struct GcpClient {
 /// before any TLS client is built.
 // ring is chosen over aws-lc-rs for static musl builds (no cmake/C++); the
 // deprecation only notes ring lacks post-quantum hybrid KEX, acceptable here.
-#[allow(deprecated)]
 pub fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    kctl_cloud::http_pool::ensure_crypto_provider();
 }
 
 /// Minimal HTTPS client with bundled Mozilla roots + ring provider (no GCP

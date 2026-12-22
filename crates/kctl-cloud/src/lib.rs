@@ -31,6 +31,15 @@ pub mod provider;
 pub mod scope;
 pub mod view;
 
+#[cfg(feature = "transport")]
+pub mod cred_cache;
+#[cfg(feature = "transport")]
+pub mod discover_2d;
+#[cfg(feature = "transport")]
+pub mod http_pool;
+#[cfg(feature = "transport")]
+pub mod retry;
+
 pub use audit::{AUDIT_CAP, AuditEntry, AuditLog, new_audit_log, push_audit};
 pub use error::{CloudError, ErrorKind, STATUS_TRANSPORT};
 pub use index::{FleetFilter, FleetIndex, FleetSearchBatch, ResourceLocator};

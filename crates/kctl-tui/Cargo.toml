@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 kctl-core = { workspace = true }
+kctl-cloud = { workspace = true }
 kctl-gcp = { workspace = true }
 kctl-resources = { workspace = true }
 kctl-ai = { workspace = true }

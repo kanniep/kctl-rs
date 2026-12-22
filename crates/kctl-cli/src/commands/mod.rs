@@ -1,8 +1,14 @@
 //! CLI subcommand implementations.
 
 pub mod agent;
+#[cfg(feature = "aws")]
+pub mod aws;
+#[cfg(feature = "azure")]
+pub mod azure;
 pub mod config_cmd;
 pub mod explain;
+#[cfg(feature = "hwc")]
+pub mod hwc;
 pub mod investigate;
 pub mod ma;
 pub mod obs;
