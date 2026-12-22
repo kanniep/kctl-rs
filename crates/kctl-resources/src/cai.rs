@@ -164,6 +164,33 @@ impl CaiAdapter {
     }
 }
 
+/// Rewrite a `projects/<from>` path segment in a CAI full resource name to
+/// `projects/<to>` (segment-boundary aware). Non-matching names are unchanged.
+fn rewrite_project_in_name(full_name: &str, from: &str, to: &str) -> String {
+    if from.is_empty() || from == to {
+        return full_name.to_string();
+    }
+    let needle = format!("projects/{from}");
+    let mut out = String::with_capacity(full_name.len());
+    let mut rest = full_name;
+    while let Some(idx) = rest.find(&needle) {
+        let end = idx + needle.len();
+        let prefix_ok = idx == 0 || rest[..idx].ends_with('/');
+        let suffix_ok = rest[end..].is_empty() || rest[end..].starts_with('/');
+        if prefix_ok && suffix_ok {
+            out.push_str(&rest[..idx]);
+            out.push_str("projects/");
+            out.push_str(to);
+            rest = &rest[end..];
+        } else {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Extract the segment following a marker like "projects/" or "locations/"
 /// from a CAI full resource name (//service.googleapis.com/projects/p/...).
 fn parse_name_segment(full_name: &str, marker: &str) -> Option<String> {
@@ -240,7 +267,18 @@ impl ResourceAdapter for CaiAdapter {
                     Ok(results) => {
                         let mut added = 0usize;
                         for r in &results {
-                            let asset = Self::normalize(r);
+                            let mut asset = Self::normalize(r);
+                            // CAI reports `project` as the numeric project number; map it
+                            // back to the canonical project ID known to the scope.
+                            let resolved = scope.project_id_for(&asset.project);
+                            if resolved != asset.project {
+                                asset.full_name = rewrite_project_in_name(
+                                    &asset.full_name,
+                                    &asset.project,
+                                    &resolved,
+                                );
+                                asset.project = resolved;
+                            }
                             if !seen.insert(asset.full_name.clone()) {
                                 continue;
                             }
@@ -326,6 +364,35 @@ impl ResourceAdapter for CaiAdapter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rewrite_project_in_name_maps_number_segments_only() {
+        assert_eq!(
+            rewrite_project_in_name(
+                "//run.googleapis.com/projects/101654295629/locations/asia-southeast1/services/api",
+                "101654295629",
+                "app-pro"
+            ),
+            "//run.googleapis.com/projects/app-pro/locations/asia-southeast1/services/api"
+        );
+        assert_eq!(
+            rewrite_project_in_name(
+                "//cloudresourcemanager.googleapis.com/projects/101654295629",
+                "101654295629",
+                "app-pro"
+            ),
+            "//cloudresourcemanager.googleapis.com/projects/app-pro"
+        );
+        // Segment boundary: number embedded inside a longer segment is untouched.
+        assert_eq!(
+            rewrite_project_in_name(
+                "//storage.googleapis.com/buckets/101654295629/x",
+                "101654295629",
+                "app-pro"
+            ),
+            "//storage.googleapis.com/buckets/101654295629/x"
+        );
+    }
 
     #[test]
     fn normalize_parses_name_and_fields() {

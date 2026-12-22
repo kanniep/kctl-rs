@@ -91,6 +91,21 @@ pub struct ScopeTree {
     pub warnings: Vec<ScopeWarning>,
 }
 
+impl ScopeTree {
+    /// Resolve a CAI-reported project number (or an existing project ID) to the
+    /// canonical project ID. Unknown values pass through unchanged.
+    pub fn project_id_for(&self, id_or_number: &str) -> String {
+        if let Some(p) = self.projects.iter().find(|p| p.project_id == id_or_number) {
+            return p.project_id.clone();
+        }
+        self.projects
+            .iter()
+            .find(|p| !p.project_number.is_empty() && p.project_number == id_or_number)
+            .map(|p| p.project_id.clone())
+            .unwrap_or_else(|| id_or_number.to_string())
+    }
+}
+
 /// Validated, normalized scope input (Org | Folder(s) | Project(s) | file | Accessible).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeSpec {
@@ -416,6 +431,26 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_proj.validate().is_err());
+    }
+
+    #[test]
+    fn project_id_for_maps_numbers_and_passes_through_unknown() {
+        let tree = ScopeTree {
+            projects: vec![ProjectNode {
+                project_id: "app-pro".into(),
+                project_number: "101654295629".into(),
+                display_name: "Payments Pro".into(),
+                parent: None,
+                ancestry_path: vec![],
+                ancestry_ids: vec![],
+                labels: BTreeMap::new(),
+                inferred_mode: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(tree.project_id_for("101654295629"), "app-pro");
+        assert_eq!(tree.project_id_for("app-pro"), "app-pro");
+        assert_eq!(tree.project_id_for("unknown"), "unknown");
     }
 
     #[test]
