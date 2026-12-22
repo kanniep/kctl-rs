@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 kctl-core = { workspace = true }
-kctl-cloud = { workspace = true }
+kctl-cloud = { workspace = true, features = ["transport"] }
 reqwest = { workspace = true }
 webpki-root-certs = { workspace = true }
 rustls = { workspace = true }

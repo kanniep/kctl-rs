@@ -4,6 +4,9 @@ members = [
   "crates/kctl-core",
   "crates/kctl-cloud",
   "crates/kctl-gcp",
+  "crates/kctl-aws",
+  "crates/kctl-azure",
+  "crates/kctl-hwc",
   "crates/kctl-resources",
   "crates/kctl-ai",
   "crates/kctl-tui",
@@ -26,6 +29,9 @@ repository = "https://github.com/kanniep/kctl-rs"
 kctl-core = { path = "crates/kctl-core" }
 kctl-cloud = { path = "crates/kctl-cloud" }
 kctl-gcp = { path = "crates/kctl-gcp" }
+kctl-aws = { path = "crates/kctl-aws" }
+kctl-azure = { path = "crates/kctl-azure" }
+kctl-hwc = { path = "crates/kctl-hwc" }
 kctl-resources = { path = "crates/kctl-resources" }
 kctl-ai = { path = "crates/kctl-ai" }
 kctl-tui = { path = "crates/kctl-tui" }
@@ -77,6 +83,8 @@ owo-colors = { version = "4.4.2", features = ["supports-colors"] }
 
 # Integrity (token cache keys now; self-update checksums in M4)
 sha2 = "0.11.3"
+# Pure-Rust zero-unsafe XML parser for AWS STS/EC2/RDS responses
+roxmltree = "0.21"
 
 # Self-update artifact extraction (M4): in-memory gzip+tar, disk I/O via tokio::fs
 flate2 = "1.1"

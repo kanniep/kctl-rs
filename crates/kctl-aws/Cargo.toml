@@ -1,0 +1,29 @@
+[package]
+name = "kctl-aws"
+description = "Hand-rolled AWS multi-account transport, SigV4 signer, Organizations scope resolver, Resource Explorer 2 index, and service adapters."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kctl-core = { workspace = true }
+kctl-cloud = { workspace = true, features = ["transport"] }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+jiff = { workspace = true }
+roxmltree = { workspace = true }
+dirs = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+wiremock = { workspace = true }
+tempfile = { workspace = true }

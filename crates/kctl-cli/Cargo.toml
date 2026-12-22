@@ -14,9 +14,19 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["aws", "azure", "hwc"]
+aws = ["dep:kctl-aws"]
+azure = ["dep:kctl-azure"]
+hwc = ["dep:kctl-hwc"]
+
 [dependencies]
 kctl-core = { workspace = true, features = ["clap"] }
+kctl-cloud = { workspace = true, features = ["transport"] }
 kctl-gcp = { workspace = true }
+kctl-aws = { workspace = true, optional = true }
+kctl-azure = { workspace = true, optional = true }
+kctl-hwc = { workspace = true, optional = true }
 kctl-resources = { workspace = true }
 kctl-ai = { workspace = true }
 kctl-tui = { workspace = true }

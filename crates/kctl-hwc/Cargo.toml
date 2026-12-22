@@ -1,0 +1,25 @@
+[package]
+name = "kctl-hwc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Huawei Cloud (HWC) SDK-HMAC-SHA256 transport, IAM/EPS scope resolver, Config RMS FleetIndex, Job poller, and ECS/RDS services for kctl."
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff.workspace = true
+kctl-cloud = { workspace = true, features = ["transport"] }
+kctl-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

@@ -586,6 +586,8 @@ pub enum Command {
     ScopePicker,
     /// Open the interactive column selector modal (`:cols` / `:columns`).
     Columns,
+    /// Switch active cloud provider (`:cloud <gcp|aws|azure|hwc>`).
+    Cloud(kctl_cloud::CloudProvider),
 }
 
 /// Side effects the event loop must perform after a key/command.

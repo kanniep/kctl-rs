@@ -5,6 +5,8 @@
 //! M2: unified rows (CAI + maintenance), action modals with dry-run diff
 //! confirmation, and live LRO operation tracking.
 
+pub mod cloud;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -218,6 +220,8 @@ pub struct App {
     pub ai: kctl_core::config::AiConfig,
     /// Preserved multi-turn agent session across modal transitions (e.g. Ctrl-P -> Diff).
     pub agent_session: Option<AgentState>,
+    /// Multi-cloud backend registry & active non-GCP view state (strangler pattern).
+    pub cloud: cloud::CloudState,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -342,6 +346,7 @@ impl App {
             quota_label,
             ai: kctl_core::config::AiConfig::default(),
             agent_session: None,
+            cloud: cloud::CloudState::default(),
         }
     }
 
@@ -2122,6 +2127,10 @@ impl App {
                 Action::Nothing
             }
             Command::ScopePicker => self.open_scope_picker(),
+            Command::Cloud(provider) => {
+                self.status = self.cloud.switch_cloud(provider);
+                Action::Nothing
+            }
             Command::Go(name) => {
                 let name = name.trim();
                 let target = self

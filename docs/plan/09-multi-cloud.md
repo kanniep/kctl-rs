@@ -178,11 +178,11 @@ default_enterprise_project = "0"
 | Phase | Scope | Exit Criteria |
 |---|---|---|
 | **MC-0** (done) | `kctl-cloud` contracts (`provider`, `error`, `audit`, `plan`, `scope`, `index`, `operation`, `view`); `kctl-gcp` & `kctl-resources` bridges/re-exports; multi-cloud `kctl-core::redact`; `mutants.yml` updated; this doc | All workspace gates green (`fmt`, `clippy`, `test`, `rustdoc`, `deny`, branding); `kctl-cloud` >= 94% line coverage; zero GCP behavior or JSON drift |
-| **MC-1a** | Shared transport engines in `kctl-cloud`: `http_pool`, `retry`, `cred_cache`, `discover_2d` | Unit + `wiremock` tests in `kctl-cloud`, >= 85% coverage, `cargo deny check` green |
-| **MC-1b** | `kctl-aws` crate core: SigV4 signer, credential chain + STS `AssumeRole` (`roxmltree`), Organizations resolver, RE2 + RGTA `FleetIndex` | Official AWS SigV4 test vectors passing; `wiremock` Org/OU/Account + RE2/fallback tests green |
-| **MC-1c** | First AWS vertical slice (EC2 + RDS read + dry-run mutation), `[aws]` profile config, `kctl aws` CLI, data-driven `ProviderBackend` switcher in `kctl-tui` | AWS Org-scope 2D discovery + dry-run diff in CLI & TUI; GCP `insta` snapshots byte-identical |
-| **MC-2** | `kctl-azure` crate (ARM transport, `az` CLI / SP auth, 1-call MG descendants resolver, Azure Resource Graph `FleetIndex`, `202 + Azure-AsyncOperation` poller, Container Apps & Flexible Server Postgres views) + `kctl azure` CLI | Zero new match arms in `kctl-tui` table/tree/modals; workspace coverage >= 80% |
-| **MC-3** | `kctl-hwc` crate (`SDK-HMAC-SHA256` AK/SK + IAM token auth, `Domain -> EPS` + `region -> project_id` resolver, Config RMS `FleetIndex`, Job poller, ECS & RDS views) + `kctl hwc` CLI | Same bar across all 4 clouds |
+| **MC-1a** (done) | Shared transport engines in `kctl-cloud`: `http_pool`, `retry`, `cred_cache`, `discover_2d` | Unit + `wiremock` tests in `kctl-cloud`, >= 85% coverage, `cargo deny check` green |
+| **MC-1b** (done) | `kctl-aws` crate core: SigV4 signer, credential chain + STS `AssumeRole` (`roxmltree`), Organizations resolver, RE2 + RGTA `FleetIndex` | Official AWS SigV4 test vectors passing; `wiremock` Org/OU/Account + RE2/fallback tests green |
+| **MC-1c** (done) | First AWS vertical slice (EC2 + RDS read + dry-run mutation), `[aws]` profile config, `kctl aws` CLI, data-driven `ProviderBackend` switcher in `kctl-tui` | AWS Org-scope 2D discovery + dry-run diff in CLI & TUI; GCP `insta` snapshots byte-identical |
+| **MC-2** (done) | `kctl-azure` crate (ARM transport, `az` CLI / SP auth, 1-call MG descendants resolver, Azure Resource Graph `FleetIndex`, `202 + Azure-AsyncOperation` poller, Container Apps & Flexible Server Postgres views) + `kctl azure` CLI | Zero new match arms in `kctl-tui` table/tree/modals; workspace coverage >= 80% |
+| **MC-3** (done) | `kctl-hwc` crate (`SDK-HMAC-SHA256` AK/SK + IAM token auth, `Domain -> EPS` + `region -> project_id` resolver, Config RMS `FleetIndex`, Job poller, ECS & RDS views) + `kctl hwc` CLI | Same bar across all 4 clouds |
 
 ---
 

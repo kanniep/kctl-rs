@@ -903,7 +903,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1572,7 +1572,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1755,6 +1755,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "kctl-aws"
+version = "0.2.2"
+dependencies = [
+ "dirs",
+ "futures",
+ "jiff",
+ "kctl-cloud",
+ "kctl-core",
+ "reqwest",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "kctl-azure"
+version = "0.2.2"
+dependencies = [
+ "jiff",
+ "kctl-cloud",
+ "kctl-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "kctl-cli"
 version = "0.2.2"
 dependencies = [
@@ -1768,8 +1803,12 @@ dependencies = [
  "futures",
  "jiff",
  "kctl-ai",
+ "kctl-aws",
+ "kctl-azure",
+ "kctl-cloud",
  "kctl-core",
  "kctl-gcp",
+ "kctl-hwc",
  "kctl-resources",
  "kctl-tui",
  "owo-colors",
@@ -1791,8 +1830,19 @@ dependencies = [
 name = "kctl-cloud"
 version = "0.2.2"
 dependencies = [
+ "futures",
+ "jiff",
+ "kctl-core",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "webpki-root-certs",
+ "wiremock",
 ]
 
 [[package]]
@@ -1835,6 +1885,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kctl-hwc"
+version = "0.2.2"
+dependencies = [
+ "jiff",
+ "kctl-cloud",
+ "kctl-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "kctl-resources"
 version = "0.2.2"
 dependencies = [
@@ -1863,6 +1929,7 @@ dependencies = [
  "insta",
  "jiff",
  "kctl-ai",
+ "kctl-cloud",
  "kctl-core",
  "kctl-gcp",
  "kctl-resources",
@@ -2844,6 +2911,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2862,7 +2938,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2919,7 +2995,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3378,7 +3454,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4173,7 +4249,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

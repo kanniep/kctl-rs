@@ -43,6 +43,17 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
                 Ok(Command::Profile(rest.to_string()))
             }
         }
+        "cloud" => {
+            if rest.is_empty() {
+                Err("usage: cloud <gcp|aws|azure|hwc>".into())
+            } else {
+                kctl_cloud::CloudProvider::parse_id(rest)
+                    .map(Command::Cloud)
+                    .ok_or_else(|| {
+                        format!("unknown cloud {rest:?} — expected gcp, aws, azure, or hwc")
+                    })
+            }
+        }
         other => Err(format!(
             "unknown command {other:?} — try cai, sql, scope org/<id>, profile <name>, q"
         )),
@@ -73,6 +84,7 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("go", "jump to bookmark <name>", true),
     ("gcs", "Cloud Storage browser", false),
     ("agent", "tool-calling agent", false),
+    ("cloud", "switch cloud: gcp | aws | azure | hwc", true),
     ("quit", "exit kctl", false),
 ];
 
@@ -335,7 +347,8 @@ mod suggestion_tests {
     #[test]
     fn empty_lists_all_commands() {
         let t = texts("");
-        assert_eq!(t.len(), 14);
+        assert_eq!(t.len(), 15);
+        assert!(t.iter().any(|x| x == "cloud "));
         assert!(t.iter().any(|x| x == "cols"));
         for c in ["cai", "run", "sql", "redis", "alloydb", "quit"] {
             assert!(t.iter().any(|x| x == c), "missing {c}");

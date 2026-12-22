@@ -13,6 +13,7 @@ use crate::app::{
     App, Focus, InputMode, Modal, PaneLayout, SPINNER, ScreenMode, TableGeom, ViewKind,
 };
 
+mod cloud_table;
 mod investigate;
 mod monitor;
 use investigate::render_investigate;
@@ -66,6 +67,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
     } else if let Some(mut detail_state) = app.detail.take() {
         render_detail(f, content, &mut detail_state, app);
         app.detail = Some(detail_state);
+        app.pane_layout = PaneLayout::default();
+        app.table_geom = TableGeom::default();
+    } else if app.cloud.active != kctl_cloud::CloudProvider::Gcp {
+        cloud_table::render_cloud_view(f, content, app);
         app.pane_layout = PaneLayout::default();
         app.table_geom = TableGeom::default();
     } else if app.welcome {
