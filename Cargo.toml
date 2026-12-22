@@ -15,7 +15,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -41,8 +41,8 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 clap_complete = "4.6.12"
 
 # Async runtime
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "fs", "sync", "time", "signal", "io-util", "io-std"] }
-futures = "0.3"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "process", "fs", "sync", "time", "signal", "io-util", "io-std"] }
+futures = "0.3.34"
 
 # HTTP/2 GCP transport (reqwest 0.13: rustls default; query opt-in;
 # hickory-dns = fully async DNS instead of the getaddrinfo blocking threadpool)
@@ -51,7 +51,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no
 webpki-root-certs = "1.0.12"
 # ring crypto provider for rustls-no-provider: pure-Rust-friendly, static musl builds
 # without aws-lc-rs/cmake. Installed as the process default in kctl-gcp.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # Serialization & configuration
 serde = { version = "1.0.230", features = ["derive"] }
@@ -84,19 +84,19 @@ owo-colors = { version = "4.4.2", features = ["supports-colors"] }
 # Integrity (token cache keys now; self-update checksums in M4)
 sha2 = "0.11.3"
 # Pure-Rust zero-unsafe XML parser for AWS STS/EC2/RDS responses
-roxmltree = "0.21"
+roxmltree = "0.21.3"
 
 # Self-update artifact extraction (M4): in-memory gzip+tar, disk I/O via tokio::fs
-flate2 = "1.1"
-tar = "0.4"
+flate2 = "1.1.11"
+tar = "0.4.47"
 
 # Dev / testing
 wiremock = "0.6.5"
 assert_cmd = "2.2.2"
-predicates = "3.1"
+predicates = "3.1.4"
 insta = { version = "1.49.0", features = ["json"] }
-tempfile = "3.19"
-proptest = "1.6"
+tempfile = "3.27.0"
+proptest = "1.12.0"
 # Statistical microbenchmarks (dev-only; never linked into the kctl binary)
 criterion = { version = "0.8", features = ["async_tokio"] }
 

@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-ai"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "futures",
  "jiff",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-aws"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "futures",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-azure"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "jiff",
  "kctl-cloud",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-cloud"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "futures",
  "jiff",
@@ -1847,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "clap",
  "dirs",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-gcp"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "dirs",
@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-hwc"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "jiff",
  "kctl-cloud",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-resources"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "futures",
@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "kctl-tui"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -3637,9 +3637,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -3648,7 +3648,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
