@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.3.0 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI 3 resources              "
+" kctl  0.3.1 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI 3 resources              "
 "┌ Scope [t] ─────────────────┐┌ Cloud Run — /: - · auto-compact ───────────────────────────────────────────────────────┐"
 "│▼ o┌ Investigate: app-pro/api — 1h  [Tab] errors/alerts/traces  [Enter] drill  [P] pulse  [/] range  [r] refresh  ┐   │"
 "│  ▶│┌ Drill-down — Esc back ─────────────────────────────────────────────────────────────────────────────────────┐│   │"
