@@ -37,16 +37,6 @@ jobs:
             artifact: kctl-linux-arm64
             use_cross: true
             bin: kctl
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            artifact: kctl-darwin-arm64
-            use_cross: false
-            bin: kctl
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            artifact: kctl-darwin-amd64
-            use_cross: false
-            bin: kctl
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             artifact: kctl-windows-amd64
@@ -90,8 +80,41 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}.tar.gz
 
+  build-macos:
+    needs: gate
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: macos-darwin
+      - name: Build (x86_64-apple-darwin)
+        run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Build (aarch64-apple-darwin)
+        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package tarballs
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar czf dist/kctl-darwin-amd64.tar.gz -C target/x86_64-apple-darwin/release kctl
+          tar czf dist/kctl-darwin-arm64.tar.gz -C target/aarch64-apple-darwin/release kctl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kctl-darwin-amd64
+          path: dist/kctl-darwin-amd64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kctl-darwin-arm64
+          path: dist/kctl-darwin-arm64.tar.gz
+
   release:
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

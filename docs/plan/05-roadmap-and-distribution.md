@@ -44,7 +44,7 @@
 - [x] GitHub Actions workflows:
   - `ci.yml`: `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (ubuntu + macos matrix).
   - `security.yml`: `gitleaks`, `rustsec/actions/cargo-audit-install` + `cargo audit`, and the zero-org-branding grep invariant gate.
-  - `release.yml`: tag `vX.Y.Z` builds static `kctl-linux-amd64.tar.gz` (`x86_64-unknown-linux-musl`, musl-tools), `kctl-linux-arm64.tar.gz` (`aarch64-unknown-linux-musl`, cross), `kctl-darwin-arm64.tar.gz` (`aarch64-apple-darwin`, macos-14) + `SHA256SUMS.txt` -> GitHub Release.
+  - `release.yml`: tag `vX.Y.Z` builds static `kctl-linux-amd64.tar.gz` (`x86_64-unknown-linux-musl`, musl-tools), `kctl-linux-arm64.tar.gz` (`aarch64-unknown-linux-musl`, cross), `kctl-darwin-amd64.tar.gz` (`x86_64-apple-darwin`) + `kctl-darwin-arm64.tar.gz` (`aarch64-apple-darwin`, cross-compiled on one `macos-15-intel` runner) + `SHA256SUMS.txt` -> GitHub Release.
 - [x] Static-binary TLS: reqwest switched to `rustls-no-provider` + the **ring** crypto provider (`kctl_gcp::ensure_crypto_provider()`), eliminating aws-lc-rs/cmake so musl cross-builds are clean; `plain_https_client()` reuses bundled roots for the update engine.
 - **Acceptance Gate (measured):** 10 update-engine tests (7 unit: platform asset / SHA256SUMS parse / version compare / tar extract / atomic-replace+perms / sha256 known vector / cache TTL; 3 wiremock: GitHub manifest+sha attach, Generic version.json, download->verify->extract->replace flow) + 2 CLI e2e (`update --check`, non-TTY `--yes` guard with a no-download pin); workspace **140 tests** green, `clippy -D warnings` clean.
 
