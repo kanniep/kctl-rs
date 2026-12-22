@@ -74,6 +74,10 @@ pub struct UiConfig {
     pub min_width: u16,
     /// Wrap long lines in inspector/drawer/diff/help (`w` toggles per session).
     pub detail_wrap: bool,
+    /// Enable mouse capture (clicks, wheel, drag-resize) in the TUI.
+    /// Set to `false` (or pass `--no-mouse` / `KCTL_NO_MOUSE=1`) to preserve
+    /// native terminal/browser text selection without holding Shift.
+    pub mouse: bool,
 }
 
 impl Default for UiConfig {
@@ -83,6 +87,7 @@ impl Default for UiConfig {
             bottom_percent: 35,
             min_width: 100,
             detail_wrap: true,
+            mouse: true,
         }
     }
 }

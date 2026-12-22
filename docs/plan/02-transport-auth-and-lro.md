@@ -33,8 +33,9 @@ All GCP reads and mutations flow through a single pooled HTTP/2 `GcpClient` buil
    - In-memory TTL: 55 minutes; disk TTL: 50 minutes; bypassed when `KCTL_NO_TOKEN_CACHE=1` or on forced `401` refresh.
 3. **`gcloud auth print-access-token` Async Bootstrap:**
    - Executed asynchronously (`15s` timeout) on cache miss; automatically handles interactive user credentials, Cloud Shell session auth, and multi-hop `impersonate_service_account`.
-4. **Native ADC Fallback (Optional / Headless Containers without `gcloud`):**
-   - `GOOGLE_APPLICATION_CREDENTIALS` / GCE Metadata Server (`http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token`) so the static binary also runs inside minimal containers without the Cloud SDK installed.
+4. **GCE / Cloud Shell Metadata Server Fast-Path & Headless Fallback:**
+   - When `CLOUD_SHELL=true`, `GCE_METADATA_HOST` is set, or `KCTL_USE_METADATA=1` (and no `impersonate_service_account` / `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` is active), `TokenProvider` queries `http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token` (`Metadata-Flavor: Google`) directly (<5ms) before falling back to `gcloud`.
+   - Also used as an automatic fallback when `gcloud` is not installed (minimal GCE/GKE/Cloud Run containers).
 
 ---
 

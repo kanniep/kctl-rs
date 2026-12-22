@@ -75,6 +75,9 @@ enum Command {
         /// Render one headless frame and exit (no TTY required; demos/CI).
         #[arg(long)]
         snapshot: bool,
+        /// Disable mouse capture (keeps native terminal/browser text selection).
+        #[arg(long)]
+        no_mouse: bool,
         #[command(flatten)]
         scope: kctl_core::scope::ScopeArgs,
     },
@@ -165,6 +168,7 @@ async fn launch_tui(
     readonly: bool,
     quota_project: Option<String>,
     snapshot: bool,
+    no_mouse: bool,
 ) -> anyhow::Result<ExitCode> {
     let has_scope = scope.accessible
         || scope.org.is_some()
@@ -187,6 +191,7 @@ async fn launch_tui(
                 view,
                 readonly,
                 quota_project,
+                no_mouse,
             },
             120,
             40,
@@ -201,6 +206,7 @@ async fn launch_tui(
         view,
         readonly,
         quota_project,
+        no_mouse,
     })
     .await;
     TUI_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -225,6 +231,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     cli.readonly,
                     cli.quota_project,
                     false,
+                    false,
                 )
                 .await
             } else {
@@ -237,12 +244,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             view,
             scope,
             snapshot,
+            no_mouse,
         }) => {
             if !snapshot && !is_tty() {
                 eprintln!("kctl tui requires an interactive TTY (or use --snapshot)");
                 return Ok(ExitCode::from(2));
             }
-            launch_tui(view, &scope, cli.readonly, cli.quota_project, snapshot).await
+            launch_tui(
+                view,
+                &scope,
+                cli.readonly,
+                cli.quota_project,
+                snapshot,
+                no_mouse,
+            )
+            .await
         }
         Some(Command::Gcp { cmd }) => match cmd {
             GcpCommand::Resources { cmd } => match cmd {

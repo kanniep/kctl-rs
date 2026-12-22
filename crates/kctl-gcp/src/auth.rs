@@ -1,7 +1,10 @@
 //! OAuth token bootstrap + principal-keyed memory/disk cache.
 //!
 //! Chain: `CLOUDSDK_AUTH_ACCESS_TOKEN[_FILE]` -> memory cache (55 min) ->
-//! disk cache (~/.cache/kctl/tokens, 50 min, 0600) -> gcloud auth print-access-token.
+//! disk cache (~/.cache/kctl/tokens, 50 min, 0600) -> GCE/Cloud Shell metadata
+//! server fast-path (when `CLOUD_SHELL=true`, `GCE_METADATA_HOST`, or
+//! `KCTL_USE_METADATA=1` and no impersonation/override) ->
+//! `gcloud auth print-access-token` (with metadata fallback if `gcloud` is absent).
 //! The disk cache key includes account + impersonation + credential override so
 //! switching gcloud principals never reuses another principal's token.
 //!
@@ -20,6 +23,8 @@ const DISK_TTL: Duration = Duration::from_secs(50 * 60);
 /// Concurrent forced refreshes within this window reuse the fresh token (stampede guard).
 const FORCE_REUSE_WINDOW: Duration = Duration::from_secs(5);
 const GCLOUD_TIMEOUT: Duration = Duration::from_secs(15);
+const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Authentication bootstrap failures.
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +42,7 @@ pub enum AuthError {
 struct MemToken {
     token: String,
     fetched: tokio::time::Instant,
+    ttl: Duration,
 }
 
 /// Provides bearer tokens with caching and single-flight refresh.
@@ -96,7 +102,7 @@ impl TokenProvider {
             let mem = self.mem.lock().await;
             if let Some(m) = mem.as_ref() {
                 let age = m.fetched.elapsed();
-                if (!force && age < MEM_TTL) || (force && age < FORCE_REUSE_WINDOW) {
+                if (!force && age < m.ttl) || (force && age < FORCE_REUSE_WINDOW) {
                     return Ok(m.token.clone());
                 }
             }
@@ -111,14 +117,16 @@ impl TokenProvider {
             *self.mem.lock().await = Some(MemToken {
                 token: token.clone(),
                 fetched: tokio::time::Instant::now(),
+                ttl: MEM_TTL,
             });
             return Ok(token);
         }
 
-        let token = fetch_gcloud_token().await?;
+        let (token, ttl) = fetch_fresh_token().await?;
         *self.mem.lock().await = Some(MemToken {
             token: token.clone(),
             fetched: tokio::time::Instant::now(),
+            ttl,
         });
         if !self.no_disk_cache
             && let Some(key) = &key
@@ -132,6 +140,125 @@ impl TokenProvider {
 impl Default for TokenProvider {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MetadataTokenResp {
+    access_token: String,
+    #[serde(default)]
+    expires_in: u64,
+}
+
+fn is_cloud_shell() -> bool {
+    std::env::var("CLOUD_SHELL").is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+fn metadata_hint_set() -> bool {
+    is_cloud_shell()
+        || env_nonempty("GCE_METADATA_HOST").is_some()
+        || std::env::var("KCTL_USE_METADATA").as_deref() == Ok("1")
+}
+
+fn metadata_base_url() -> String {
+    match env_nonempty("GCE_METADATA_HOST") {
+        Some(host) => {
+            let h = host.trim_end_matches('/');
+            if h.starts_with("http://") || h.starts_with("https://") {
+                h.to_string()
+            } else {
+                format!("http://{h}")
+            }
+        }
+        None => "http://metadata.google.internal".to_string(),
+    }
+}
+
+/// True when service-account impersonation or a custom credential file override
+/// is active, in which case the metadata server token would represent the wrong
+/// principal and must be bypassed in favor of `gcloud`.
+async fn has_impersonation_or_cred_override() -> bool {
+    if env_nonempty("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT").is_some()
+        || env_nonempty("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE").is_some()
+    {
+        return true;
+    }
+    let sections = read_active_gcloud_config().await;
+    sections
+        .get("auth")
+        .and_then(|s| s.get("impersonate_service_account"))
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Fetch an OAuth bearer token from the GCE / Cloud Shell metadata server.
+/// Returns `None` on any network/HTTP error so callers fall back cleanly.
+async fn fetch_metadata_token(base_url: &str) -> Option<(String, Duration)> {
+    let url = format!(
+        "{}/computeMetadata/v1/instance/service-accounts/default/token",
+        base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(METADATA_CONNECT_TIMEOUT)
+        .timeout(METADATA_TIMEOUT)
+        .build()
+        .ok()?;
+    let resp = match client
+        .get(&url)
+        .header("Metadata-Flavor", "Google")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!("metadata server token request failed: {e}");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        tracing::debug!(status = %resp.status(), "metadata server token returned non-200");
+        return None;
+    }
+    let body: MetadataTokenResp = match resp.json().await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::debug!("metadata server token JSON parse failed: {e}");
+            return None;
+        }
+    };
+    let token = body.access_token.trim().to_string();
+    if token.is_empty() {
+        return None;
+    }
+    let ttl = if body.expires_in > 90 {
+        Duration::from_secs(body.expires_in - 60).min(MEM_TTL)
+    } else if body.expires_in > 0 {
+        Duration::from_secs(body.expires_in).min(MEM_TTL)
+    } else {
+        MEM_TTL
+    };
+    Some((token, ttl))
+}
+
+async fn fetch_fresh_token() -> Result<(String, Duration), AuthError> {
+    let can_use_metadata = !has_impersonation_or_cred_override().await;
+    if can_use_metadata
+        && metadata_hint_set()
+        && let Some(tok) = fetch_metadata_token(&metadata_base_url()).await
+    {
+        tracing::debug!("fetched access token from metadata server fast-path");
+        return Ok(tok);
+    }
+    match fetch_gcloud_token().await {
+        Ok(tok) => Ok((tok, MEM_TTL)),
+        Err(AuthError::GcloudNotFound) if can_use_metadata => {
+            if let Some(tok) = fetch_metadata_token(&metadata_base_url()).await {
+                tracing::debug!("fetched access token from metadata server fallback (no gcloud)");
+                return Ok(tok);
+            }
+            Err(AuthError::GcloudNotFound)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -231,7 +358,8 @@ pub async fn principal_key() -> Option<String> {
     let sections = read_active_gcloud_config().await;
     let account = env_nonempty("CLOUDSDK_CORE_ACCOUNT")
         .or_else(|| sections.get("core").and_then(|s| s.get("account")).cloned())
-        .or_else(|| sections.get("").and_then(|s| s.get("account")).cloned())?;
+        .or_else(|| sections.get("").and_then(|s| s.get("account")).cloned())
+        .or_else(|| metadata_hint_set().then(|| "metadata-default".to_string()))?;
     let impersonate = env_nonempty("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT")
         .or_else(|| {
             sections
@@ -460,5 +588,37 @@ mod tests {
             std::env::remove_var("CLOUDSDK_CONFIG");
             std::env::remove_var("KCTL_CACHE_DIR");
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_server_token_fast_path_and_error_fallback() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/computeMetadata/v1/instance/service-accounts/default/token",
+            ))
+            .and(header("Metadata-Flavor", "Google"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "meta-tok-123",
+                "expires_in": 1800,
+                "token_type": "Bearer"
+            })))
+            .mount(&srv)
+            .await;
+
+        let (tok, ttl) = fetch_metadata_token(&srv.uri()).await.unwrap();
+        assert_eq!(tok, "meta-tok-123");
+        assert_eq!(ttl, Duration::from_secs(1740));
+
+        // Non-200 returns None cleanly so callers fall back to gcloud.
+        let bad = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&bad)
+            .await;
+        assert!(fetch_metadata_token(&bad.uri()).await.is_none());
     }
 }

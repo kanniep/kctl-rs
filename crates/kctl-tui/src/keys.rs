@@ -2039,6 +2039,7 @@ mod tests {
             bottom_percent: 99,
             min_width: 60,
             detail_wrap: false,
+            mouse: true,
         };
         app.apply_ui_config(&ui);
         assert_eq!(app.tree_percent, 15);

@@ -1,7 +1,9 @@
 //! k9s-style multi-scope resource explorer (ratatui 0.30 + crossterm 0.29).
 //!
 //! One current-thread event loop: crossterm EventStream + worker AppEvents +
-//! a 30fps tick multiplexed with tokio::select. All GCP I/O runs as async
+//! a paced 20Hz tick multiplexed with tokio::select. Frames are buffered and
+//! wrapped in DEC synchronized output (mode 2026), input bursts are coalesced,
+//! and mouse tracking omits ?1003h all-motion events. All GCP I/O runs as async
 //! tasks on the same loop — no thread pools (docs/plan/02 section 5).
 
 pub mod app;
@@ -13,12 +15,17 @@ pub mod worker;
 pub use app::{App, AppEvent, ViewKind};
 
 use std::collections::BTreeMap;
+use std::io::{BufWriter, Stdout, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::Event;
+use crossterm::event::{Event, KeyEventKind, MouseEventKind};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
+};
 use futures::StreamExt;
-use ratatui::backend::Backend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +45,147 @@ pub struct TuiOptions {
     pub readonly: bool,
     /// Optional CLI `--quota-project` override.
     pub quota_project: Option<String>,
+    /// Disable mouse capture (also honored via `KCTL_NO_MOUSE=1` or `ui.mouse = false`).
+    pub no_mouse: bool,
+}
+
+/// Enable mouse clicks, wheel, and button-drag (SGR) WITHOUT `?1003h` all-motion
+/// tracking. `crossterm::event::EnableMouseCapture` turns on `?1003h`, which
+/// floods remote/browser terminals (Cloud Shell / SSH) with escape sequences on
+/// every pointer hover even though kctl never uses `MouseEventKind::Moved`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EnableButtonMouseCapture;
+
+impl crossterm::Command for EnableButtonMouseCapture {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> std::io::Result<()> {
+        crossterm::event::EnableMouseCapture.execute_winapi()
+    }
+}
+
+/// Mirror of [EnableButtonMouseCapture]: disables `?1006l`, `?1002l`, `?1000l`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisableButtonMouseCapture;
+
+impl crossterm::Command for DisableButtonMouseCapture {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1006l\x1b[?1002l\x1b[?1000l")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> std::io::Result<()> {
+        crossterm::event::DisableMouseCapture.execute_winapi()
+    }
+}
+
+/// Atomic frame synchronization (DEC mode 2026) for real terminal backends;
+/// no-op for headless `TestBackend`.
+trait FrameSync {
+    fn begin_sync(&mut self) {}
+    fn end_sync(&mut self) {}
+}
+
+impl<W: Write> FrameSync for CrosstermBackend<W> {
+    fn begin_sync(&mut self) {
+        let _ = crossterm::queue!(self, BeginSynchronizedUpdate);
+    }
+
+    fn end_sync(&mut self) {
+        let _ = crossterm::execute!(self, EndSynchronizedUpdate);
+    }
+}
+
+impl FrameSync for ratatui::backend::TestBackend {}
+
+/// Cadence tuning for spinner animation and bursty redraw pacing.
+#[derive(Debug, Clone, Copy)]
+struct RenderPacing {
+    spinner_interval: Duration,
+    min_frame_interval: Duration,
+}
+
+impl RenderPacing {
+    fn detect() -> Self {
+        if is_remote_session() {
+            Self {
+                spinner_interval: Duration::from_millis(200),
+                min_frame_interval: Duration::from_millis(50),
+            }
+        } else {
+            Self {
+                spinner_interval: Duration::from_millis(120),
+                min_frame_interval: Duration::from_millis(16),
+            }
+        }
+    }
+
+    fn headless() -> Self {
+        Self {
+            spinner_interval: Duration::from_millis(120),
+            min_frame_interval: Duration::ZERO,
+        }
+    }
+}
+
+/// True when running inside GCP Cloud Shell or an SSH session where terminal
+/// bandwidth and round-trip latency benefit from gentler frame pacing.
+fn is_remote_session() -> bool {
+    let env_set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+    std::env::var("CLOUD_SHELL").is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        || env_set("SSH_CONNECTION")
+        || env_set("SSH_TTY")
+}
+
+/// Filter out terminal events that kctl ignores so they never trigger a redraw.
+fn is_actionable_event(ev: &Event) -> bool {
+    match ev {
+        Event::Key(k) => k.kind != KeyEventKind::Release,
+        Event::Mouse(m) => !matches!(m.kind, MouseEventKind::Moved),
+        Event::Resize(_, _) | Event::Paste(_) => true,
+        Event::FocusGained | Event::FocusLost => false,
+    }
+}
+
+/// Discrete keyboard/paste/resize events flush immediately (0ms artificial lag),
+/// whereas continuous mouse drag/wheel or background chunks obey frame pacing.
+fn is_discrete_event(ev: &Event) -> bool {
+    matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Resize(_, _))
+}
+
+fn init_buffered_terminal(
+    mouse_enabled: bool,
+) -> std::io::Result<ratatui::Terminal<CrosstermBackend<BufWriter<Stdout>>>> {
+    enable_raw_mode()?;
+    let mut out = BufWriter::with_capacity(64 * 1024, std::io::stdout());
+    if let Err(e) = crossterm::queue!(out, EnterAlternateScreen)
+        .and_then(|_| {
+            if mouse_enabled {
+                crossterm::queue!(out, EnableButtonMouseCapture)
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|_| out.flush())
+    {
+        let _ = disable_raw_mode();
+        return Err(e);
+    }
+    let backend = CrosstermBackend::new(out);
+    ratatui::Terminal::new(backend)
+}
+
+fn restore_terminal(mouse_enabled: bool) {
+    let mut out = std::io::stdout();
+    let _ = crossterm::queue!(out, EndSynchronizedUpdate);
+    if mouse_enabled {
+        let _ = crossterm::queue!(out, DisableButtonMouseCapture);
+    }
+    let _ = crossterm::execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = disable_raw_mode();
 }
 
 /// Run the explorer. Refuses non-TTY environments (invariant: safe by default).
@@ -130,13 +278,14 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
             }
         }
     });
-    let mut terminal = ratatui::init();
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+    let mouse_enabled = !opts.no_mouse
+        && cfg.defaults.ui.mouse
+        && std::env::var("KCTL_NO_MOUSE").as_deref() != Ok("1");
+    let mut terminal = init_buffered_terminal(mouse_enabled)?;
     // Always restore the terminal, even on panic.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
-        ratatui::restore();
+        restore_terminal(mouse_enabled);
         hook(info);
     }));
     let result = event_loop(
@@ -148,10 +297,10 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         &mut mode_map,
         &tx,
         &mut cancel,
+        RenderPacing::detect(),
     )
     .await;
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
-    ratatui::restore();
+    restore_terminal(mouse_enabled);
     result
 }
 
@@ -222,6 +371,7 @@ pub async fn run_headless(
         &mut mode_map,
         &tx,
         &mut cancel,
+        RenderPacing::headless(),
     )
     .await?;
     Ok(terminal.backend().to_string())
@@ -266,8 +416,22 @@ pub async fn snapshot(opts: TuiOptions, width: u16, height: u16) -> anyhow::Resu
     run_headless(&mut app, client, mode_map, vec![], vec![], width, height).await
 }
 
-#[allow(clippy::too_many_arguments)] // event-loop wiring: terminal+app+input+worker+client+scope+tx+cancel
-async fn event_loop<B: Backend>(
+fn draw_synced<B: Backend + FrameSync>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut App,
+) -> anyhow::Result<()>
+where
+    B::Error: Send + Sync + std::error::Error + 'static,
+{
+    terminal.backend_mut().begin_sync();
+    let res = terminal.draw(|f| ui::render(f, app)).map(|_| ());
+    terminal.backend_mut().end_sync();
+    res?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // event-loop wiring: terminal+app+input+worker+client+scope+tx+cancel+pacing
+async fn event_loop<B: Backend + FrameSync>(
     terminal: &mut ratatui::Terminal<B>,
     app: &mut App,
     input_rx: &mut mpsc::Receiver<Event>,
@@ -276,35 +440,67 @@ async fn event_loop<B: Backend>(
     mode_map: &mut BTreeMap<String, String>,
     tx: &mpsc::Sender<AppEvent>,
     cancel: &mut CancellationToken,
+    pacing: RenderPacing,
 ) -> anyhow::Result<()>
 where
     B::Error: Send + Sync + std::error::Error + 'static,
 {
-    let mut tick = tokio::time::interval(Duration::from_millis(33));
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut dirty = true;
+    let mut flush_immediate = true;
+    let mut last_draw = Instant::now()
+        .checked_sub(pacing.min_frame_interval)
+        .unwrap_or_else(Instant::now);
+    let mut last_spinner = Instant::now();
     let mut ai_cache: Option<(kctl_core::config::AiConfig, kctl_ai::Client)> = None;
     let mut agent_cancel = cancel.child_token();
     loop {
-        if dirty {
-            terminal.draw(|f| ui::render(f, app))?;
+        if dirty && (flush_immediate || last_draw.elapsed() >= pacing.min_frame_interval) {
+            draw_synced(terminal, app)?;
             dirty = false;
+            flush_immediate = false;
+            last_draw = Instant::now();
         }
         let action = tokio::select! {
             maybe = input_rx.recv() => match maybe {
                 Some(ev) => {
-                    dirty = true;
-                    keys::handle(app, ev)
+                    let mut act = Action::Nothing;
+                    if is_actionable_event(&ev) {
+                        dirty = true;
+                        flush_immediate |= is_discrete_event(&ev);
+                        act = keys::handle(app, ev);
+                    }
+                    // Coalesce bursty input (key-repeat, wheel scroll, drag) before painting once.
+                    let mut drained = 0usize;
+                    while matches!(act, Action::Nothing) && !app.should_quit && drained < 64 {
+                        match input_rx.try_recv() {
+                            Ok(more) => {
+                                drained += 1;
+                                if is_actionable_event(&more) {
+                                    dirty = true;
+                                    flush_immediate |= is_discrete_event(&more);
+                                    act = keys::handle(app, more);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    act
                 }
                 None => {
                     // Input closed (headless script end / terminal EOF): drain
-                    // pending worker events so none are lost, then exit.
+                    // pending worker events so none are lost, flush once, then exit.
                     while let Ok(ev) = rx.try_recv() {
+                        dirty = true;
                         let refresh = matches!(ev, AppEvent::ApplyDone { .. });
                         app.apply(ev);
                         if refresh {
                             app.view_cache.clear();
                             reload_current(app, client, mode_map, tx, cancel, false);
                         }
+                    }
+                    if dirty {
+                        draw_synced(terminal, app)?;
                     }
                     break;
                 }
@@ -327,8 +523,9 @@ where
             }
             _ = tick.tick() => {
                 let agent_running = matches!(&app.modal, Modal::Agent(s) if s.running);
-                if app.loading || agent_running {
+                if (app.loading || agent_running) && last_spinner.elapsed() >= pacing.spinner_interval {
                     app.spinner = (app.spinner + 1) % SPINNER.len();
+                    last_spinner = Instant::now();
                     dirty = true;
                 }
                 // Auto-refresh the monitoring pane on its polling deadline.
@@ -342,13 +539,13 @@ where
                             s.generation, tx.clone(), cancel.child_token(),
                         );
                     }
-                // Poll Cloud Logging incrementally (~3s) while stream logs are following.
+                // Poll Cloud Logging incrementally (~3s at 50ms tick) while stream logs are following.
                 if let Some(s) = &mut app.logs
                     && s.follow
                     && !s.loading
                 {
                     s.ticks = s.ticks.saturating_add(1);
-                    if s.ticks >= 90 {
+                    if s.ticks >= 60 {
                         s.ticks = 0;
                         s.loading = true;
                         dirty = true;
@@ -904,5 +1101,90 @@ mod tests {
         .unwrap();
         assert_eq!(app.view, ViewKind::Run);
         assert!(app.status.contains("scope"));
+    }
+
+    #[test]
+    fn button_mouse_capture_omits_all_motion_1003h() {
+        use crossterm::Command;
+        let mut enable = String::new();
+        EnableButtonMouseCapture.write_ansi(&mut enable).unwrap();
+        assert!(enable.contains("?1000h"));
+        assert!(enable.contains("?1002h"));
+        assert!(enable.contains("?1006h"));
+        assert!(
+            !enable.contains("?1003h"),
+            "must never enable all-motion hover tracking"
+        );
+
+        let mut disable = String::new();
+        DisableButtonMouseCapture.write_ansi(&mut disable).unwrap();
+        assert!(disable.contains("?1000l"));
+        assert!(disable.contains("?1002l"));
+        assert!(disable.contains("?1006l"));
+    }
+
+    #[test]
+    fn actionable_event_filters_hover_and_key_release() {
+        use crossterm::event::{MouseButton, MouseEvent};
+        let moved = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!is_actionable_event(&moved));
+
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(is_actionable_event(&click));
+        assert!(!is_discrete_event(&click));
+
+        let release = Event::Key(KeyEvent {
+            code: KeyCode::Char('j'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: crossterm::event::KeyEventState::NONE,
+        });
+        assert!(!is_actionable_event(&release));
+        assert!(!is_actionable_event(&Event::FocusGained));
+        assert!(!is_actionable_event(&Event::FocusLost));
+        assert!(is_actionable_event(&key(KeyCode::Char('j'))));
+        assert!(is_discrete_event(&key(KeyCode::Char('j'))));
+        assert!(is_actionable_event(&Event::Resize(120, 40)));
+    }
+
+    #[tokio::test]
+    async fn headless_coalesces_burst_with_ignored_mouse_moves() {
+        use crossterm::event::MouseEvent;
+        let mut app = app_with_rows();
+        let moved = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let script = vec![
+            moved.clone(),
+            key(KeyCode::Char('j')),
+            moved.clone(),
+            key(KeyCode::Char('j')),
+            moved,
+        ];
+        run_headless(
+            &mut app,
+            client().await,
+            default_mode_map(),
+            script,
+            vec![],
+            100,
+            30,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.table_state.selected(), Some(2));
     }
 }
