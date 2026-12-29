@@ -32,6 +32,10 @@ use kctl_resources::observability::{
 };
 use kctl_resources::plan::PlannedChange;
 use kctl_resources::pulse::pulse;
+use kctl_resources::{
+    IamAdapter, IamCondition, IamFilter, IamPolicyMutation, IamRoleMutation, RoleParent,
+    TargetExpansionMode, resolve_iam_targets,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -142,7 +146,7 @@ pub fn build_system_prompt(ctx: &AgentContext) -> String {
          Operating rules:\n\
          1. Multi-scope first: tools operate across Org, Folder, or Project scopes. When an active scope or selected resource is provided below, omit redundant scope arguments unless narrowing or pivoting.\n\
          2. Parallel investigation: emit independent read tool calls in the same turn (e.g. alerts + metrics + error groups + traces, or discovery across services) so they execute concurrently.\n\
-         3. Safe by default: mutating tools (scale_service, plan_cloudrun_mutation, plan_maintenance_mutation) compute dry-run MutationPlan diffs and stage them for human confirmation. Never claim a mutation was applied; state clearly that a dry-run plan was staged.\n\
+         3. Safe by default: mutating tools (scale_service, plan_cloudrun_mutation, plan_maintenance_mutation, plan_iam_mutation, plan_role_permission_update) compute dry-run plans and never execute writes. Cloud Run and maintenance plans are staged for human confirmation; IAM plan tools return dry-run plan JSON only. Never claim a mutation was applied; state clearly that a dry-run plan was produced or staged.\n\
          4. Evidence-backed answers: cite concrete resource names, project IDs, metric values, log timestamps/severities, error counts, trace IDs/latencies, and deterministic explain findings. Never fabricate IDs or values.\n\
          5. Concise technical formatting: lead with the root-cause verdict or answer, followed by bulleted supporting evidence and next actions.\n\
          \n\
@@ -1145,6 +1149,605 @@ impl GcpTools {
             "plan": plan,
         }))
     }
+
+    fn iam_adapter(&self) -> IamAdapter {
+        IamAdapter::with_default_endpoints(self.client.clone())
+    }
+
+    async fn effective_iam_spec(&self, args: &Value) -> Result<(String, ScopeSpec), String> {
+        if opt_bool(args, "accessible").unwrap_or(false) {
+            let spec = ScopeSpec::accessible();
+            return Ok((spec.label(), spec));
+        }
+        let org = opt_str(args, "org");
+        let mut folders = opt_str_vec(args, "folders");
+        if let Some(f) = opt_str(args, "folder") {
+            folders.push(f);
+        }
+        let mut projects = opt_str_vec(args, "projects");
+        if let Some(p) = opt_str(args, "project") {
+            projects.push(p);
+        }
+        let env_mode = opt_str(args, "env_mode");
+        let recursive = opt_bool(args, "recursive").unwrap_or(true);
+
+        if org.is_some() || !folders.is_empty() || !projects.is_empty() {
+            let spec = ScopeSpec::new(
+                org.as_deref(),
+                &folders,
+                &projects,
+                None,
+                env_mode.as_deref(),
+                recursive,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let label = spec.label();
+            return Ok((label, spec));
+        }
+
+        if let Some(tree) = &self.context.scope_tree {
+            if tree.cai_roots.len() == 1 {
+                let (o, f, p) = match &tree.cai_roots[0] {
+                    CaiScope::Organization(id) => (Some(id.as_str()), Vec::new(), Vec::new()),
+                    CaiScope::Folder(id) => (None, vec![id.clone()], Vec::new()),
+                    CaiScope::Project(id) => (None, Vec::new(), vec![id.clone()]),
+                };
+                let spec = ScopeSpec::new(o, &f, &p, None, env_mode.as_deref(), recursive)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let label = spec.label();
+                return Ok((label, spec));
+            }
+            let projects: Vec<String> =
+                tree.projects.iter().map(|p| p.project_id.clone()).collect();
+            if !projects.is_empty() {
+                let spec =
+                    ScopeSpec::new(None, &[], &projects, None, env_mode.as_deref(), recursive)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let label = spec.label();
+                return Ok((label, spec));
+            }
+        }
+
+        if let Some(p) = &self.context.default_project {
+            let projects = vec![p.clone()];
+            let spec = ScopeSpec::new(None, &[], &projects, None, env_mode.as_deref(), recursive)
+                .await
+                .map_err(|e| e.to_string())?;
+            let label = spec.label();
+            return Ok((label, spec));
+        }
+
+        Err(
+            "provide scope via project, projects, folder/folders, org, or accessible (no active scope in session)"
+                .into(),
+        )
+    }
+
+    async fn search_iam_policies(&self, args: &Value) -> Result<Value, String> {
+        let (label, spec) = self.effective_iam_spec(args).await?;
+        let filter = IamFilter {
+            principal: opt_str(args, "principal"),
+            role: opt_str(args, "role"),
+            permission: opt_str(args, "permission"),
+            only_primitive: opt_bool(args, "only_primitive").unwrap_or(false),
+            only_public: opt_bool(args, "only_public").unwrap_or(false),
+            only_conditional: opt_bool(args, "only_conditional").unwrap_or(false),
+            only_deleted: opt_bool(args, "only_deleted").unwrap_or(false),
+            exclude_google_managed: opt_bool(args, "exclude_google_managed").unwrap_or(false),
+        };
+        let adapter = self.iam_adapter();
+        let bindings = adapter
+            .discover_bindings(&spec, &filter, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let total = bindings.len();
+        let summary = json!({
+            "total": total,
+            "public": bindings.iter().filter(|b| b.is_public).count(),
+            "primitive": bindings.iter().filter(|b| b.is_primitive_role).count(),
+            "conditional": bindings.iter().filter(|b| b.is_conditional).count(),
+            "deleted_principal": bindings.iter().filter(|b| b.is_deleted_principal).count(),
+        });
+        let limit = clamp_limit(opt_usize(args, "limit"), 200, 1000);
+        let shown: Vec<&kctl_resources::IamBindingRecord> = bindings.iter().take(limit).collect();
+        Ok(json!({
+            "scope": label,
+            "count": total,
+            "returned": shown.len(),
+            "summary": summary,
+            "bindings": shown,
+        }))
+    }
+
+    async fn analyze_iam_access(&self, args: &Value) -> Result<Value, String> {
+        let member = opt_str(args, "member")
+            .or_else(|| opt_str(args, "principal"))
+            .ok_or_else(|| "missing required argument: member".to_string())?;
+        let (label, spec) = self.effective_iam_spec(args).await?;
+        let filter = IamFilter {
+            principal: Some(member.clone()),
+            ..IamFilter::default()
+        };
+        let adapter = self.iam_adapter();
+        let bindings = adapter
+            .discover_bindings(&spec, &filter, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let expand_permissions = opt_bool(args, "expand_permissions").unwrap_or(false);
+        let include_keys = opt_bool(args, "include_sa_keys").unwrap_or(false);
+        let dossier = adapter
+            .build_principal_dossier(&member, &spec, &bindings, expand_permissions, include_keys)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "scope": label,
+            "dossier": dossier,
+        }))
+    }
+
+    async fn list_service_accounts(&self, args: &Value) -> Result<Value, String> {
+        let (label, spec) = self.effective_iam_spec(args).await?;
+        let include_keys = opt_bool(args, "include_keys").unwrap_or(true);
+        let adapter = self.iam_adapter();
+        let accounts = adapter
+            .list_service_accounts_in_scope(&spec, include_keys, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut stale_count = 0usize;
+        let rows: Vec<Value> = accounts
+            .iter()
+            .map(|a| {
+                let stale = a
+                    .oldest_user_managed_key_age_days
+                    .map(|d| d > 90)
+                    .unwrap_or(false);
+                if stale {
+                    stale_count += 1;
+                }
+                json!({
+                    "name": a.name,
+                    "email": a.email,
+                    "project_id": a.project_id,
+                    "display_name": a.display_name,
+                    "description": a.description,
+                    "disabled": a.disabled,
+                    "keys": a.keys,
+                    "user_managed_keys": a.user_managed_keys,
+                    "oldest_key_age_days": a.oldest_key_age_days,
+                    "oldest_user_managed_key_age_days": a.oldest_user_managed_key_age_days,
+                    "stale_key": stale,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "scope": label,
+            "count": rows.len(),
+            "stale_key_threshold_days": 90,
+            "stale_key_count": stale_count,
+            "accounts": rows,
+        }))
+    }
+
+    async fn list_iam_roles(&self, args: &Value) -> Result<Value, String> {
+        let mut parents = Vec::new();
+        for raw in opt_str_vec(args, "parents") {
+            parents.push(parse_role_parent(&raw)?);
+        }
+        if let Some(raw) = opt_str(args, "parent") {
+            parents.push(parse_role_parent(&raw)?);
+        }
+        if parents.is_empty() {
+            if let Some(p) = opt_str(args, "project") {
+                parents.push(RoleParent::Project(p));
+            } else if let Some(o) = opt_str(args, "org") {
+                parents.push(RoleParent::Organization(o));
+            } else if let Some(p) = &self.context.default_project {
+                parents.push(RoleParent::Project(p.clone()));
+            }
+        }
+        let include_predefined = opt_bool(args, "include_predefined").unwrap_or(parents.is_empty());
+        let show_deleted = opt_bool(args, "show_deleted").unwrap_or(false);
+        let adapter = self.iam_adapter();
+        let roles = adapter
+            .list_roles(&parents, include_predefined, show_deleted)
+            .await
+            .map_err(|e| e.to_string())?;
+        let parent_labels: Vec<String> = parents.iter().map(role_parent_label).collect();
+        let role_rows: Vec<Value> = roles.iter().map(role_record_json).collect();
+        Ok(json!({
+            "parents": parent_labels,
+            "include_predefined": include_predefined,
+            "show_deleted": show_deleted,
+            "count": role_rows.len(),
+            "roles": role_rows,
+        }))
+    }
+
+    async fn describe_iam_role(&self, args: &Value) -> Result<Value, String> {
+        let role_name = opt_str(args, "role_name")
+            .or_else(|| opt_str(args, "name"))
+            .or_else(|| opt_str(args, "role"))
+            .ok_or_else(|| "missing required argument: role_name".to_string())?;
+        let adapter = self.iam_adapter();
+        let role =
+            kctl_gcp::iam::get_role_at(self.client.as_ref(), &adapter.endpoints().iam, &role_name)
+                .await
+                .map_err(|e| e.to_string())?;
+        let mut out = json!({ "role": role });
+        if let Some(other) = opt_str(args, "compare_to") {
+            let diff = adapter
+                .diff_roles(&role_name, &other)
+                .await
+                .map_err(|e| e.to_string())?;
+            out["diff"] = json!(diff);
+        }
+        Ok(out)
+    }
+
+    async fn plan_iam_mutation(&self, args: &Value) -> Result<Value, String> {
+        let action = opt_str(args, "action")
+            .ok_or_else(|| "missing required argument: action".to_string())?
+            .to_lowercase()
+            .replace('_', "-");
+        let mutation = match action.as_str() {
+            "grant" => {
+                let mut members = opt_str_vec(args, "members");
+                if let Some(m) = opt_str(args, "member") {
+                    members.push(m);
+                }
+                dedup_strings(&mut members);
+                if members.is_empty() {
+                    return Err("grant requires members or member".into());
+                }
+                let roles = normalized_roles(&opt_str_vec(args, "roles"))?;
+                IamPolicyMutation::Grant {
+                    members,
+                    roles,
+                    condition: parse_iam_condition(args)?,
+                }
+            }
+            "revoke" => {
+                let mut members = opt_str_vec(args, "members");
+                if let Some(m) = opt_str(args, "member") {
+                    members.push(m);
+                }
+                dedup_strings(&mut members);
+                if members.is_empty() {
+                    return Err("revoke requires members or member".into());
+                }
+                let roles = normalized_roles(&opt_str_vec(args, "roles"))?;
+                IamPolicyMutation::Revoke {
+                    members,
+                    roles,
+                    condition_title: opt_str(args, "condition_title"),
+                    all_conditions: opt_bool(args, "all_conditions").unwrap_or(false),
+                }
+            }
+            "sync-roles" => {
+                let member = opt_str(args, "member")
+                    .ok_or_else(|| "sync-roles requires member".to_string())?;
+                let desired = opt_str_vec(args, "desired_roles");
+                if desired.is_empty() {
+                    return Err("sync-roles requires non-empty desired_roles".into());
+                }
+                IamPolicyMutation::SyncRoles {
+                    member,
+                    desired_roles: desired,
+                    condition: parse_iam_condition(args)?,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown IAM action {other:?}: expected grant | revoke | sync-roles"
+                ));
+            }
+        };
+        let (label, spec) = self.effective_iam_spec(args).await?;
+        let mode = parse_target_mode(args)?;
+        let resolver = ScopeResolver::new(&self.client);
+        let targets = resolve_iam_targets(&resolver, &spec, mode, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        if targets.is_empty() {
+            return Err("no IAM targets resolved from scope".into());
+        }
+        let adapter = self.iam_adapter();
+        let plan = adapter
+            .plan_policy_mutations(&targets, &mutation)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "dry_run": true,
+            "applied": false,
+            "staged": false,
+            "scope": label,
+            "target_mode": mode,
+            "note": "preview only; not applied and not staged (run kctl gcp iam with --apply after human review)",
+            "plan": plan,
+        }))
+    }
+
+    async fn plan_role_permission_update(&self, args: &Value) -> Result<Value, String> {
+        let action = opt_str(args, "action")
+            .ok_or_else(|| "missing required argument: action".to_string())?
+            .to_lowercase()
+            .replace('_', "-");
+        let mutation = match action.as_str() {
+            "create" => {
+                let parent_raw =
+                    opt_str(args, "parent").ok_or_else(|| "create requires parent".to_string())?;
+                let parent = parse_role_parent(&parent_raw)?;
+                let role_id = req_str(args, "role_id")?;
+                let title = req_str(args, "title")?;
+                let permissions = opt_str_vec(args, "permissions");
+                if permissions.is_empty() {
+                    return Err("create requires non-empty permissions".into());
+                }
+                IamRoleMutation::CreateRole {
+                    parent,
+                    role_id,
+                    title,
+                    description: opt_str(args, "description"),
+                    stage: opt_str(args, "stage"),
+                    permissions,
+                }
+            }
+            "update" | "update-permissions" => {
+                let mut role_names = opt_str_vec(args, "role_names");
+                if let Some(r) = opt_str(args, "role_name") {
+                    role_names.push(r);
+                }
+                dedup_strings(&mut role_names);
+                if role_names.is_empty() {
+                    return Err("update requires role_names or role_name".into());
+                }
+                let add_permissions = opt_str_vec(args, "add_permissions");
+                let remove_permissions = opt_str_vec(args, "remove_permissions");
+                let set_permissions =
+                    args.get("set_permissions")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        });
+                let title = opt_str(args, "title");
+                let description = opt_str(args, "description");
+                let stage = opt_str(args, "stage");
+                if add_permissions.is_empty()
+                    && remove_permissions.is_empty()
+                    && set_permissions.is_none()
+                    && title.is_none()
+                    && description.is_none()
+                    && stage.is_none()
+                {
+                    return Err(
+                        "update requires at least one of add_permissions, remove_permissions, set_permissions, title, description, stage"
+                            .into(),
+                    );
+                }
+                IamRoleMutation::UpdateRolePermissions {
+                    role_names,
+                    add_permissions,
+                    remove_permissions,
+                    set_permissions,
+                    title,
+                    description,
+                    stage,
+                    validate_testable_on: opt_str(args, "validate_testable_on"),
+                }
+            }
+            "delete" => {
+                let mut role_names = opt_str_vec(args, "role_names");
+                if let Some(r) = opt_str(args, "role_name") {
+                    role_names.push(r);
+                }
+                dedup_strings(&mut role_names);
+                if role_names.is_empty() {
+                    return Err("delete requires role_names or role_name".into());
+                }
+                IamRoleMutation::DeleteRole { role_names }
+            }
+            "undelete" => {
+                let mut role_names = opt_str_vec(args, "role_names");
+                if let Some(r) = opt_str(args, "role_name") {
+                    role_names.push(r);
+                }
+                dedup_strings(&mut role_names);
+                if role_names.is_empty() {
+                    return Err("undelete requires role_names or role_name".into());
+                }
+                IamRoleMutation::UndeleteRole { role_names }
+            }
+            other => {
+                return Err(format!(
+                    "unknown role action {other:?}: expected create | update | delete | undelete"
+                ));
+            }
+        };
+        let adapter = self.iam_adapter();
+        let plan = adapter
+            .plan_role_mutations(&mutation)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "dry_run": true,
+            "applied": false,
+            "staged": false,
+            "note": "preview only; not applied and not staged (run kctl gcp iam roles with --apply after human review)",
+            "plan": {
+                "mutation": role_mutation_json(&mutation),
+                "changes": plan.changes,
+                "warnings": plan.warnings,
+            },
+        }))
+    }
+}
+
+fn dedup_strings(items: &mut Vec<String>) {
+    items.sort();
+    items.dedup();
+}
+
+fn normalized_roles(roles: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = roles
+        .iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    dedup_strings(&mut out);
+    if out.is_empty() {
+        return Err("roles must be non-empty".into());
+    }
+    Ok(out)
+}
+
+fn parse_target_mode(args: &Value) -> Result<TargetExpansionMode, String> {
+    let raw = opt_str(args, "target_mode").unwrap_or_else(|| "direct".into());
+    match raw.to_lowercase().replace('_', "-").as_str() {
+        "direct" => Ok(TargetExpansionMode::Direct),
+        "expand-projects" | "expandprojects" | "expand" => Ok(TargetExpansionMode::ExpandProjects),
+        other => Err(format!(
+            "invalid target_mode {other:?}: expected direct | expand-projects"
+        )),
+    }
+}
+
+fn parse_role_parent(raw: &str) -> Result<RoleParent, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed == "predefined" || trimmed == "predefined-roles" {
+        return Ok(RoleParent::Predefined);
+    }
+    if let Some(id) = trimmed.strip_prefix("organizations/") {
+        if id.is_empty() {
+            return Err("organization parent id is empty".into());
+        }
+        return Ok(RoleParent::Organization(id.to_string()));
+    }
+    if let Some(id) = trimmed.strip_prefix("projects/") {
+        if id.is_empty() {
+            return Err("project parent id is empty".into());
+        }
+        return Ok(RoleParent::Project(id.to_string()));
+    }
+    Err(format!(
+        "invalid role parent {raw:?}: expected predefined | organizations/<id> | projects/<id>"
+    ))
+}
+
+fn role_record_json(role: &kctl_resources::IamRoleRecord) -> Value {
+    json!({
+        "name": role.name,
+        "short_id": role.short_id,
+        "parent": role_parent_label(&role.parent),
+        "title": role.title,
+        "description": role.description,
+        "stage": role.stage,
+        "included_permissions": role.included_permissions,
+        "deleted": role.deleted,
+        "etag": role.etag,
+        "bound_principal_count": role.bound_principal_count,
+        "is_custom": role.is_custom,
+    })
+}
+
+fn role_parent_label(parent: &RoleParent) -> String {
+    match parent {
+        RoleParent::Predefined => "predefined".to_string(),
+        RoleParent::Organization(id) => format!("organizations/{id}"),
+        RoleParent::Project(id) => format!("projects/{id}"),
+    }
+}
+
+/// Serialize a role mutation without relying on `RoleParent`'s tagged-newtype serde shape.
+fn role_mutation_json(mutation: &IamRoleMutation) -> Value {
+    match mutation {
+        IamRoleMutation::CreateRole {
+            parent,
+            role_id,
+            title,
+            description,
+            stage,
+            permissions,
+        } => json!({
+            "kind": "create_role",
+            "parent": role_parent_label(parent),
+            "role_id": role_id,
+            "title": title,
+            "description": description,
+            "stage": stage,
+            "permissions": permissions,
+        }),
+        IamRoleMutation::UpdateRolePermissions {
+            role_names,
+            add_permissions,
+            remove_permissions,
+            set_permissions,
+            title,
+            description,
+            stage,
+            validate_testable_on,
+        } => json!({
+            "kind": "update_role_permissions",
+            "role_names": role_names,
+            "add_permissions": add_permissions,
+            "remove_permissions": remove_permissions,
+            "set_permissions": set_permissions,
+            "title": title,
+            "description": description,
+            "stage": stage,
+            "validate_testable_on": validate_testable_on,
+        }),
+        IamRoleMutation::DeleteRole { role_names } => json!({
+            "kind": "delete_role",
+            "role_names": role_names,
+        }),
+        IamRoleMutation::UndeleteRole { role_names } => json!({
+            "kind": "undelete_role",
+            "role_names": role_names,
+        }),
+    }
+}
+
+fn parse_iam_condition(args: &Value) -> Result<Option<IamCondition>, String> {
+    if let Some(c) = args.get("condition") {
+        if c.is_null() {
+            return Ok(None);
+        }
+        let title = opt_str(c, "title").ok_or_else(|| "condition.title is required".to_string())?;
+        let expression = opt_str(c, "expression")
+            .ok_or_else(|| "condition.expression is required".to_string())?;
+        return Ok(Some(IamCondition {
+            title,
+            description: opt_str(c, "description"),
+            expression,
+        }));
+    }
+    if let Some(hours) = opt_i64(args, "expires_in_hours") {
+        if hours <= 0 {
+            return Err("expires_in_hours must be positive".into());
+        }
+        let title = opt_str(args, "condition_title").unwrap_or_else(|| "temporary-access".into());
+        return Ok(Some(IamCondition::temporary_for_hours(
+            &title,
+            hours as u64,
+        )));
+    }
+    if let Some(expression) = opt_str(args, "condition_expression") {
+        let title = opt_str(args, "condition_title").unwrap_or_else(|| "condition".into());
+        return Ok(Some(IamCondition {
+            title,
+            description: opt_str(args, "condition_description"),
+            expression,
+        }));
+    }
+    Ok(None)
 }
 
 impl ToolExecutor for GcpTools {
@@ -1152,7 +1755,11 @@ impl ToolExecutor for GcpTools {
         let args = &call.arguments;
         let is_mutating = matches!(
             call.name.as_str(),
-            "scale_service" | "plan_cloudrun_mutation" | "plan_maintenance_mutation"
+            "scale_service"
+                | "plan_cloudrun_mutation"
+                | "plan_maintenance_mutation"
+                | "plan_iam_mutation"
+                | "plan_role_permission_update"
         );
         let res = match call.name.as_str() {
             "resolve_scope" => self.resolve_scope_tool(args).await,
@@ -1172,6 +1779,13 @@ impl ToolExecutor for GcpTools {
             "scale_service" => self.scale_service(args).await,
             "plan_cloudrun_mutation" => self.plan_cloudrun_mutation(args).await,
             "plan_maintenance_mutation" => self.plan_maintenance_mutation(args).await,
+            "search_iam_policies" => self.search_iam_policies(args).await,
+            "analyze_iam_access" => self.analyze_iam_access(args).await,
+            "list_service_accounts" => self.list_service_accounts(args).await,
+            "list_iam_roles" => self.list_iam_roles(args).await,
+            "describe_iam_role" => self.describe_iam_role(args).await,
+            "plan_iam_mutation" => self.plan_iam_mutation(args).await,
+            "plan_role_permission_update" => self.plan_role_permission_update(args).await,
             other => Err(format!("unknown tool: {other}")),
         };
         match res {
@@ -1429,7 +2043,7 @@ fn range_from_hours(hours: i64) -> Range {
     }
 }
 
-/// The complete multi-scope GCP agent tool registry (14 read tools + 3 dry-run mutating tools).
+/// The complete multi-scope GCP agent tool registry (19 read tools + 5 dry-run mutating tools).
 pub fn gcp_tools() -> Vec<ToolDef> {
     let obj = |props: Value, required: Value| {
         json!({
@@ -1733,6 +2347,157 @@ pub fn gcp_tools() -> Vec<ToolDef> {
                     "clear": b,
                 }),
                 json!(["service", "action"]),
+            ),
+            mutating: true,
+        },
+        ToolDef {
+            name: "search_iam_policies".into(),
+            description: "Search IAM policy bindings across an Org, Folder, or Project scope (CAI fast path, CRM v3 fallback) with principal/role/permission and posture filters (public, primitive, conditional, deleted principals).".into(),
+            parameters: obj(
+                json!({
+                    "org": s,
+                    "folder": s,
+                    "folders": s_arr,
+                    "project": s,
+                    "projects": s_arr,
+                    "env_mode": s,
+                    "recursive": b,
+                    "accessible": b,
+                    "principal": s,
+                    "role": s,
+                    "permission": s,
+                    "only_primitive": b,
+                    "only_public": b,
+                    "only_conditional": b,
+                    "only_deleted": b,
+                    "exclude_google_managed": b,
+                    "limit": i,
+                }),
+                json!([]),
+            ),
+            mutating: false,
+        },
+        ToolDef {
+            name: "analyze_iam_access".into(),
+            description: "Build a Principal Access Dossier for one member: direct and inherited bindings across the resource hierarchy, effective permissions, optional SA info/keys, and deterministic risk findings.".into(),
+            parameters: obj(
+                json!({
+                    "member": s,
+                    "principal": s,
+                    "org": s,
+                    "folder": s,
+                    "folders": s_arr,
+                    "project": s,
+                    "projects": s_arr,
+                    "env_mode": s,
+                    "recursive": b,
+                    "accessible": b,
+                    "expand_permissions": b,
+                    "include_sa_keys": b,
+                }),
+                json!(["member"]),
+            ),
+            mutating: false,
+        },
+        ToolDef {
+            name: "list_service_accounts".into(),
+            description: "List service accounts across the scope, optionally with keys, and flag user-managed keys older than 90 days (IAM_STALE_SA_KEY).".into(),
+            parameters: obj(
+                json!({
+                    "org": s,
+                    "folder": s,
+                    "folders": s_arr,
+                    "project": s,
+                    "projects": s_arr,
+                    "env_mode": s,
+                    "recursive": b,
+                    "accessible": b,
+                    "include_keys": b,
+                }),
+                json!([]),
+            ),
+            mutating: false,
+        },
+        ToolDef {
+            name: "list_iam_roles".into(),
+            description: "List predefined and/or custom IAM roles under predefined, organizations/<id>, or projects/<id> parents, with optional deleted roles.".into(),
+            parameters: obj(
+                json!({
+                    "parents": s_arr,
+                    "parent": s,
+                    "org": s,
+                    "project": s,
+                    "include_predefined": b,
+                    "show_deleted": b,
+                }),
+                json!([]),
+            ),
+            mutating: false,
+        },
+        ToolDef {
+            name: "describe_iam_role".into(),
+            description: "Fetch one IAM role definition by resource name (e.g. roles/viewer or projects/demo-alpha/roles/custom) and optionally diff its permissions against another role.".into(),
+            parameters: obj(
+                json!({
+                    "role_name": s,
+                    "name": s,
+                    "role": s,
+                    "compare_to": s,
+                }),
+                json!(["role_name"]),
+            ),
+            mutating: false,
+        },
+        ToolDef {
+            name: "plan_iam_mutation".into(),
+            description: "Compute a dry-run IAM policy MutationPlan (grant | revoke | sync-roles, with optional temporary condition) across resolved Org/Folder/Project targets (target_mode direct | expand-projects). Never applies writes and does not stage.".into(),
+            parameters: obj(
+                json!({
+                    "action": {"type": "string", "description": "grant | revoke | sync-roles"},
+                    "member": s,
+                    "members": s_arr,
+                    "roles": s_arr,
+                    "desired_roles": s_arr,
+                    "condition": {"type": "object"},
+                    "condition_title": s,
+                    "condition_description": s,
+                    "condition_expression": s,
+                    "expires_in_hours": i,
+                    "all_conditions": b,
+                    "org": s,
+                    "folder": s,
+                    "folders": s_arr,
+                    "project": s,
+                    "projects": s_arr,
+                    "env_mode": s,
+                    "recursive": b,
+                    "accessible": b,
+                    "target_mode": {"type": "string", "description": "direct | expand-projects"},
+                }),
+                json!(["action"]),
+            ),
+            mutating: true,
+        },
+        ToolDef {
+            name: "plan_role_permission_update".into(),
+            description: "Compute a dry-run custom IAM role MutationPlan (create | update | delete | undelete) including permission diffs and validation warnings. Never applies writes and does not stage.".into(),
+            parameters: obj(
+                json!({
+                    "action": {"type": "string", "description": "create | update | delete | undelete"},
+                    "parent": s,
+                    "role_id": s,
+                    "title": s,
+                    "description": s,
+                    "stage": s,
+                    "permissions": s_arr,
+                    "role_names": s_arr,
+                    "role_name": s,
+                    "add_permissions": s_arr,
+                    "remove_permissions": s_arr,
+                    "set_permissions": s_arr,
+                    "validate_testable_on": s,
+                }),
+                json!(["action"]),
             ),
             mutating: true,
         },

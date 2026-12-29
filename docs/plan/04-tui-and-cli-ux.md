@@ -1,6 +1,6 @@
 # 04 — `k9s`-Style TUI & Scriptable CLI UX Specification
 
-> **Status:** M1 shipped the CAI explorer shell; M2 shipped live `:sql`/`:redis`/`:alloydb` views, `w`/`u`/`r`/`D` action modals with dry-run diff confirmation (typed `apply` for multi-project pro mutations), and the live LRO ops drawer. M3 shipped the live `:run` view (key 2), `s` scaling diff modal, `n` NAT capacity audit modal, and `kctl gcp run` CLI (scale/ingress/egress/labels/nat-audit). Labels editing in the TUI is CLI-driven (`set-labels`); a dedicated `l` modal remains optional polish.
+> **Status:** M1 shipped the CAI explorer shell; M2 shipped live `:sql`/`:redis`/`:alloydb` views, `w`/`u`/`r`/`D` action modals with dry-run diff confirmation (typed `apply` for multi-project pro mutations), and the live LRO ops drawer. M3 shipped the live `:run` view (key 2), `s` scaling diff modal, `n` NAT capacity audit modal, and `kctl gcp run` CLI (scale/ingress/egress/labels/nat-audit). M5 ships the `:iam` view (key 6), IAM dossier/role explorer, bulk IAM mutation modals, and `kctl gcp iam` CLI (list/who-has/grant/revoke/sync-roles/roles/sa). Labels editing in the TUI is CLI-driven (`set-labels`); a dedicated `l` modal remains optional polish.
 
 ## 1. Entrypoint Dispatch Rules (`kctl-cli`)
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | `kctl` (or `kctl --org ...`, `kctl --folder ...`, `kctl -p ...`) | **Yes** | Launches the `k9s`-style TUI Explorer initialized at the given scope (or profile default `org_id` / active `gcloud` project) |
 | `kctl` (no subcommand) | **No** (CI / pipe) | Prints top-level CLI `--help` and exits cleanly (never enters raw terminal mode on non-TTY) |
-| `kctl tui [scope flags] [--view run\|sql\|redis\|alloydb\|cai]` | **Yes** | Explicitly launches TUI at the requested view and scope |
+| `kctl tui [scope flags] [--view run\|sql\|redis\|alloydb\|iam\|cai]` | **Yes** | Explicitly launches TUI at the requested view and scope |
 | `kctl tui ...` | **No** | Exits with code `2` and clear message: `kctl tui requires an interactive TTY` |
 | `kctl gcp <domain> <action> ...` / `kctl config ...` / `kctl update` | **Either** | Runs deterministic CLI subcommand (tables/progress on TTY; clean text or `--json` on pipes; mutations default to dry-run without `--apply`/`--yes`) |
 
@@ -44,7 +44,7 @@
 
 | Key | Action |
 |---|---|
-| `:` | Open command palette (`:run`, `:sql`, `:redis`, `:alloydb`, `:cai [assetType]`, `:scope <auto\|org\|folder\|proj>`, `:scopes`, `:profile <name>`, `:ops`, `:q`) |
+| `:` | Open command palette (`:run`, `:sql`, `:redis`, `:alloydb`, `:iam`, `:cai [assetType]`, `:scope <auto\|org\|folder\|proj>`, `:scopes`, `:profile <name>`, `:ops`, `:q`) |
 | `P` | Open interactive **Accessible Scope Picker** modal (CRM v3 `:search`; filter, multi-select folders/projects with `Space`, `Enter` to apply — no org access required) |
 | `/` | Live incremental filter across project, folder ancestry, location, name, version, status, or `label:k=v` (`Esc` clears, `Enter` locks filter) |
 | `t` | Toggle/focus left **Scope Tree** (`Org -> Folder -> Subfolder -> Project`); `Enter` on any node rescopes the active resource table live! |
@@ -52,7 +52,7 @@
 | `+` / `_` / `F` | Cycle screen zoom **normal → half → full** (lazygit/sofka-style discrete modes, not drag resize): full gives the focused pane the whole content area and hides status/hints chrome; `F` toggles full, or whole-terminal diff while a diff modal is open |
 | `Alt+←/→/↑/↓` / **mouse drag** | Resize panes and columns: drag the tree\|table or table\|bottom pane border, or any table column separator (visible │ grab handles between columns), with the left mouse button (`:layout reset-cols` resets column widths), or nudge panes with Alt-arrows (clamped 15–60% / 15–70%, session-only). Startup defaults live in `[defaults.ui]`: `tree_percent`, `bottom_percent`, `min_width` (auto-hide tree below this terminal width, preference preserved), `detail_wrap` |
 | `w` (inspector/drawer open) | Toggle document line wrap for the session (wrap-aware display-row scrolling); otherwise the maintenance-window form |
-| `1`..`5` | Quick-switch views: `1` CAI All, `2` Cloud Run, `3` Cloud SQL, `4` Memorystore Redis, `5` AlloyDB |
+| `1`..`6` | Quick-switch views: `1` CAI All, `2` Cloud Run, `3` Cloud SQL, `4` Memorystore Redis, `5` AlloyDB, `6` IAM |
 | `m` | Cycle environment mode filter (`ALL` -> `alpha` -> `beta` -> `pro` -> `ALL`, powered by profile `project_mode_map`) |
 | `Space` / `Ctrl-a` | Toggle selection on focused row / select all rows matching current `/` filter (for cross-folder bulk updates!) |
 | `Enter` / `y` | Inspect full resource details / raw GCP JSON in scrollable inspector (`y` copies resource ID or JSON) |
@@ -71,9 +71,17 @@
 | **Cloud Run** | `s` | **Scale Instances** (`minInstanceCount` / `maxInstanceCount`) across selected Services |
 | **Cloud Run** | `n` | **NAT Port Capacity Summary Modal** for current folder/org scope (`64` vs `256` ports/instance) |
 | **Cloud Run / SQL / Redis** | `l` | **Edit Labels** (add/update/remove `key=value` labels across selected resources) |
+| **IAM** | `g` / `x` / `s` | **Bulk Grant** / **Bulk Revoke** / **Sync Roles** modals across selected scope targets (optional condition/expiry; dry-run diff + etag-conflict handling) |
+| **IAM** | `c` / `e` / `d` | **Custom Role Create** / **Edit Permissions** / **Delete/Undelete** modals with before/after permission diff |
+| **IAM** | `Enter` / `a` | **Principal Dossier** modal (direct vs inherited bindings, hierarchy tree, permissions, SA keys, risk findings) / **Analyze Principal** input |
+
+**IAM View (`:iam`, key `6`):**
+- **Three tabs:** **Bindings** (flattened policy rows with principal/role/scope/condition columns and filter pills for public/primitive/conditional/deleted), **Principals** (aggregated principal summaries + risk badges; `Enter` opens the Principal Access Dossier), and **Roles** (predefined/org/project custom roles; `Enter` shows detail and optional role diff).
+- **Scope Tree + Pill Bar:** the left Scope Hierarchy stays live for rescoping; a compact pill bar above the table shows active Org/Folder/Project targets, target expansion mode (`direct` vs `expand-projects`), and active risk/filter pills.
+- **Bulk Modals:** Grant, Revoke, Sync Roles, and custom-role Create/Update/Delete/Undelete open over selected rows/targets; all are dry-run by default and route through the shared diff confirmation modal (including typed `apply` for multi-project `pro` scopes).
 
 **Mandatory Two-Step Confirmation in TUI:**
-1. Pressing any action key (`w`, `u`, `r`, `s`, `l`) opens an input form -> immediately computes `adapter.plan_mutation()`.
+1. Pressing any action key (`w`, `u`, `r`, `s`, `l`, `g`, `x`, `c`, `e`, `d`) opens an input form -> immediately computes the adapter plan (`plan_mutation` / `plan_policy_mutations` / `plan_role_mutations`).
 2. Renders the **Dry-Run Diff Preview Modal** showing exact counts (`WillChange: 6`, `Unchanged: 2`, `Skipped: 0`) and a scrollable `PROJECT / RESOURCE | FIELD | BEFORE -> AFTER` table.
 3. Pressing `Enter` (or typing `apply` when mutating `pro`-mode resources across `>1` project!) dispatches `execute_plan()` to background workers and docks progress into the `o` Operations drawer.
 
@@ -92,7 +100,7 @@ Every TUI feature has a 1:1 non-interactive CLI counterpart sharing the same `Sc
 
 ```bash
 # Launch k9s-style TUI explorer (default on TTY)
-kctl [--org <id> | --folder <id,...> | -p <proj,...>] [--view cai|run|sql|redis|alloydb]
+kctl [--org <id> | --folder <id,...> | -p <proj,...>] [--view cai|run|sql|redis|alloydb|iam]
 kctl tui [--org <id> | --folder <id,...> | -p <proj,...>] [--view ...]
 
 # Universal multi-scope GCP resource exploration (CAI)
@@ -123,6 +131,15 @@ kctl gcp alloydb list        <SCOPE_FLAGS> [--cluster <name,...>] [--region <r>]
 kctl gcp alloydb set-window  <SCOPE_FLAGS> --day <MON..SUN|1..7> --hour <0..23> [--cluster <name,...>] [--apply] [--no-wait] [--json]
 kctl gcp alloydb apply-ma    <SCOPE_FLAGS> [--cluster <name,...>] [--region <r>] [--apply] [--no-wait] [--concurrency 4] [--json]
 kctl gcp alloydb deny-period <SCOPE_FLAGS> (--start <YYYY-MM-DD> --end <YYYY-MM-DD> [--time <HH:MM>] | --clear) [--apply] [--json]
+
+# IAM multi-scope governance, audits & safe mutations (dry-run default; --apply required for writes)
+kctl gcp iam list      <SCOPE_FLAGS> [--principal <member>] [--role <role>] [--permission <perm>] [--only-primitive] [--only-public] [--only-conditional] [--only-deleted] [--exclude-google-managed] [--target-mode direct|expand-projects] [--json]
+kctl gcp iam who-has   <SCOPE_FLAGS> --member <member> [--expand-permissions] [--include-keys] [--target-mode direct|expand-projects] [--json]
+kctl gcp iam grant     <SCOPE_FLAGS> --member <member,...> --role <role,...> [--condition-title <t> --condition-expression <expr> | --expires-in-hours <h>] [--target-mode direct|expand-projects] [--apply] [--json]
+kctl gcp iam revoke    <SCOPE_FLAGS> --member <member,...> --role <role,...> [--condition-title <t> | --all-conditions] [--target-mode direct|expand-projects] [--apply] [--json]
+kctl gcp iam sync-roles <SCOPE_FLAGS> --member <member> --roles <role,...> [--target-mode direct|expand-projects] [--apply] [--json]
+kctl gcp iam roles     <list|describe|create|update|delete|undelete> <SCOPE_FLAGS> [--parent predefined|organizations/<id>|projects/<id>] [--role-name <name>] [--compare-to <role>] [--role-id <id>] [--title <t>] [--description <d>] [--stage <stage>] [--permissions <perm,...>] [--add-permissions <perm,...>] [--remove-permissions <perm,...>] [--set-permissions <perm,...>] [--include-predefined] [--show-deleted] [--apply] [--json]
+kctl gcp iam sa        <SCOPE_FLAGS> [--include-keys] [--json]
 
 # Configuration, profiles, completions & atomic single-binary update
 kctl config init | show [--json] | set <key> <value> | use-profile <name>

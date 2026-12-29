@@ -29,7 +29,7 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 #[test]
 fn registry_classifies_read_and_mutating_tools() {
     let tools = gcp_tools();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 24);
 
     let mutating: Vec<&str> = tools
         .iter()
@@ -41,7 +41,9 @@ fn registry_classifies_read_and_mutating_tools() {
         vec![
             "scale_service",
             "plan_cloudrun_mutation",
-            "plan_maintenance_mutation"
+            "plan_maintenance_mutation",
+            "plan_iam_mutation",
+            "plan_role_permission_update"
         ]
     );
 
@@ -65,6 +67,8 @@ fn system_prompt_embeds_redacted_context_without_branding() {
     assert!(prompt.contains("demo-proj"));
     assert!(prompt.contains("cloudrun_service demo-proj/us-central1/checkout"));
     assert!(prompt.contains("[REDACTED]"));
+    assert!(prompt.contains("plan_iam_mutation"));
+    assert!(prompt.contains("IAM plan tools return dry-run plan JSON only"));
     assert!(!prompt.contains("ya29.a0AfBcD1234567890"));
 }
 
@@ -382,4 +386,197 @@ async fn missing_arg_unknown_tool_and_error_redaction() {
         ))
         .await;
     assert!(no_scale.output.contains("provide min and/or max"));
+}
+
+#[tokio::test]
+async fn iam_read_tools_and_dry_run_plan_tools_never_write() {
+    let _guard = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    unsafe {
+        std::env::set_var("KCTL_CAI_ENDPOINT", server.uri());
+        std::env::set_var("KCTL_CRM_V3_ENDPOINT", server.uri());
+        std::env::set_var("KCTL_IAM_ENDPOINT", server.uri());
+    }
+    Mock::given(method("POST"))
+        .and(path("/v3/projects/p1:getIamPolicy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "version": 3,
+            "etag": "e1",
+            "bindings": [
+                {"role": "roles/viewer", "members": ["user:a@example.com"]},
+                {"role": "roles/owner", "members": ["allUsers"]}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/serviceAccounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accounts": [{
+                "name": "projects/p1/serviceAccounts/sa@demo-alpha.iam.gserviceaccount.com",
+                "projectId": "p1",
+                "email": "sa@demo-alpha.iam.gserviceaccount.com",
+                "displayName": "worker",
+                "description": "batch worker"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1/projects/p1/serviceAccounts/sa@demo-alpha.iam.gserviceaccount.com/keys",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{
+                "name": "projects/p1/serviceAccounts/sa@demo-alpha.iam.gserviceaccount.com/keys/k1",
+                "keyType": "USER_MANAGED",
+                "keyAlgorithm": "KEY_ALG_RSA_2048",
+                "validAfterTime": "2020-01-01T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/roles"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "roles": [{
+                "name": "roles/viewer",
+                "title": "Viewer",
+                "includedPermissions": ["resourcemanager.projects.get"]
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/roles"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "roles": [{
+                "name": "projects/p1/roles/customRole",
+                "title": "Custom Role",
+                "includedPermissions": ["storage.objects.get"],
+                "stage": "GA"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/roles/viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "roles/viewer",
+            "title": "Viewer",
+            "includedPermissions": ["resourcemanager.projects.get"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/roles/editor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "roles/editor",
+            "title": "Editor",
+            "includedPermissions": ["resourcemanager.projects.get", "storage.objects.get"]
+        })))
+        .mount(&server)
+        .await;
+
+    let ctx = AgentContext::default().with_default_project("p1");
+    let exec = GcpTools::with_context(client().await, ctx);
+
+    let search = exec
+        .execute(&call("search_iam_policies", json!({"only_public": false})))
+        .await;
+    assert!(!search.blocked);
+    assert!(search.output.contains("roles/viewer"));
+    assert!(search.output.contains("allUsers"));
+    assert!(search.output.contains("\"public\":1"));
+
+    let dossier = exec
+        .execute(&call(
+            "analyze_iam_access",
+            json!({"member": "user:a@example.com"}),
+        ))
+        .await;
+    assert!(!dossier.blocked);
+    assert!(dossier.output.contains("user:a@example.com"));
+    assert!(dossier.output.contains("dossier"));
+
+    let sas = exec
+        .execute(&call(
+            "list_service_accounts",
+            json!({"include_keys": true}),
+        ))
+        .await;
+    assert!(!sas.blocked);
+    assert!(sas.output.contains("sa@demo-alpha.iam.gserviceaccount.com"));
+    assert!(sas.output.contains("\"stale_key\":true"));
+    assert!(sas.output.contains("\"stale_key_count\":1"));
+
+    let roles = exec
+        .execute(&call(
+            "list_iam_roles",
+            json!({"parents": ["predefined", "projects/p1"], "include_predefined": true}),
+        ))
+        .await;
+    assert!(!roles.blocked);
+    assert!(roles.output.contains("roles/viewer"));
+    assert!(roles.output.contains("projects/p1/roles/customRole"));
+
+    let described = exec
+        .execute(&call(
+            "describe_iam_role",
+            json!({"role_name": "roles/viewer", "compare_to": "roles/editor"}),
+        ))
+        .await;
+    assert!(!described.blocked);
+    assert!(described.output.contains("storage.objects.get"));
+    assert!(described.output.contains("added_permissions"));
+
+    let policy_plan = exec
+        .execute(&call(
+            "plan_iam_mutation",
+            json!({
+                "action": "grant",
+                "project": "p1",
+                "member": "user:b@example.com",
+                "roles": ["roles/viewer"],
+                "expires_in_hours": 24,
+                "target_mode": "direct"
+            }),
+        ))
+        .await;
+    assert!(policy_plan.blocked);
+    assert!(policy_plan.output.contains("\"dry_run\":true"));
+    assert!(policy_plan.output.contains("\"applied\":false"));
+    assert!(policy_plan.output.contains("\"staged\":false"));
+    assert!(policy_plan.output.contains("request.time < timestamp"));
+
+    let role_plan = exec
+        .execute(&call(
+            "plan_role_permission_update",
+            json!({
+                "action": "create",
+                "parent": "projects/p1",
+                "role_id": "customRole2",
+                "title": "Custom Role 2",
+                "permissions": ["storage.objects.get"]
+            }),
+        ))
+        .await;
+    assert!(role_plan.blocked);
+    assert!(role_plan.output.contains("\"dry_run\":true"));
+    assert!(role_plan.output.contains("\"applied\":false"));
+    assert!(role_plan.output.contains("projects/p1/roles/customRole2"));
+
+    // IAM plan tools never stage proposals and never issue REST writes.
+    assert!(exec.take_proposals().is_empty());
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.url.path().contains(":setIamPolicy"))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| { r.method.as_str() != "POST" || r.url.path().ends_with(":getIamPolicy") })
+    );
 }

@@ -48,14 +48,22 @@
 - [x] Static-binary TLS: reqwest switched to `rustls-no-provider` + the **ring** crypto provider (`kctl_gcp::ensure_crypto_provider()`), eliminating aws-lc-rs/cmake so musl cross-builds are clean; `plain_https_client()` reuses bundled roots for the update engine.
 - **Acceptance Gate (measured):** 10 update-engine tests (7 unit: platform asset / SHA256SUMS parse / version compare / tar extract / atomic-replace+perms / sha256 known vector / cache TTL; 3 wiremock: GitHub manifest+sha attach, Generic version.json, download->verify->extract->replace flow) + 2 CLI e2e (`update --check`, non-TTY `--yes` guard with a no-download pin); workspace **140 tests** green, `clippy -D warnings` clean.
 
+### Milestone 5 — IAM Governance, Access Audit & Safe Mutations — DONE
+- [x] Foundation `kctl-gcp::iam` + CAI IAM search: policy binding/condition/role/service-account-key models, CRM v3 `getIamPolicy`/`setIamPolicy` with etag-conflict retry, IAM roles list/get/CRUD, service-account + key listing, and `searchAllIamPolicies` / policy analysis streaming.
+- [x] `IamAdapter` (`kctl-resources::iam`): CAI fast-path discovery + CRM v3 fallback (non-fatal 403/404 warnings), flattened `IamBindingRecord` filters, Principal Access Graph/dossier with permission expansion and SA-key inventory, custom-role listing/diff, `Direct`/`ExpandProjects` target resolution, and typed dry-run `IamMutationPlan`/`IamRoleMutationPlan` planning + explicit apply.
+- [x] Deterministic IAM risk rules (`explain_iam_bindings`, `explain_principal_dossier`): public access, primitive Owner/Editor on prod/broad scopes, org-wide admin, deleted principals, broad unconditional admin, stale user-managed SA keys (>90d), and expired/near-expiry conditions.
+- [x] AI agent (`kctl-ai`): 7 read-only/dry-run IAM tools (`search_iam_policies`, `analyze_iam_access`, `list_service_accounts`, `list_iam_roles`, `describe_iam_role`, `plan_iam_mutation`, `plan_role_permission_update`); plan tools return dry-run JSON only and never apply or stage writes.
+- [x] CLI/TUI surface: `:iam` view (key 6, Bindings/Principals/Roles tabs, dossier, scope tree + pill bar, bulk modals, diff confirm) and `kctl gcp iam list|who-has|grant|revoke|sync-roles|roles|sa --target-mode` (dry-run default, `--apply` required for writes, `--json`).
+- **Acceptance Gate:** wiremock IAM engine gates (CAI + CRM fallback, policy/role planning and apply, etag retry, SA keys), deterministic explain-rule tests, and AI tool tests asserting zero write requests from IAM plan tools; workspace `fmt --check`, `clippy -D warnings`, and `cargo test --workspace` green.
+
 ---
 
 ## 2. Phase 2+ Expansion Roadmap (Post-Phase 1)
 
 Once Phase 1 multi-scope resource exploration & updates ship and stabilize in daily operations:
 
-1. **Phase 2 — Multi-Scope Governance, IAM, Cost & Operational Audits:**
-   - `iam` (`grant`, `revoke`, `sync-roles` with etag-locked retry), `orgpolicy` (`check` drift + `set` across org/folders/projects), `cost` (`waste` & `budgets`), `audit` (`expiry` for certs/SA keys), `net` (`cert` & batched `sync-lb-dns`), `monitoring` (`setup-alerts` / `verify-alerts`), and `project` (`setup` / `cleanup`).
+1. **Phase 2 — Multi-Scope Governance, Cost & Operational Audits (IAM shipped in Milestone 5):**
+   - `orgpolicy` (`check` drift + `set` across org/folders/projects), `cost` (`waste` & `budgets`), `audit` (`expiry` for certs/SA keys), `net` (`cert` & batched `sync-lb-dns`), `monitoring` (`setup-alerts` / `verify-alerts`), and `project` (`setup` / `cleanup`).
 2. **Phase 3 — Streaming CAI Inventory ETL & Capacity (`crates/kctl-etl`):**
    - Constant-memory streaming **NDJSON + CSV** exporter (`serde_json` + `csv` + streaming/resumable GCS upload) and BigQuery view deployer (**Parquet permanently excluded**).
 3. **Phase 4 — 374-Rule Security Hardening Engine (`crates/kctl-harden`):**

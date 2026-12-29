@@ -9,7 +9,7 @@
 1. **Zero Organization Branding**: System prompts, tool schemas, error messages, and fixtures contain zero organization names, domains, or project prefixes. Runtime context (`scope_label`, resolved `ScopeTree`, `project_mode_map`, active view, and focused resource) is injected dynamically from the user's local session.
 2. **Safe by Default (Dry-Run Proposal Staging)**:
    - Read tools execute live against GCP REST APIs under `GcpClient`'s bounded concurrency semaphore.
-   - Mutating tools (`scale_service`, `plan_cloudrun_mutation`, `plan_maintenance_mutation`) **never dispatch REST writes**. They compute a typed `MutationPlan` (`before -> after` field diff per target) and stage a `StagedProposal`.
+   - Mutating tools (`scale_service`, `plan_cloudrun_mutation`, `plan_maintenance_mutation`, `plan_iam_mutation`, `plan_role_permission_update`) **never dispatch REST writes**. Cloud Run and maintenance tools compute a typed `MutationPlan` (`before -> after` field diff per target) and stage a `StagedProposal`; IAM plan tools return dry-run plan JSON only (`dry_run: true`, `applied: false`, `staged: false`) and never stage or apply writes. All 5 mutating tools surface `ToolOutcome::blocked`.
    - In the TUI (`:agent`), staged proposals appear in a live banner; pressing `Ctrl-P` (or `/review`) hands the staged `MutationPlan` directly into `Modal::Diff`, enforcing standard confirmation rules (including typed `apply` confirmation for multi-project `pro` mutations and `--readonly` blocking).
    - In the CLI (`kctl gcp agent`), staged proposals are emitted in the dry-run summary (or `proposals[]` under `--json`).
 3. **TUI / Domain Separation & Async Purity**:
@@ -55,7 +55,7 @@ All keys are settable via `kctl config set defaults.ai.<key> <value>` (`backend=
 
 ---
 
-## 3. Parallel Agent Loop & 17-Tool Multi-Scope Suite
+## 3. Parallel Agent Loop & 24-Tool Multi-Scope Suite
 
 - **Concurrent Tool Execution**: When the model emits multiple tool calls in a single turn (e.g. querying alerts, logs, error groups, and Cloud Run services simultaneously), `run_agent` executes them concurrently via `futures::future::join_all` while preserving deterministic result ordering.
 - **Self-Repair & Loop Breaker**: Malformed JSON tool arguments return structured `ToolError` feedback to the model instead of aborting the run; repeated identical `(tool_name, canonical_args)` calls append a loop-breaker hint nudging synthesis.
@@ -64,7 +64,9 @@ All keys are settable via `kctl config set defaults.ai.<key> <value>` (`backend=
   - *Cloud Run*: `list_cloudrun`, `inspect_cloudrun`, `cloudrun_nat_audit`
   - *Stateful Maintenance & Storage*: `list_maintenance` (`sql | redis | alloydb`), `list_storage`
   - *Observability & Triage*: `list_alerts`, `query_logs`, `query_metrics`, `list_error_groups`, `list_traces`, `get_trace`, `investigate_service` (correlates alerts + error groups + traces + Pulse golden signals + deterministic `explain` findings)
+  - *IAM Governance & Audits (read-only)*: `search_iam_policies` (multi-scope binding search with principal/role/permission and risk filters + summary counts), `analyze_iam_access` (principal access dossier: direct/inherited bindings, hierarchy, effective permissions, SA keys, deterministic risk findings), `list_service_accounts` (scope SA inventory with stale-key flags), `list_iam_roles` (predefined/org/project custom roles), `describe_iam_role` (role detail + optional `compare_to` permission diff)
   - *Dry-Run Proposal Staging*: `scale_service`, `plan_cloudrun_mutation`, `plan_maintenance_mutation`
+  - *IAM Dry-Run Planning (never applies or stages)*: `plan_iam_mutation` (`grant` / `revoke` / `sync_roles`, optional time-bound condition / `expires_in_hours`, target expansion mode) and `plan_role_permission_update` (`create` / `update` / `delete` / `undelete` custom roles), both returning typed before/after plan JSON with `dry_run: true`, `applied: false`, `staged: false` and zero REST writes
 
 ---
 

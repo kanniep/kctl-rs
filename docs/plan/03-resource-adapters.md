@@ -153,3 +153,30 @@ Shares the exact maintenance engine, TUI table views, and AIP-151 LRO poller wit
   - **`set-window`:** `PATCH .../clusters/{cluster}?updateMask=maintenanceUpdatePolicy` (`maintenanceWindows`)
   - **`deny-period`:** `PATCH .../clusters/{cluster}?updateMask=maintenanceUpdatePolicy.denyMaintenancePeriods` (set `startDate`/`endDate`/`time` or `--clear`)
   - **`apply`:** `PATCH .../clusters/{cluster}?updateMask=maintenanceVersionSelectionPolicy` (`MAINTENANCE_VERSION_SELECTION_POLICY_LATEST`), followed by post-LRO instance version re-read to verify upgraded `maintenanceVersionName`.
+
+## 7. Domain 6: IAM Governance, Access Audit & Safe Mutations (`:iam` / `kctl gcp iam`)
+
+Multi-scope IAM exploration, principal access analysis, custom-role management, and policy/role mutation planning across `Organization | Folder | Project` scopes:
+
+- **Discovery (`IamAdapter::discover_bindings`):**
+  - **CAI fast path** for org/folder scopes via `searchAllIamPolicies` (server-side `policy:` / `permission:` query pushdown, streaming pages, cross-scope dedup, non-fatal 403/404 denied-root warnings).
+  - **CRM v3 fallback** (`projects.getIamPolicy` / `folders.getIamPolicy` / `organizations.getIamPolicy`) for explicit projects, `--accessible` scopes, and CAI-denied or partial roots; one denied scope never aborts sibling discovery.
+  - Filters: `principal`, `role`, `permission`, `only_primitive`, `only_public`, `only_conditional`, `only_deleted`, `exclude_google_managed`. Flattened `IamBindingRecord` rows retain scope, resource name, ancestry (org/folders/project), condition, origin (direct vs inherited), principal kind, and risk flags.
+  - Endpoint overrides for tests/emulators: `KCTL_CAI_ENDPOINT`, `KCTL_CRM_V3_ENDPOINT`, `KCTL_IAM_ENDPOINT`.
+- **Principal Access Graph (`build_principal_dossier` / `build_principal_summaries`):**
+  - Aggregates direct and inherited bindings per principal across the resolved scope hierarchy (org -> folder -> project tree), grouped by `PrincipalKind` (`user`, `serviceAccount`, `group`, `allUsers`, `allAuthenticatedUsers`, deleted identities).
+  - Optional permission expansion (roles -> included permissions) and service-account key inventory (`user_managed_keys`, oldest key ages, stale-key flags at >90 days); returns a typed `PrincipalAccessDossier` with deterministic `Finding`s.
+- **Custom Roles:** `list_roles` over `predefined`, `organizations/<id>`, and `projects/<id>` parents (optional predefined/deleted inclusion), role detail, and deterministic `compute_role_diff` (added/removed/common permissions) for version-to-version or role-to-role comparison.
+- **Target Expansion Modes:** `TargetExpansionMode::Direct` operates on explicit org/folder/project targets; `TargetExpansionMode::ExpandProjects` recursively resolves org/folders to leaf projects via `ScopeResolver`. `resolve_iam_targets` dedups and stably sorts targets and emits typed `DiscoveryEvent` warnings for inaccessible branches.
+- **Mutation Planning & Apply:**
+  - Policy mutations (`IamPolicyMutation`): `Grant` (members, roles, optional `IamCondition` / time-bound expiry via `temporary_for_hours` / `temporary_until`), `Revoke` (condition-title targeting or all conditions), and `SyncRoles` (desired role set for one member).
+  - Role mutations (`IamRoleMutation`): `CreateRole`, `UpdateRolePermissions` (add/remove/set permissions plus metadata), `DeleteRole`, and `UndeleteRole`.
+  - `plan_policy_mutations` / `plan_role_mutations` compute typed before/after `PlannedChange` diffs, warnings, and skipped/unchanged dispositions without writing. Apply is explicit (`apply_policy_mutations` / `apply_role_mutations`), uses etag-safe CRM read-modify-write with conflict re-fetch/retry, bounded concurrency, and non-fatal per-target warnings.
+- **Risk Rules (`explain_iam_bindings` / `explain_principal_dossier`):**
+  - `IAM_PUBLIC_ACCESS` (Critical): `allUsers` / `allAuthenticatedUsers` bindings.
+  - `IAM_PRIMITIVE_ROLE` (High): primitive `roles/owner` / `roles/editor` on production-like or broad scopes.
+  - `IAM_ORG_WIDE_ADMIN` (High): admin roles granted at organization scope.
+  - `IAM_DELETED_PRINCIPAL` (Medium): bindings referencing deleted/orphaned identities.
+  - `IAM_BROAD_ADMIN_GRANT` (Medium): unconditional admin grants outside org scope.
+  - `IAM_STALE_SA_KEY` (Medium): user-managed service-account keys older than 90 days.
+  - `IAM_EXPIRED_CONDITION` (Info): expired or near-expiry (<=7 days) conditional grants.
