@@ -38,11 +38,22 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum GcpCliCommand {
+    #[command(flatten)]
+    Core(GcpCommand),
+    /// Secret Manager secrets, versions, hygiene audit, and dry-run mutations.
+    Secrets {
+        #[command(subcommand)]
+        cmd: commands::secrets::SecretsCommand,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
-    /// GCP operations (resources, run, sql, redis, alloydb, ...).
+    /// GCP operations (resources, run, sql, redis, alloydb, iam, secrets, ...).
     Gcp {
         #[command(subcommand)]
-        cmd: GcpCommand,
+        cmd: GcpCliCommand,
     },
     /// AWS operations (resources, ec2, rds).
     #[cfg(feature = "aws")]
@@ -261,90 +272,98 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             .await
         }
         Some(Command::Gcp { cmd }) => match cmd {
-            GcpCommand::Resources { cmd } => match cmd {
-                ResourcesCommand::Tree(args) => {
-                    commands::resources::run_tree(&args, cli.quota_project.as_deref()).await?;
+            GcpCliCommand::Secrets { cmd } => {
+                commands::secrets::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCliCommand::Core(cmd) => match cmd {
+                GcpCommand::Resources { cmd } => match cmd {
+                    ResourcesCommand::Tree(args) => {
+                        commands::resources::run_tree(&args, cli.quota_project.as_deref()).await?;
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    ResourcesCommand::Search(args) => {
+                        commands::resources::run_search(&args, cli.quota_project.as_deref())
+                            .await?;
+                        Ok(ExitCode::SUCCESS)
+                    }
+                },
+                GcpCommand::Sql { cmd } => {
+                    commands::ma::run(
+                        kctl_resources::ServiceKind::Sql,
+                        cmd,
+                        cli.quota_project.as_deref(),
+                        cli.readonly,
+                    )
+                    .await?;
                     Ok(ExitCode::SUCCESS)
                 }
-                ResourcesCommand::Search(args) => {
-                    commands::resources::run_search(&args, cli.quota_project.as_deref()).await?;
+                GcpCommand::Redis { cmd } => {
+                    commands::ma::run(
+                        kctl_resources::ServiceKind::Redis,
+                        cmd,
+                        cli.quota_project.as_deref(),
+                        cli.readonly,
+                    )
+                    .await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::AlloyDb { cmd } => {
+                    commands::ma::run(
+                        kctl_resources::ServiceKind::AlloyDb,
+                        cmd,
+                        cli.quota_project.as_deref(),
+                        cli.readonly,
+                    )
+                    .await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Iam { cmd } => {
+                    commands::iam::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Run { cmd } => {
+                    commands::run::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Metrics(args) => {
+                    commands::obs::run_metrics(args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Logs(args) => {
+                    commands::obs::run_logs(args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Investigate(args) => {
+                    commands::investigate::run_investigate(args, cli.quota_project.as_deref())
+                        .await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Errors(args) => {
+                    commands::investigate::run_errors(args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Alerts(args) => {
+                    commands::investigate::run_alerts(args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Traces(args) => {
+                    commands::investigate::run_traces(args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Trace(args) => {
+                    commands::investigate::run_trace(args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Explain(args) => {
+                    commands::explain::run_explain(args, cli.quota_project.as_deref()).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                GcpCommand::Agent(args) => {
+                    commands::agent::run_agent_cmd(args, cli.quota_project.as_deref()).await?;
                     Ok(ExitCode::SUCCESS)
                 }
             },
-            GcpCommand::Sql { cmd } => {
-                commands::ma::run(
-                    kctl_resources::ServiceKind::Sql,
-                    cmd,
-                    cli.quota_project.as_deref(),
-                    cli.readonly,
-                )
-                .await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Redis { cmd } => {
-                commands::ma::run(
-                    kctl_resources::ServiceKind::Redis,
-                    cmd,
-                    cli.quota_project.as_deref(),
-                    cli.readonly,
-                )
-                .await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::AlloyDb { cmd } => {
-                commands::ma::run(
-                    kctl_resources::ServiceKind::AlloyDb,
-                    cmd,
-                    cli.quota_project.as_deref(),
-                    cli.readonly,
-                )
-                .await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Iam { cmd } => {
-                commands::iam::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Run { cmd } => {
-                commands::run::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Metrics(args) => {
-                commands::obs::run_metrics(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Logs(args) => {
-                commands::obs::run_logs(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Investigate(args) => {
-                commands::investigate::run_investigate(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Errors(args) => {
-                commands::investigate::run_errors(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Alerts(args) => {
-                commands::investigate::run_alerts(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Traces(args) => {
-                commands::investigate::run_traces(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Trace(args) => {
-                commands::investigate::run_trace(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Explain(args) => {
-                commands::explain::run_explain(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
-            GcpCommand::Agent(args) => {
-                commands::agent::run_agent_cmd(args, cli.quota_project.as_deref()).await?;
-                Ok(ExitCode::SUCCESS)
-            }
         },
         #[cfg(feature = "aws")]
         Some(Command::Aws { cmd }) => {
