@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 const MEM_TTL: Duration = Duration::from_secs(55 * 60);
 const DISK_TTL: Duration = Duration::from_secs(50 * 60);
@@ -48,7 +48,7 @@ struct MemToken {
 /// Provides bearer tokens with caching and single-flight refresh.
 pub struct TokenProvider {
     static_token: Option<String>,
-    mem: Mutex<Option<MemToken>>,
+    mem: RwLock<Option<MemToken>>,
     refresh: Mutex<()>,
     tokens_dir: PathBuf,
     no_disk_cache: bool,
@@ -59,7 +59,7 @@ impl TokenProvider {
     pub fn new() -> Self {
         Self {
             static_token: None,
-            mem: Mutex::new(None),
+            mem: RwLock::new(None),
             refresh: Mutex::new(()),
             tokens_dir: kctl_core::paths::tokens_dir(),
             no_disk_cache: std::env::var("KCTL_NO_TOKEN_CACHE").as_deref() == Ok("1"),
@@ -70,7 +70,7 @@ impl TokenProvider {
     pub fn static_token(token: impl Into<String>) -> Self {
         Self {
             static_token: Some(token.into()),
-            mem: Mutex::new(None),
+            mem: RwLock::new(None),
             refresh: Mutex::new(()),
             tokens_dir: PathBuf::new(),
             no_disk_cache: true,
@@ -96,10 +96,30 @@ impl TokenProvider {
                 .to_string());
         }
 
-        // Single-flight: concurrent callers share one refresh.
+        self.token_with(force, fetch_fresh_token).await
+    }
+
+    /// Shared fast-path + single-flight cache resolution backed by `fetch`.
+    async fn token_with<F, Fut>(&self, force: bool, fetch: F) -> Result<String, AuthError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(String, Duration), AuthError>>,
+    {
+        // Fast path: warm in-memory hits share a read lock without serializing
+        // on the single-flight refresh mutex.
+        if !force {
+            let mem = self.mem.read().await;
+            if let Some(m) = mem.as_ref()
+                && m.fetched.elapsed() < m.ttl
+            {
+                return Ok(m.token.clone());
+            }
+        }
+
+        // Single-flight: concurrent callers on miss/expiry/force share one refresh.
         let _guard = self.refresh.lock().await;
         {
-            let mem = self.mem.lock().await;
+            let mem = self.mem.read().await;
             if let Some(m) = mem.as_ref() {
                 let age = m.fetched.elapsed();
                 if (!force && age < m.ttl) || (force && age < FORCE_REUSE_WINDOW) {
@@ -108,13 +128,17 @@ impl TokenProvider {
             }
         }
 
-        let key = principal_key().await;
+        let key = if self.no_disk_cache {
+            None
+        } else {
+            principal_key().await
+        };
         if !force
             && !self.no_disk_cache
             && let Some(key) = &key
             && let Some(token) = read_disk_cache(&self.tokens_dir, key).await
         {
-            *self.mem.lock().await = Some(MemToken {
+            *self.mem.write().await = Some(MemToken {
                 token: token.clone(),
                 fetched: tokio::time::Instant::now(),
                 ttl: MEM_TTL,
@@ -122,8 +146,8 @@ impl TokenProvider {
             return Ok(token);
         }
 
-        let (token, ttl) = fetch_fresh_token().await?;
-        *self.mem.lock().await = Some(MemToken {
+        let (token, ttl) = fetch().await?;
+        *self.mem.write().await = Some(MemToken {
             token: token.clone(),
             fetched: tokio::time::Instant::now(),
             ttl,
@@ -621,5 +645,139 @@ mod tests {
             .mount(&bad)
             .await;
         assert!(fetch_metadata_token(&bad.uri()).await.is_none());
+    }
+
+    fn memory_only_provider() -> TokenProvider {
+        TokenProvider {
+            static_token: None,
+            mem: RwLock::new(None),
+            refresh: Mutex::new(()),
+            tokens_dir: PathBuf::new(),
+            no_disk_cache: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_cache_hit_bypasses_refresh_mutex_under_concurrency() {
+        let provider = std::sync::Arc::new(memory_only_provider());
+        let first = provider
+            .token_with(false, || async { Ok(("warm-tok".to_string(), MEM_TTL)) })
+            .await
+            .unwrap();
+        assert_eq!(first, "warm-tok");
+
+        // Hold the refresh mutex exclusively to prove concurrent warm reads take
+        // the RwLock fast-path and never block on self.refresh.
+        let _held = provider.refresh.lock().await;
+        let futs = (0..16).map(|_| {
+            let p = provider.clone();
+            async move {
+                p.token_with(false, || async {
+                    Err(AuthError::GcloudFailed(
+                        "warm cache hit must not invoke fetch".into(),
+                    ))
+                })
+                .await
+            }
+        });
+        let results = tokio::time::timeout(Duration::from_secs(1), futures::future::join_all(futs))
+            .await
+            .expect("warm hits deadlocked on refresh mutex");
+        for res in results {
+            assert_eq!(res.unwrap(), "warm-tok");
+        }
+    }
+
+    #[tokio::test]
+    async fn single_flight_cold_miss_fetches_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let provider = Arc::new(memory_only_provider());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let futs = (0..16).map(|_| {
+            let p = provider.clone();
+            let f = fetches.clone();
+            async move {
+                p.token_with(false, || async move {
+                    let n = f.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::task::yield_now().await;
+                    Ok((format!("tok-{n}"), MEM_TTL))
+                })
+                .await
+            }
+        });
+        let results = futures::future::join_all(futs).await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        for res in results {
+            assert_eq!(res.unwrap(), "tok-1");
+        }
+    }
+
+    #[tokio::test]
+    async fn force_refresh_respects_reuse_window_and_ttl_expiry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let provider = Arc::new(memory_only_provider());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let do_fetch = |f: Arc<AtomicUsize>| async move {
+            let n = f.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::task::yield_now().await;
+            Ok((format!("tok-{n}"), MEM_TTL))
+        };
+
+        assert_eq!(
+            provider
+                .token_with(false, || do_fetch(fetches.clone()))
+                .await
+                .unwrap(),
+            "tok-1"
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Concurrent forced refreshes within FORCE_REUSE_WINDOW reuse tok-1.
+        let within_window = futures::future::join_all((0..8).map(|_| {
+            let p = provider.clone();
+            let f = fetches.clone();
+            async move { p.token_with(true, || do_fetch(f)).await }
+        }))
+        .await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        for r in within_window {
+            assert_eq!(r.unwrap(), "tok-1");
+        }
+
+        // Backdate cached token past FORCE_REUSE_WINDOW -> concurrent force=true triggers one fetch.
+        if let Some(m) = provider.mem.write().await.as_mut() {
+            m.fetched = tokio::time::Instant::now()
+                .checked_sub(FORCE_REUSE_WINDOW + Duration::from_secs(1))
+                .expect("instant backdate");
+        }
+        let forced = futures::future::join_all((0..8).map(|_| {
+            let p = provider.clone();
+            let f = fetches.clone();
+            async move { p.token_with(true, || do_fetch(f)).await }
+        }))
+        .await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        for r in forced {
+            assert_eq!(r.unwrap(), "tok-2");
+        }
+
+        // Expire cached token TTL -> concurrent force=false triggers one fetch.
+        if let Some(m) = provider.mem.write().await.as_mut() {
+            m.ttl = Duration::ZERO;
+        }
+        let expired = futures::future::join_all((0..8).map(|_| {
+            let p = provider.clone();
+            let f = fetches.clone();
+            async move { p.token_with(false, || do_fetch(f)).await }
+        }))
+        .await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        for r in expired {
+            assert_eq!(r.unwrap(), "tok-3");
+        }
     }
 }

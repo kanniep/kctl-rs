@@ -500,3 +500,167 @@ async fn nat_audit_cai_math_parity() {
         .unwrap();
     assert_eq!(all.total_instances, 13);
 }
+
+struct RegionalRecordingResponder {
+    arrivals: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    response: ResponseTemplate,
+}
+
+impl wiremock::Respond for RegionalRecordingResponder {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        self.arrivals
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
+        self.response.clone()
+    }
+}
+
+#[tokio::test]
+async fn regional_jobs_fallback_fans_out_concurrently_with_deterministic_order_and_warnings() {
+    let server = MockServer::start().await;
+    let regions = ["asia-southeast1", "europe-west1", "us-central1", "us-east1"];
+    let services: Vec<Value> = regions
+        .iter()
+        .map(|loc| {
+            json!({
+                "name": format!("projects/app-pro/locations/{loc}/services/svc-{loc}"),
+                "uri": format!("https://svc-{loc}.a.run.app"),
+                "ingress": "INGRESS_TRAFFIC_ALL",
+                "etag": "etag-1",
+                "template": {"scaling": {"minInstanceCount": 0, "maxInstanceCount": 1}}
+            })
+        })
+        .collect();
+
+    // CAI fails -> falls back to direct listing for app-pro.
+    Mock::given(method("GET"))
+        .and(path("/v1/organizations/1:searchAllResources"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": {"message": "denied", "status": "PERMISSION_DENIED"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/-/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"services": services})))
+        .mount(&server)
+        .await;
+
+    // Wildcard jobs endpoint returns 400 -> triggers regional fallback across all 4 regions.
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/-/jobs"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"message": "wildcard unsupported"}
+        })))
+        .mount(&server)
+        .await;
+
+    let arrivals: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    // Region 0 is slowest (160ms), regions 1..3 take 80ms; region 1 returns 403
+    // (non-fatal warning, not retried), region 2 returns 404 (silently ignored).
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/asia-southeast1/jobs"))
+        .respond_with(RegionalRecordingResponder {
+            arrivals: arrivals.clone(),
+            response: ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(160))
+                .set_body_json(json!({
+                    "jobs": [{"name": "projects/app-pro/locations/asia-southeast1/jobs/job-asia", "etag": "e1"}]
+                })),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/europe-west1/jobs"))
+        .respond_with(RegionalRecordingResponder {
+            arrivals: arrivals.clone(),
+            response: ResponseTemplate::new(403)
+                .set_delay(Duration::from_millis(80))
+                .set_body_json(json!({"error": {"message": "Permission denied", "status": "PERMISSION_DENIED"}})),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/us-central1/jobs"))
+        .respond_with(RegionalRecordingResponder {
+            arrivals: arrivals.clone(),
+            response: ResponseTemplate::new(404)
+                .set_delay(Duration::from_millis(80))
+                .set_body_json(json!({"error": {"message": "not found"}})),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/run/projects/app-pro/locations/us-east1/jobs"))
+        .respond_with(RegionalRecordingResponder {
+            arrivals: arrivals.clone(),
+            response: ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(80))
+                .set_body_json(json!({
+                    "jobs": [{"name": "projects/app-pro/locations/us-east1/jobs/job-east", "etag": "e2"}]
+                })),
+        })
+        .mount(&server)
+        .await;
+
+    let adapter = cloudrun::CloudRunAdapter {
+        endpoints: Some(endpoints(&server)),
+    };
+    let batch = adapter
+        .discover(
+            &client().await,
+            &scope_org(&["app-pro"]),
+            &RunFilter::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Concurrency assertion: sequential would require >= 160 + 80 + 80 = 320ms
+    // between first and last arrival.
+    let times = arrivals.lock().unwrap().clone();
+    assert_eq!(times.len(), 4);
+    let span = times
+        .iter()
+        .max()
+        .unwrap()
+        .saturating_duration_since(*times.iter().min().unwrap());
+    assert!(
+        span < Duration::from_millis(240),
+        "expected concurrent regional jobs fan-out, arrival span was {span:?}"
+    );
+
+    // Jobs appear in deterministic BTreeSet location order even though us-east1 finished first.
+    let job_names: Vec<&str> = batch
+        .items
+        .iter()
+        .filter(|r| r.kind == cloudrun::RunKind::Job)
+        .map(|r| r.name.as_str())
+        .collect();
+    assert_eq!(job_names, vec!["job-asia", "job-east"]);
+
+    // 403 in europe-west1 surfaces as non-fatal warning; 404 in us-central1 is ignored.
+    assert!(
+        batch
+            .warnings
+            .iter()
+            .any(|w| w.contains("run jobs/europe-west1")),
+        "expected europe-west1 warning, got {:?}",
+        batch.warnings
+    );
+    assert!(
+        !batch
+            .warnings
+            .iter()
+            .any(|w| w.contains("run jobs/us-central1")),
+        "404 region should be silently ignored, got {:?}",
+        batch.warnings
+    );
+}

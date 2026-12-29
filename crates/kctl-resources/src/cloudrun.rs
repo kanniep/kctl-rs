@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use futures::StreamExt;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -703,17 +704,36 @@ async fn list_project_resources(
             Err(e) => warnings.push(format!("{project} (run jobs): {}", e.message)),
         }
     }
-    if need_regional_jobs {
-        for loc in service_locations {
-            let url = format!("{}/projects/{}/locations/{loc}/jobs", ep.run, project);
-            match client.list_all(&url, "jobs", vec![], 500, false).await {
-                Ok(raws) => {
-                    for raw in &raws {
-                        items.push(parse_run_job(project, raw));
+    if need_regional_jobs && !service_locations.is_empty() {
+        const REGIONAL_JOBS_CONCURRENCY: usize = 8;
+        let mut regional: Vec<(usize, Vec<RunResource>, Option<String>)> =
+            futures::stream::iter(service_locations.into_iter().enumerate().map(
+                |(idx, loc)| async move {
+                    let url = format!("{}/projects/{}/locations/{loc}/jobs", ep.run, project);
+                    match client.list_all(&url, "jobs", vec![], 500, false).await {
+                        Ok(raws) => {
+                            let jobs = raws.iter().map(|raw| parse_run_job(project, raw)).collect();
+                            (idx, jobs, None)
+                        }
+                        Err(e) if e.is_api_disabled() || e.status == 400 || e.status == 404 => {
+                            (idx, Vec::new(), None)
+                        }
+                        Err(e) => (
+                            idx,
+                            Vec::new(),
+                            Some(format!("{project} (run jobs/{loc}): {}", e.message)),
+                        ),
                     }
-                }
-                Err(e) if e.is_api_disabled() || e.status == 400 || e.status == 404 => {}
-                Err(e) => warnings.push(format!("{project} (run jobs/{loc}): {}", e.message)),
+                },
+            ))
+            .buffer_unordered(REGIONAL_JOBS_CONCURRENCY)
+            .collect()
+            .await;
+        regional.sort_by_key(|(idx, _, _)| *idx);
+        for (_, jobs, warn) in regional {
+            items.extend(jobs);
+            if let Some(w) = warn {
+                warnings.push(w);
             }
         }
     }

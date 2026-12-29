@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use kctl_core::scope::ScopeTree;
+use kctl_core::scope::{ProjectIndex, ScopeTree};
 use kctl_gcp::cai::{CaiSearchOpts, cai_base, search_resources_stream_at};
 use kctl_gcp::{GcpApiError, GcpClient};
 
@@ -212,6 +212,19 @@ async fn emit(events: Option<&mpsc::Sender<DiscoveryEvent>>, ev: DiscoveryEvent)
     }
 }
 
+fn normalize_and_resolve(result: &Value, project_index: &ProjectIndex) -> CaiAsset {
+    let mut asset = CaiAdapter::normalize(result);
+    // CAI reports `project` as the numeric project number; map it
+    // back to the canonical project ID known to the scope in O(1).
+    let resolved = project_index.resolve(&asset.project);
+    if resolved != asset.project {
+        let resolved = resolved.to_string();
+        asset.full_name = rewrite_project_in_name(&asset.full_name, &asset.project, &resolved);
+        asset.project = resolved;
+    }
+    asset
+}
+
 impl ResourceAdapter for CaiAdapter {
     type Item = CaiAsset;
     type Filter = CaiFilter;
@@ -240,75 +253,145 @@ impl ResourceAdapter for CaiAdapter {
             query: filter.query.clone(),
             page_size: None,
         };
+        let project_index = scope.project_index();
         let mut items: Vec<CaiAsset> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut projects: HashSet<String> = HashSet::new();
         let mut warnings: Vec<String> = Vec::new();
         let limit = filter.limit.filter(|n| *n > 0);
 
-        'roots: for root in &scope.cai_roots {
-            let label = root.as_path();
-            let mut stream = Box::pin(search_resources_stream_at(client, &base, root, &opts));
-            while let Some(page) = stream.next().await {
-                match page {
-                    Err(e) => {
-                        // One denied/disabled root must not abort the others.
-                        let msg = format!("{label}: {e}");
-                        warnings.push(msg.clone());
-                        emit(
-                            events,
-                            DiscoveryEvent::Warning {
-                                scope: label.clone(),
-                                message: msg,
-                            },
-                        )
-                        .await;
-                        break;
-                    }
-                    Ok(results) => {
-                        let mut added = 0usize;
-                        for r in &results {
-                            let mut asset = Self::normalize(r);
-                            // CAI reports `project` as the numeric project number; map it
-                            // back to the canonical project ID known to the scope.
-                            let resolved = scope.project_id_for(&asset.project);
-                            if resolved != asset.project {
-                                asset.full_name = rewrite_project_in_name(
-                                    &asset.full_name,
-                                    &asset.project,
-                                    &resolved,
-                                );
-                                asset.project = resolved;
+        if let Some(n) = limit {
+            // Lazy sequential streaming when bounded by an explicit item limit:
+            // stops immediately at N without issuing requests for later roots/pages.
+            'roots: for root in &scope.cai_roots {
+                let label = root.as_path();
+                let mut stream = Box::pin(search_resources_stream_at(client, &base, root, &opts));
+                while let Some(page) = stream.next().await {
+                    match page {
+                        Err(e) => {
+                            let msg = format!("{label}: {e}");
+                            warnings.push(msg.clone());
+                            emit(
+                                events,
+                                DiscoveryEvent::Warning {
+                                    scope: label.clone(),
+                                    message: msg,
+                                },
+                            )
+                            .await;
+                            break;
+                        }
+                        Ok(results) => {
+                            let mut added = 0usize;
+                            for r in &results {
+                                let asset = normalize_and_resolve(r, &project_index);
+                                if !seen.insert(asset.full_name.clone()) {
+                                    continue;
+                                }
+                                if !Self::matches(&asset, filter) {
+                                    continue;
+                                }
+                                projects.insert(asset.project.clone());
+                                items.push(asset);
+                                added += 1;
+                                if items.len() >= n {
+                                    break;
+                                }
                             }
-                            if !seen.insert(asset.full_name.clone()) {
-                                continue;
-                            }
-                            if !Self::matches(&asset, filter) {
-                                continue;
-                            }
-                            projects.insert(asset.project.clone());
-                            items.push(asset);
-                            added += 1;
-                            if let Some(n) = limit
-                                && items.len() >= n
-                            {
-                                break;
+                            emit(
+                                events,
+                                DiscoveryEvent::Chunk {
+                                    project: label.clone(),
+                                    items: added,
+                                },
+                            )
+                            .await;
+                            if items.len() >= n {
+                                break 'roots;
                             }
                         }
-                        emit(
-                            events,
-                            DiscoveryEvent::Chunk {
-                                project: label.clone(),
-                                items: added,
-                            },
-                        )
-                        .await;
-                        if let Some(n) = limit
-                            && items.len() >= n
-                        {
-                            break 'roots;
-                        }
                     }
+                }
+            }
+        } else {
+            // Bounded concurrent fan-out across CAI roots; merge in root index
+            // order so items, dedup winners, and warnings remain deterministic.
+            let concurrency = crate::adapter::DISCOVERY_CONCURRENCY;
+            let root_futs: Vec<_> = scope
+                .cai_roots
+                .iter()
+                .enumerate()
+                .map(|(idx, root)| {
+                    let base = &base;
+                    let opts = &opts;
+                    let project_index = &project_index;
+                    async move {
+                        let label = root.as_path();
+                        let mut root_items = Vec::new();
+                        let mut root_seen = HashSet::new();
+                        let mut root_warning = None;
+                        let mut stream =
+                            Box::pin(search_resources_stream_at(client, base, root, opts));
+                        while let Some(page) = stream.next().await {
+                            match page {
+                                Err(e) => {
+                                    // One denied/disabled root must not abort the others.
+                                    let msg = format!("{label}: {e}");
+                                    root_warning = Some(msg.clone());
+                                    emit(
+                                        events,
+                                        DiscoveryEvent::Warning {
+                                            scope: label.clone(),
+                                            message: msg,
+                                        },
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                Ok(results) => {
+                                    let mut added = 0usize;
+                                    for r in &results {
+                                        let asset = normalize_and_resolve(r, project_index);
+                                        if !root_seen.insert(asset.full_name.clone()) {
+                                            continue;
+                                        }
+                                        if !Self::matches(&asset, filter) {
+                                            continue;
+                                        }
+                                        root_items.push(asset);
+                                        added += 1;
+                                    }
+                                    emit(
+                                        events,
+                                        DiscoveryEvent::Chunk {
+                                            project: label.clone(),
+                                            items: added,
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        (idx, root_items, root_warning)
+                    }
+                })
+                .collect();
+            let mut per_root: Vec<(usize, Vec<CaiAsset>, Option<String>)> =
+                futures::stream::iter(root_futs)
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+            per_root.sort_by_key(|(idx, _, _)| *idx);
+            for (_, root_items, root_warning) in per_root {
+                if let Some(msg) = root_warning {
+                    warnings.push(msg);
+                }
+                for asset in root_items {
+                    if !seen.insert(asset.full_name.clone()) {
+                        continue;
+                    }
+                    projects.insert(asset.project.clone());
+                    items.push(asset);
                 }
             }
         }

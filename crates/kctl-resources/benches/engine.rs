@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use kctl_core::scope::{ProjectNode, ScopeTree};
 use kctl_resources::CaiAdapter;
 use kctl_resources::cloudrun::{self, RunMutation};
 use kctl_resources::maintenance::{self, MaMutation, ServiceKind};
@@ -87,5 +88,63 @@ fn bench_nat(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_normalize, bench_plan_fleet, bench_nat);
+fn bench_project_lookup(c: &mut Criterion) {
+    let projects: Vec<ProjectNode> = (0..1000)
+        .map(|i| ProjectNode {
+            project_id: format!("svc-proj-{i:04}"),
+            project_number: format!("{}", 100_000_000_000u64 + i as u64),
+            display_name: format!("Service {i}"),
+            parent: None,
+            ancestry_path: vec![],
+            ancestry_ids: vec![],
+            labels: BTreeMap::new(),
+            inferred_mode: None,
+        })
+        .collect();
+    let tree = ScopeTree {
+        projects,
+        ..Default::default()
+    };
+    let index = tree.project_index();
+    let probes: Vec<String> = (0..1000)
+        .map(|i| format!("{}", 100_000_000_000u64 + i as u64))
+        .collect();
+
+    c.bench_function("scope/linear_project_id_for_1000x1000", |b| {
+        b.iter(|| {
+            let mut count = 0usize;
+            for p in std::hint::black_box(&probes) {
+                count += tree.project_id_for(p).len();
+            }
+            std::hint::black_box(count)
+        })
+    });
+    c.bench_function("scope/index_project_id_for_1000x1000", |b| {
+        b.iter(|| {
+            let mut count = 0usize;
+            for p in std::hint::black_box(&probes) {
+                count += index.project_id_for(p).len();
+            }
+            std::hint::black_box(count)
+        })
+    });
+    c.bench_function("scope/index_build_and_resolve_1000x1000", |b| {
+        b.iter(|| {
+            let idx = std::hint::black_box(&tree).project_index();
+            let mut count = 0usize;
+            for p in std::hint::black_box(&probes) {
+                count += idx.resolve(p).len();
+            }
+            std::hint::black_box(count)
+        })
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_normalize,
+    bench_plan_fleet,
+    bench_nat,
+    bench_project_lookup
+);
 criterion_main!(benches);

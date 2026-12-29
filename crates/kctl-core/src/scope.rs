@@ -4,7 +4,7 @@
 //! and the TUI. Resolution against live GCP APIs lives in kctl-gcp.
 //! File I/O (projects file) is async — never blocks the event loop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -91,7 +91,81 @@ pub struct ScopeTree {
     pub warnings: Vec<ScopeWarning>,
 }
 
+/// O(1) lookup index mapping project IDs and numeric project numbers to
+/// canonical project IDs.
+///
+/// Build once via [`ScopeTree::project_index`] before hot asset-mapping loops
+/// to avoid O(assets * projects) linear scans.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectIndex {
+    by_key: HashMap<String, String>,
+}
+
+impl ProjectIndex {
+    /// Build an O(1) lookup index from a slice of resolved projects.
+    ///
+    /// Preserves exact [`ScopeTree::project_id_for`] precedence:
+    /// 1. Exact `project_id` matches take precedence over `project_number`.
+    /// 2. Non-empty `project_number` matches map to the first matching project's ID.
+    pub fn from_projects(projects: &[ProjectNode]) -> Self {
+        let mut by_key = HashMap::with_capacity(projects.len().saturating_mul(2));
+        for p in projects {
+            by_key
+                .entry(p.project_id.clone())
+                .or_insert_with(|| p.project_id.clone());
+        }
+        for p in projects {
+            if !p.project_number.is_empty() {
+                by_key
+                    .entry(p.project_number.clone())
+                    .or_insert_with(|| p.project_id.clone());
+            }
+        }
+        Self { by_key }
+    }
+
+    /// Build an O(1) lookup index from a [`ScopeTree`].
+    pub fn from_tree(tree: &ScopeTree) -> Self {
+        Self::from_projects(&tree.projects)
+    }
+
+    /// Look up the canonical project ID for a project ID or numeric project number.
+    /// Returns `None` when `id_or_number` is not present in the index.
+    pub fn lookup(&self, id_or_number: &str) -> Option<&str> {
+        self.by_key.get(id_or_number).map(String::as_str)
+    }
+
+    /// Resolve a project ID or numeric project number to its canonical project ID
+    /// without allocating. Unknown values pass through unchanged.
+    pub fn resolve<'a>(&'a self, id_or_number: &'a str) -> &'a str {
+        self.lookup(id_or_number).unwrap_or(id_or_number)
+    }
+
+    /// Resolve a CAI-reported project number (or an existing project ID) to the
+    /// canonical project ID. Unknown values pass through unchanged.
+    ///
+    /// Matches [`ScopeTree::project_id_for`] semantics in O(1) time.
+    pub fn project_id_for(&self, id_or_number: &str) -> String {
+        self.resolve(id_or_number).to_string()
+    }
+
+    /// Number of indexed keys (project IDs + distinct non-empty project numbers).
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// True when the index contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+}
+
 impl ScopeTree {
+    /// Build an O(1) [`ProjectIndex`] for repeated project ID / number lookups.
+    pub fn project_index(&self) -> ProjectIndex {
+        ProjectIndex::from_tree(self)
+    }
+
     /// Resolve a CAI-reported project number (or an existing project ID) to the
     /// canonical project ID. Unknown values pass through unchanged.
     pub fn project_id_for(&self, id_or_number: &str) -> String {
@@ -451,6 +525,112 @@ mod tests {
         assert_eq!(tree.project_id_for("101654295629"), "app-pro");
         assert_eq!(tree.project_id_for("app-pro"), "app-pro");
         assert_eq!(tree.project_id_for("unknown"), "unknown");
+
+        let index = tree.project_index();
+        assert_eq!(index.project_id_for("101654295629"), "app-pro");
+        assert_eq!(index.project_id_for("app-pro"), "app-pro");
+        assert_eq!(index.project_id_for("unknown"), "unknown");
+        assert_eq!(index.lookup("101654295629"), Some("app-pro"));
+        assert_eq!(index.lookup("unknown"), None);
+    }
+
+    #[test]
+    fn project_index_matches_scope_tree_across_edge_cases_and_serde() {
+        let make_project = |id: &str, number: &str| ProjectNode {
+            project_id: id.into(),
+            project_number: number.into(),
+            display_name: id.into(),
+            parent: None,
+            ancestry_path: vec![],
+            ancestry_ids: vec![],
+            labels: BTreeMap::new(),
+            inferred_mode: None,
+        };
+
+        // Empty tree
+        let empty = ScopeTree::default();
+        let empty_idx = empty.project_index();
+        assert!(empty_idx.is_empty());
+        assert_eq!(empty_idx.len(), 0);
+        for probe in ["", "123", "app-pro", "projects/123"] {
+            assert_eq!(empty_idx.project_id_for(probe), empty.project_id_for(probe));
+            assert_eq!(empty_idx.lookup(probe), None);
+        }
+
+        // Edge cases: empty project_number, duplicate project_number, project_id colliding
+        // with another project's project_number, and prefixed strings.
+        let tree = ScopeTree {
+            projects: vec![
+                make_project("first-num-owner", "555"),
+                make_project("second-num-owner", "555"),
+                make_project("no-number-proj", ""),
+                make_project("num-holder", "999"),
+                make_project("999", "888"),
+            ],
+            ..Default::default()
+        };
+        let raw_json = serde_json::to_string(&tree).unwrap();
+        let deserialized: ScopeTree = serde_json::from_str(&raw_json).unwrap();
+        let idx = deserialized.project_index();
+        assert!(!idx.is_empty());
+
+        let probes = [
+            "555",
+            "first-num-owner",
+            "second-num-owner",
+            "no-number-proj",
+            "",
+            "999",
+            "888",
+            "num-holder",
+            "projects/555",
+            "projects/999",
+            "unknown-project",
+        ];
+        for probe in probes {
+            assert_eq!(
+                idx.project_id_for(probe),
+                deserialized.project_id_for(probe),
+                "mismatch for probe {probe:?}"
+            );
+            assert_eq!(idx.resolve(probe), deserialized.project_id_for(probe));
+        }
+        // Precedence sanity checks:
+        assert_eq!(idx.resolve("555"), "first-num-owner");
+        assert_eq!(idx.resolve("999"), "999");
+        assert_eq!(idx.resolve("888"), "999");
+        assert_eq!(idx.resolve(""), "");
+        assert_eq!(idx.resolve("projects/555"), "projects/555");
+    }
+
+    #[test]
+    fn project_index_matches_scope_tree_on_large_fleet() {
+        let projects: Vec<ProjectNode> = (0..1000)
+            .map(|i| ProjectNode {
+                project_id: format!("svc-proj-{i:04}"),
+                project_number: format!("{}", 100_000_000_000u64 + i as u64),
+                display_name: format!("Service {i}"),
+                parent: None,
+                ancestry_path: vec![],
+                ancestry_ids: vec![],
+                labels: BTreeMap::new(),
+                inferred_mode: None,
+            })
+            .collect();
+        let tree = ScopeTree {
+            projects,
+            ..Default::default()
+        };
+        let idx = tree.project_index();
+        assert_eq!(idx.len(), 2000);
+        for i in [0usize, 1, 499, 999] {
+            let num = format!("{}", 100_000_000_000u64 + i as u64);
+            let id = format!("svc-proj-{i:04}");
+            assert_eq!(idx.project_id_for(&num), tree.project_id_for(&num));
+            assert_eq!(idx.project_id_for(&id), tree.project_id_for(&id));
+            assert_eq!(idx.resolve(&num), id);
+        }
+        assert_eq!(idx.project_id_for("999999999999"), "999999999999");
     }
 
     #[test]
