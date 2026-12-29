@@ -14,6 +14,7 @@ use crate::app::{
 };
 
 mod cloud_table;
+pub use cloud_table::render_cloud_view;
 mod investigate;
 mod monitor;
 use investigate::render_investigate;
@@ -314,9 +315,26 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(Line::from(fitted)), area);
 }
 
-/// Split raw text into lines for wrap counting.
-fn p_lines(text: &str) -> Vec<Line<'static>> {
-    text.lines().map(|l| Line::raw(l.to_string())).collect()
+/// Zero-allocation ASCII case-insensitive substring check.
+/// Matches `haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())`.
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Borrow the first `max_chars` Unicode scalar values without allocating.
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
 }
 
 /// Approximate display rows under `Wrap { trim: false }` (greedy word wrap,
@@ -414,12 +432,17 @@ fn render_inspector(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let Some(value) = &app.inspector else { return };
-    let text = serde_json::to_string_pretty(value).unwrap_or_default();
+    if app.inspector_cache.is_none() {
+        app.inspector_cache = Some(crate::app::InspectorCache::from_value(value));
+    }
+    let cache = app
+        .inspector_cache
+        .as_ref()
+        .expect("inspector_cache populated above");
     if app.detail_wrap {
         // Wrapped document: vertical scroll by display rows, clamped to content.
-        let doc_lines: Vec<Line> = p_lines(&text);
-        let total = wrapped_line_count(&doc_lines, inner.width.max(1));
-        let mut p = Paragraph::new(text).wrap(Wrap { trim: false });
+        let total = wrapped_line_count(&cache.lines, inner.width.max(1));
+        let mut p = Paragraph::new(cache.text.as_str()).wrap(Wrap { trim: false });
         let max_scroll = total.saturating_sub(inner.height);
         app.inspector_vscroll = app.inspector_vscroll.min(max_scroll);
         p = p.scroll((app.inspector_vscroll, 0));
@@ -427,9 +450,12 @@ fn render_inspector(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let width = inner.width.max(1);
-    let height = text.lines().count().max(1) as u16;
+    let height = cache.lines.len().max(1) as u16;
     let mut sv = ScrollView::new(Size::new(width, height));
-    sv.render_widget(Paragraph::new(text), Rect::new(0, 0, width, height));
+    sv.render_widget(
+        Paragraph::new(cache.text.as_str()),
+        Rect::new(0, 0, width, height),
+    );
     f.render_stateful_widget(&sv, inner, &mut app.inspector_scroll);
 }
 
@@ -627,5 +653,67 @@ mod tests {
         let out = fit_spans(spans, 30);
         let total: usize = out.iter().map(|s| s.content.chars().count()).sum();
         assert!(total <= 30);
+    }
+
+    #[test]
+    fn contains_ascii_ignore_case_matches_lowercase_contains() {
+        let cases = [
+            ("Hello World", "world", true),
+            ("Hello World", "HELLO", true),
+            ("Hello World", "", true),
+            ("short", "longer-needle", false),
+            ("[ERROR] failed to connect", "error", true),
+            ("[WARN] all good", "error", false),
+            ("café ERROR café", "error", true),
+            ("café ÉRREUR", "érreur", false), // ASCII-only folding matches to_ascii_lowercase
+        ];
+        for (h, n, expected) in cases {
+            assert_eq!(contains_ascii_ignore_case(h, n), expected, "{h:?} vs {n:?}");
+            assert_eq!(
+                contains_ascii_ignore_case(h, n),
+                h.to_ascii_lowercase().contains(&n.to_ascii_lowercase())
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_chars_handles_ascii_and_multibyte() {
+        assert_eq!(truncate_chars("abcdef", 3), "abc");
+        assert_eq!(truncate_chars("abc", 10), "abc");
+        assert_eq!(truncate_chars("αβγδε", 3), "αβγ");
+        assert_eq!(truncate_chars("", 5), "");
+    }
+
+    #[test]
+    fn render_inspector_uses_and_lazily_populates_cache() {
+        let mut app = App::new(
+            "demo".into(),
+            "quota".into(),
+            std::collections::BTreeMap::new(),
+            ViewKind::Cai,
+        );
+        app.inspector = Some(serde_json::json!({"hello": "world"}));
+        app.inspector_title = "test-item".into();
+        assert!(app.inspector_cache.is_none());
+
+        let backend = ratatui::backend::TestBackend::new(60, 12);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| render_inspector(f, f.area(), &mut app))
+            .unwrap();
+        assert!(app.inspector_cache.is_some());
+
+        // Wrapped path uses the same cache cleanly.
+        app.detail_wrap = true;
+        term.draw(|f| render_inspector(f, f.area(), &mut app))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..12 {
+            for x in 0..60 {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(rendered.contains("hello"));
+        assert!(rendered.contains("world"));
     }
 }

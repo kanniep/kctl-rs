@@ -38,7 +38,7 @@ pub(super) fn render_drawer(f: &mut Frame, area: Rect, app: &mut App) {
     let log_warns = app
         .log
         .iter()
-        .filter(|m| m.starts_with("[warning]") || m.to_ascii_lowercase().contains("error"))
+        .filter(|m| m.starts_with("[warning]") || super::contains_ascii_ignore_case(m, "error"))
         .count();
 
     let title = format!(
@@ -389,8 +389,8 @@ fn push_log_section(
     for msg in &app.log {
         let (badge, color, body) = if let Some(rest) = msg.strip_prefix("[warning]") {
             ("WARN", app.theme.warn, rest.trim_start())
-        } else if msg.to_ascii_lowercase().contains("error")
-            || msg.to_ascii_lowercase().contains("failed")
+        } else if super::contains_ascii_ignore_case(msg, "error")
+            || super::contains_ascii_ignore_case(msg, "failed")
         {
             ("ERR ", app.theme.error, msg.as_str())
         } else {

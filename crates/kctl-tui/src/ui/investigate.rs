@@ -30,12 +30,7 @@ fn inv_log_line(theme: &Palette, e: &kctl_gcp::logging::LogEntry) -> Line<'stati
             format!("{:9} ", e.severity),
             Style::default().fg(sev_color(theme, &e.severity)),
         ),
-        Span::raw(
-            kctl_core::redact::redact_text(&e.message)
-                .chars()
-                .take(160)
-                .collect::<String>(),
-        ),
+        Span::raw(super::truncate_chars(&e.message, 160).to_string()),
     ])
 }
 

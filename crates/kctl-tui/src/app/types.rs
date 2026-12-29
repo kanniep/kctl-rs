@@ -63,11 +63,30 @@ pub struct DetailState {
     pub cache_key: Option<(bool, String, Option<u16>)>,
 }
 
-/// In-memory cached rows for a previously loaded `ViewKind` under the current scope.
+/// In-memory cached rows and haystacks for a previously loaded `ViewKind` under the current scope.
 #[derive(Debug, Clone)]
 pub struct CachedView {
-    pub rows: Vec<Row>,
+    pub rows: std::sync::Arc<Vec<Row>>,
+    pub haystacks: std::sync::Arc<Vec<String>>,
     pub loaded_at: std::time::Instant,
+}
+
+/// Cached pretty-printed JSON and split lines for the raw JSON inspector.
+#[derive(Debug, Clone)]
+pub struct InspectorCache {
+    pub text: String,
+    pub lines: Vec<ratatui::text::Line<'static>>,
+}
+
+impl InspectorCache {
+    pub fn from_value(value: &Value) -> Self {
+        let text = serde_json::to_string_pretty(value).unwrap_or_default();
+        let lines = text
+            .lines()
+            .map(|l| ratatui::text::Line::raw(l.to_string()))
+            .collect();
+        Self { text, lines }
+    }
 }
 
 /// Full-screen Cloud Logging live stream viewer (`l` on a resource).

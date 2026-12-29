@@ -995,13 +995,15 @@ mod tests {
 
     fn app_with_rows() -> App {
         let mut app = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Cai);
-        app.rows = (0..3)
-            .map(|i| {
-                let v = json!({"name": format!("//run.googleapis.com/projects/p/locations/l/services/s{i}"), "assetType": "run.googleapis.com/Service", "state": "ACTIVE"});
-                app::Row::Cai(CaiAdapter::normalize(&v))
-            })
-            .collect();
-        app.haystacks = app.rows.iter().map(|r| r.haystack()).collect();
+        app.rows = std::sync::Arc::new(
+            (0..3)
+                .map(|i| {
+                    let v = json!({"name": format!("//run.googleapis.com/projects/p/locations/l/services/s{i}"), "assetType": "run.googleapis.com/Service", "state": "ACTIVE"});
+                    app::Row::Cai(CaiAdapter::normalize(&v))
+                })
+                .collect(),
+        );
+        app.haystacks = std::sync::Arc::new(app.rows.iter().map(|r| r.haystack()).collect());
         app.filtered = (0..3).collect();
         app.table_state.select(Some(0));
         app

@@ -8,6 +8,7 @@
 pub mod cloud;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::widgets::TableState;
@@ -111,9 +112,9 @@ pub struct App {
     pub tree_state: TreeState<String>,
     pub tree_visible: bool,
     pub focus: Focus,
-    pub rows: Vec<Row>,
+    pub rows: Arc<Vec<Row>>,
     /// Precomputed lowercase search haystack per row (built once at load, not per keystroke).
-    pub haystacks: Vec<String>,
+    pub haystacks: Arc<Vec<String>>,
     /// Filter text the current `filtered` set was computed from (incremental narrowing).
     filter_base: String,
     /// Mode filter the current `filtered` set was computed from.
@@ -132,6 +133,7 @@ pub struct App {
     pub suggestion_sel: usize,
     pub modal: Modal,
     pub inspector: Option<Value>,
+    pub inspector_cache: Option<InspectorCache>,
     pub inspector_title: String,
     pub inspector_scroll: tui_scrollview::ScrollViewState,
     pub drawer_open: bool,
@@ -224,21 +226,27 @@ pub struct App {
     pub cloud: cloud::CloudState,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum SortVal {
-    Text(String),
-    Num(i64),
-}
-
-fn sort_value(row: &Row, key: SortKey) -> SortVal {
-    match key {
-        SortKey::Name => SortVal::Text(row.name().to_lowercase()),
-        SortKey::Project => SortVal::Text(row.project().to_lowercase()),
-        SortKey::Location => SortVal::Text(row.location().to_lowercase()),
-        SortKey::State => SortVal::Text(row.state().to_lowercase()),
-        SortKey::Min => SortVal::Num(row.run().and_then(|r| r.min_instances).unwrap_or(i64::MAX)),
-        SortKey::Max => SortVal::Num(row.run().and_then(|r| r.max_instances).unwrap_or(i64::MAX)),
+/// Zero-allocation case-insensitive comparison matching `a.to_lowercase().cmp(&b.to_lowercase())`.
+#[inline]
+fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_len = ab.len().min(bb.len());
+    for i in 0..min_len {
+        let x = ab[i];
+        let y = bb[i];
+        if x >= 0x80 || y >= 0x80 {
+            return a
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.chars().flat_map(char::to_lowercase));
+        }
+        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
     }
+    ab.len().cmp(&bb.len())
 }
 
 fn sort_sequence(is_run: bool) -> Vec<(SortKey, bool)> {
@@ -279,8 +287,8 @@ impl App {
             tree_state: TreeState::default(),
             tree_visible: true,
             focus: Focus::Table,
-            rows: vec![],
-            haystacks: vec![],
+            rows: Arc::new(Vec::new()),
+            haystacks: Arc::new(Vec::new()),
             filter_base: String::new(),
             filter_mode: None,
             filter_text: String::new(),
@@ -295,6 +303,7 @@ impl App {
             suggestion_sel: 0,
             modal: Modal::None,
             inspector: None,
+            inspector_cache: None,
             inspector_title: String::new(),
             inspector_scroll: tui_scrollview::ScrollViewState::default(),
             drawer_open: false,
@@ -396,13 +405,13 @@ impl App {
         }
         self.spec = Some(spec);
         self.loading = true;
-        self.rows.clear();
-        self.haystacks.clear();
+        self.rows = Arc::new(Vec::new());
+        self.haystacks = Arc::new(Vec::new());
         self.filtered.clear();
         self.filter_base = String::new();
         self.filter_mode = None;
         self.selected.clear();
-        self.inspector = None;
+        self.close_inspector();
         self.modal = Modal::None;
         if self.focus == Focus::Inspector {
             self.focus = Focus::Table;
@@ -446,21 +455,33 @@ impl App {
                 }
                 // CAI-derived rows carry project numbers until the full tree
                 // lands; rewrite them (and their full names) to project IDs.
-                let mut remapped = false;
-                for row in &mut self.rows {
-                    let pid = row.project().to_string();
-                    let resolved = tree.project_id_for(&pid);
-                    if resolved != pid {
-                        row.remap_project(&resolved);
-                        remapped = true;
+                let needs_remap = self
+                    .rows
+                    .iter()
+                    .any(|row| tree.project_id_for(row.project()) != row.project());
+                if needs_remap {
+                    // Drop the cache's Arc ref before mutating so Arc::make_mut updates in-place
+                    // without cloning the Vec<Row>.
+                    let cached_at = self.view_cache.remove(&self.view).map(|c| c.loaded_at);
+                    let rows_mut = Arc::make_mut(&mut self.rows);
+                    for row in rows_mut.iter_mut() {
+                        let resolved = tree.project_id_for(row.project());
+                        if resolved != row.project() {
+                            row.remap_project(&resolved);
+                        }
                     }
-                }
-                if remapped {
-                    self.haystacks = self.rows.iter().map(|r| r.haystack()).collect();
+                    self.haystacks = Arc::new(self.rows.iter().map(|r| r.haystack()).collect());
                     self.filter_base = String::new();
                     self.recompute_filtered();
-                    if let Some(c) = self.view_cache.get_mut(&self.view) {
-                        c.rows = self.rows.clone();
+                    if let Some(loaded_at) = cached_at {
+                        self.view_cache.insert(
+                            self.view,
+                            CachedView {
+                                rows: Arc::clone(&self.rows),
+                                haystacks: Arc::clone(&self.haystacks),
+                                loaded_at,
+                            },
+                        );
                     }
                 }
                 if let Some(spec) = self.spec.clone() {
@@ -486,8 +507,10 @@ impl App {
                 if generation != self.generation {
                     return;
                 }
-                self.rows = rows;
-                self.haystacks = self.rows.iter().map(|r| r.haystack()).collect();
+                let rows = Arc::new(rows);
+                let haystacks = Arc::new(rows.iter().map(|r| r.haystack()).collect());
+                self.rows = Arc::clone(&rows);
+                self.haystacks = Arc::clone(&haystacks);
                 self.filter_base = String::new(); // rows changed -> force full scan
                 self.loading = false;
                 self.selected.clear();
@@ -498,7 +521,8 @@ impl App {
                 self.view_cache.insert(
                     self.view,
                     CachedView {
-                        rows: self.rows.clone(),
+                        rows,
+                        haystacks,
                         loaded_at: Instant::now(),
                     },
                 );
@@ -529,11 +553,14 @@ impl App {
             AppEvent::MonitorData {
                 generation,
                 metrics,
-                logs,
+                mut logs,
             } => {
                 if let Modal::Monitor(state) = &mut self.modal
                     && state.generation == generation
                 {
+                    for e in &mut logs {
+                        e.message = kctl_core::redact::redact_text(&e.message);
+                    }
                     state.metrics = metrics;
                     state.logs = logs;
                     state.loading = false;
@@ -679,10 +706,22 @@ impl App {
                     }
                 }
             }
-            AppEvent::InvestigateDrillData { generation, drill } => {
+            AppEvent::InvestigateDrillData {
+                generation,
+                mut drill,
+            } => {
                 if let Modal::Investigate(state) = &mut self.modal
                     && state.generation == generation
                 {
+                    match &mut drill {
+                        InvestigateDrill::Trace { logs, .. }
+                        | InvestigateDrill::GroupLogs { logs, .. } => {
+                            for e in logs {
+                                e.message = kctl_core::redact::redact_text(&e.message);
+                            }
+                        }
+                        InvestigateDrill::Pulse(_) => {}
+                    }
                     state.drill = Some(drill);
                     state.drill_scroll = 0;
                     state.loading = false;
@@ -986,6 +1025,7 @@ impl App {
         let mut raw = row.raw().clone();
         kctl_core::redact::redact_value(&mut raw);
         self.inspector_title = row.full_name();
+        self.inspector_cache = Some(InspectorCache::from_value(&raw));
         self.inspector = Some(raw);
         self.inspector_scroll = tui_scrollview::ScrollViewState::default();
         self.inspector_vscroll = 0;
@@ -1961,14 +2001,80 @@ impl App {
         };
     }
 
+    /// Clear the raw JSON inspector and its formatted-text cache.
+    pub fn close_inspector(&mut self) {
+        self.inspector = None;
+        self.inspector_cache = None;
+    }
+
     /// Reorder the filtered indices by the active sort (stable).
     pub fn apply_sort(&mut self) {
         let Some((key, desc)) = self.sort else { return };
         let rows = &self.rows;
-        self.filtered.sort_by(|&a, &b| {
-            let ord = sort_value(&rows[a], key).cmp(&sort_value(&rows[b], key));
-            if desc { ord.reverse() } else { ord }
-        });
+        match key {
+            SortKey::Name | SortKey::Project | SortKey::Location => {
+                // Borrow &str keys into a cache-friendly contiguous slice once (O(N), zero String allocs)
+                // to avoid O(N log N) random cache misses into the large Vec<Row>.
+                let mut keyed: Vec<(&str, usize)> = self
+                    .filtered
+                    .iter()
+                    .map(|&i| {
+                        let s = match key {
+                            SortKey::Name => rows[i].name(),
+                            SortKey::Project => rows[i].project(),
+                            SortKey::Location => rows[i].location(),
+                            _ => unreachable!(),
+                        };
+                        (s, i)
+                    })
+                    .collect();
+                keyed.sort_by(|(a, _), (b, _)| {
+                    let ord = cmp_case_insensitive(a, b);
+                    if desc { ord.reverse() } else { ord }
+                });
+                self.filtered.clear();
+                self.filtered.extend(keyed.into_iter().map(|(_, i)| i));
+            }
+            SortKey::State => {
+                let mut keyed: Vec<(String, usize)> = self
+                    .filtered
+                    .iter()
+                    .map(|&i| (rows[i].state().to_lowercase(), i))
+                    .collect();
+                keyed.sort_by(|(a, _), (b, _)| {
+                    let ord = a.cmp(b);
+                    if desc { ord.reverse() } else { ord }
+                });
+                self.filtered.clear();
+                self.filtered.extend(keyed.into_iter().map(|(_, i)| i));
+            }
+            SortKey::Min | SortKey::Max => {
+                let mut keyed: Vec<(i64, usize)> = self
+                    .filtered
+                    .iter()
+                    .map(|&i| {
+                        let n = match key {
+                            SortKey::Min => rows[i]
+                                .run()
+                                .and_then(|r| r.min_instances)
+                                .unwrap_or(i64::MAX),
+                            SortKey::Max => rows[i]
+                                .run()
+                                .and_then(|r| r.max_instances)
+                                .unwrap_or(i64::MAX),
+                            _ => unreachable!(),
+                        };
+                        (n, i)
+                    })
+                    .collect();
+                keyed.sort_by(|(a, _), (b, _)| {
+                    let ord = a.cmp(b);
+                    if desc { ord.reverse() } else { ord }
+                });
+                self.filtered.clear();
+                self.filtered.extend(keyed.into_iter().map(|(_, i)| i));
+            }
+        }
     }
 
     /// Columns for the current view: user :layout order, or the view default.
@@ -2000,12 +2106,12 @@ impl App {
         self.view = view;
         self.col_scroll = 0;
         self.rows = cached.rows;
-        self.haystacks = self.rows.iter().map(|r| r.haystack()).collect();
+        self.haystacks = cached.haystacks;
         self.filter_base = String::new();
         self.loading = false;
         self.selected.clear();
         self.detail = None;
-        self.inspector = None;
+        self.close_inspector();
         self.recompute_filtered();
         let age = cached.loaded_at.elapsed().as_secs();
         self.status = format!(
@@ -2458,7 +2564,7 @@ mod tests {
             org: Some("1".into()),
             ..Default::default()
         });
-        app.rows = vec![Row::Cai(kctl_resources::cai::CaiAsset {
+        app.rows = Arc::new(vec![Row::Cai(kctl_resources::cai::CaiAsset {
             asset_type: "run.googleapis.com/Service".into(),
             project: "1234".into(),
             location: "asia-southeast1".into(),
@@ -2469,8 +2575,8 @@ mod tests {
             state: "READY".into(),
             labels: BTreeMap::new(),
             raw: json!({}),
-        })];
-        app.haystacks = app.rows.iter().map(|r| r.haystack()).collect();
+        })]);
+        app.haystacks = Arc::new(app.rows.iter().map(|r| r.haystack()).collect());
         app.apply(AppEvent::ScopeTreeUpdated {
             generation: 1,
             tree: fixture_tree(),
@@ -3520,5 +3626,219 @@ mod tests {
         assert_eq!(app.ops.len(), 1);
         assert_eq!(app.ops[0].status.as_deref(), Some("DONE"));
         assert_eq!(app.ops[0].elapsed_ms, 3000);
+    }
+
+    #[test]
+    fn inspector_cache_refreshes_on_new_row_and_clears_on_close() {
+        let mut app = loaded_app();
+        assert!(app.inspector.is_none());
+        assert!(app.inspector_cache.is_none());
+
+        app.table_state.select(Some(0));
+        app.open_inspector();
+        let expected0 = serde_json::to_string_pretty(app.inspector.as_ref().unwrap()).unwrap();
+        let cache0_text = app
+            .inspector_cache
+            .as_ref()
+            .expect("cache populated on open")
+            .text
+            .clone();
+        assert_eq!(cache0_text, expected0);
+        assert!(!app.inspector_cache.as_ref().unwrap().lines.is_empty());
+
+        // Switching selection and opening inspector refreshes the cache for the new row.
+        assert!(app.filtered.len() >= 2);
+        app.table_state.select(Some(1));
+        app.open_inspector();
+        let expected1 = serde_json::to_string_pretty(app.inspector.as_ref().unwrap()).unwrap();
+        let cache1 = app
+            .inspector_cache
+            .as_ref()
+            .expect("cache refreshed on second row");
+        assert_ne!(cache0_text, cache1.text);
+        assert_eq!(cache1.text, expected1);
+
+        app.close_inspector();
+        assert!(app.inspector.is_none());
+        assert!(app.inspector_cache.is_none());
+    }
+
+    #[test]
+    fn monitor_and_investigate_redact_once_on_ingestion() {
+        let secret = "Authorization: Bearer ya29.super-secret-token-value-1234567890";
+        let expected = kctl_core::redact::redact_text(secret);
+        assert_ne!(expected, secret);
+
+        // MonitorData redacts logs on ingestion.
+        let mut app = run_app(&["app-pro"]);
+        app.open_monitor();
+        let mon_gen = app.generation;
+        app.apply(AppEvent::MonitorData {
+            generation: mon_gen,
+            metrics: vec![],
+            logs: vec![LogEntry {
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                severity: "ERROR".into(),
+                message: secret.into(),
+                log_name: "l".into(),
+                resource_type: "cloud_run_revision".into(),
+                resource_labels: Default::default(),
+            }],
+        });
+        match &app.modal {
+            Modal::Monitor(s) => {
+                assert_eq!(s.logs.len(), 1);
+                assert_eq!(s.logs[0].message, expected);
+                assert!(!s.logs[0].message.contains("ya29.super-secret"));
+            }
+            _ => panic!("expected monitor modal"),
+        }
+
+        // InvestigateDrillData redacts Trace and GroupLogs on ingestion.
+        app.modal = Modal::None;
+        app.open_investigate();
+        let inv_gen = app.generation;
+        app.apply(AppEvent::InvestigateDrillData {
+            generation: inv_gen,
+            drill: InvestigateDrill::GroupLogs {
+                name: "err".into(),
+                logs: vec![LogEntry {
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    severity: "ERROR".into(),
+                    message: secret.into(),
+                    log_name: "l".into(),
+                    resource_type: "cloud_run_revision".into(),
+                    resource_labels: Default::default(),
+                }],
+            },
+        });
+        match &app.modal {
+            Modal::Investigate(s) => match s.drill.as_ref() {
+                Some(InvestigateDrill::GroupLogs { logs, .. }) => {
+                    assert_eq!(logs[0].message, expected);
+                }
+                other => panic!("expected GroupLogs drill, got {other:?}"),
+            },
+            _ => panic!("expected investigate modal"),
+        }
+    }
+
+    #[test]
+    fn apply_sort_ordering_parity_all_keys() {
+        let make_run = |project: &str,
+                        location: &str,
+                        name: &str,
+                        reconciling: bool,
+                        min: Option<i64>,
+                        max: Option<i64>| {
+            let mut r = cloudrun::parse_run_service(project, &run_raw(project, name, 2));
+            r.location = location.into();
+            r.reconciling = reconciling;
+            r.min_instances = min;
+            r.max_instances = max;
+            Row::Run(r)
+        };
+
+        let input = vec![
+            make_run("proj-B", "us-west1", "Beta", true, Some(5), Some(20)),
+            make_run("proj-a", "asia-east1", "alpha", false, None, Some(10)),
+            make_run("proj-a", "europe-west1", "CHARLIE", false, Some(1), None),
+            make_run("proj-C", "us-east1", "Äpfel", true, Some(1), Some(10)),
+            make_run("proj-c", "us-east1", "äther", false, Some(0), Some(5)),
+        ];
+
+        let mut app = App::new("p".into(), "q".into(), default_mode_map(), ViewKind::Run);
+        app.set_scope(ScopeSpec {
+            org: Some("1".into()),
+            ..Default::default()
+        });
+        let g = app.generation;
+        app.apply(AppEvent::DiscoveryDone {
+            generation: g,
+            rows: input,
+            warnings: vec![],
+        });
+
+        let keys = [
+            SortKey::Name,
+            SortKey::Project,
+            SortKey::Location,
+            SortKey::State,
+            SortKey::Min,
+            SortKey::Max,
+        ];
+        for key in keys {
+            for desc in [false, true] {
+                app.filtered = (0..app.rows.len()).collect();
+                app.sort = Some((key, desc));
+                app.apply_sort();
+
+                let mut expected: Vec<usize> = (0..app.rows.len()).collect();
+                expected.sort_by(|&a, &b| {
+                    let ord = match key {
+                        SortKey::Name => app.rows[a]
+                            .name()
+                            .to_lowercase()
+                            .cmp(&app.rows[b].name().to_lowercase()),
+                        SortKey::Project => app.rows[a]
+                            .project()
+                            .to_lowercase()
+                            .cmp(&app.rows[b].project().to_lowercase()),
+                        SortKey::Location => app.rows[a]
+                            .location()
+                            .to_lowercase()
+                            .cmp(&app.rows[b].location().to_lowercase()),
+                        SortKey::State => app.rows[a]
+                            .state()
+                            .to_lowercase()
+                            .cmp(&app.rows[b].state().to_lowercase()),
+                        SortKey::Min => app.rows[a]
+                            .run()
+                            .and_then(|r| r.min_instances)
+                            .unwrap_or(i64::MAX)
+                            .cmp(
+                                &app.rows[b]
+                                    .run()
+                                    .and_then(|r| r.min_instances)
+                                    .unwrap_or(i64::MAX),
+                            ),
+                        SortKey::Max => app.rows[a]
+                            .run()
+                            .and_then(|r| r.max_instances)
+                            .unwrap_or(i64::MAX)
+                            .cmp(
+                                &app.rows[b]
+                                    .run()
+                                    .and_then(|r| r.max_instances)
+                                    .unwrap_or(i64::MAX),
+                            ),
+                    };
+                    if desc { ord.reverse() } else { ord }
+                });
+                assert_eq!(
+                    app.filtered, expected,
+                    "mismatch for key={key:?} desc={desc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn view_cache_shares_arc_without_cloning_rows() {
+        let mut app = loaded_app();
+        let cached = app.view_cache.get(&ViewKind::Cai).expect("cached view");
+        assert!(Arc::ptr_eq(&app.rows, &cached.rows));
+        assert!(Arc::ptr_eq(&app.haystacks, &cached.haystacks));
+
+        let orig_rows_ptr = Arc::as_ptr(&app.rows);
+        let orig_haystacks_ptr = Arc::as_ptr(&app.haystacks);
+
+        // Switch away and restore from cache — must reuse exact same Arc allocations.
+        app.view = ViewKind::Run;
+        app.rows = Arc::new(Vec::new());
+        app.haystacks = Arc::new(Vec::new());
+        assert!(app.restore_cached_view(ViewKind::Cai));
+        assert_eq!(Arc::as_ptr(&app.rows), orig_rows_ptr);
+        assert_eq!(Arc::as_ptr(&app.haystacks), orig_haystacks_ptr);
     }
 }

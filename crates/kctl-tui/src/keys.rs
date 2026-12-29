@@ -743,7 +743,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Esc => match app.focus {
             Focus::Inspector => {
                 app.focus = Focus::Table;
-                app.inspector = None;
+                app.close_inspector();
             }
             Focus::Tree => {
                 app.focus = Focus::Table;
@@ -843,13 +843,13 @@ fn handle_detail_key(app: &mut App, key: KeyEvent) -> Action {
                 }
             } else {
                 app.detail = None;
-                app.inspector = None;
+                app.close_inspector();
                 app.focus = Focus::Table;
             }
         }
         KeyCode::Char('q') => {
             app.detail = None;
-            app.inspector = None;
+            app.close_inspector();
             app.focus = Focus::Table;
         }
         KeyCode::Char('/') => {

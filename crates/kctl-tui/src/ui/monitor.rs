@@ -167,12 +167,7 @@ pub(super) fn render_monitor(
                             format!("{:9} ", e.severity),
                             Style::default().fg(sev_color(theme, &e.severity)),
                         ),
-                        Span::raw(
-                            kctl_core::redact::redact_text(&e.message)
-                                .chars()
-                                .take(140)
-                                .collect::<String>(),
-                        ),
+                        Span::raw(super::truncate_chars(&e.message, 140)),
                     ])
                 })
                 .collect();

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use kctl_cloud::{CloudProvider, CloudScopeTree, ProviderBackend, TabularRow, ViewSpec};
+use kctl_cloud::{CloudProvider, CloudScopeTree, ProviderBackend, SortVal, TabularRow, ViewSpec};
 
 /// Provider-neutral explorer state held on `App`.
 pub struct CloudState {
@@ -16,6 +16,14 @@ pub struct CloudState {
     pub active_view_key: String,
     pub scope: Option<CloudScopeTree>,
     pub rows: Vec<Box<dyn TabularRow>>,
+    /// Precomputed lowercase cell haystacks per row (built on load/view switch, never per frame).
+    haystacks: Vec<String>,
+    /// Cached filtered & sorted row indices (recomputed only on row/filter/sort mutation).
+    filtered: Vec<usize>,
+    /// Lowercased filter text `filtered` was computed from (for incremental narrowing).
+    filter_base: String,
+    /// `(sort_col, sort_desc)` that `filtered` was sorted by.
+    cached_sort: (usize, bool),
     pub warnings: Vec<String>,
     pub filter: String,
     pub sort_col: usize,
@@ -31,6 +39,10 @@ impl Default for CloudState {
             active_view_key: String::new(),
             scope: None,
             rows: Vec::new(),
+            haystacks: Vec::new(),
+            filtered: Vec::new(),
+            filter_base: String::new(),
+            cached_sort: (0, false),
             warnings: Vec::new(),
             filter: String::new(),
             sort_col: 0,
@@ -55,7 +67,7 @@ impl CloudState {
         if let Some(backend) = self.backends.get(&provider) {
             self.active = provider;
             self.active_view_key = backend.default_view_key().to_string();
-            self.rows.clear();
+            self.clear_rows();
             self.warnings.clear();
             self.cursor = 0;
             format!(
@@ -66,7 +78,7 @@ impl CloudState {
         } else {
             self.active = provider;
             self.active_view_key.clear();
-            self.rows.clear();
+            self.clear_rows();
             format!(
                 "cloud: {} (no backend configured — configure [{}] in profile)",
                 provider.display_name(),
@@ -100,50 +112,143 @@ impl CloudState {
             self.cursor = 0;
             self.sort_col = 0;
             self.sort_desc = false;
+            self.rebuild_haystacks();
+            self.filter_base.clear();
+            self.recompute_filtered();
             true
         } else {
             false
         }
     }
 
-    /// Replace discovered rows for the active cloud view.
+    fn clear_rows(&mut self) {
+        self.rows.clear();
+        self.haystacks.clear();
+        self.filtered.clear();
+        self.filter_base.clear();
+    }
+
+    fn rebuild_haystacks(&mut self) {
+        let cols = self.active_view_spec().map(|v| v.columns).unwrap_or(&[]);
+        self.haystacks = self
+            .rows
+            .iter()
+            .map(|row| {
+                let mut h = String::new();
+                for (i, c) in cols.iter().enumerate() {
+                    if i > 0 {
+                        h.push('\0');
+                    }
+                    let cell = row.cell(c.key);
+                    h.push_str(&cell);
+                }
+                h.make_ascii_lowercase();
+                h
+            })
+            .collect();
+    }
+
+    /// Replace discovered rows for the active cloud view and refresh cached indices.
     pub fn set_rows(&mut self, rows: Vec<Box<dyn TabularRow>>, warnings: Vec<String>) {
         self.rows = rows;
         self.warnings = warnings;
         self.cursor = 0;
+        self.rebuild_haystacks();
+        self.filter_base.clear();
+        self.recompute_filtered();
     }
 
-    /// Filtered & sorted row indices driven strictly by `ViewSpec::columns` and `TabularRow`.
-    pub fn filtered_indices(&self) -> Vec<usize> {
+    /// Update the filter query and refresh cached filtered indices if changed.
+    pub fn set_filter(&mut self, filter: impl Into<String>) {
+        let next = filter.into();
+        if self.filter != next {
+            self.filter = next;
+            self.recompute_filtered();
+        }
+    }
+
+    /// Update sort column and direction and refresh cached indices if changed.
+    pub fn set_sort(&mut self, col: usize, desc: bool) {
+        if self.sort_col != col || self.sort_desc != desc {
+            self.sort_col = col;
+            self.sort_desc = desc;
+            self.recompute_filtered();
+        }
+    }
+
+    /// Toggle sort on `col` (same column flips direction; new column sorts ascending).
+    pub fn toggle_sort(&mut self, col: usize) {
+        if self.sort_col == col {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_col = col;
+            self.sort_desc = false;
+        }
+        self.recompute_filtered();
+    }
+
+    /// Recompute cached filtered & sorted row indices from precomputed haystacks.
+    pub fn recompute_filtered(&mut self) {
+        if self.haystacks.len() != self.rows.len() {
+            self.rebuild_haystacks();
+            self.filter_base.clear();
+        }
         let needle = self.filter.trim().to_ascii_lowercase();
+        let sort_key = (self.sort_col, self.sort_desc);
+        let can_narrow = sort_key == self.cached_sort
+            && !needle.is_empty()
+            && !self.filter_base.is_empty()
+            && needle.contains(&self.filter_base);
+
+        if can_narrow {
+            // Subsetting an already-sorted match list preserves exact sort order.
+            self.filtered
+                .retain(|&i| self.haystacks[i].contains(&needle));
+            self.filter_base = needle;
+            self.cursor = self.cursor.min(self.filtered.len().saturating_sub(1));
+            return;
+        }
+
+        let idxs: Vec<usize> = if needle.is_empty() {
+            (0..self.rows.len()).collect()
+        } else {
+            (0..self.rows.len())
+                .filter(|&i| self.haystacks[i].contains(&needle))
+                .collect()
+        };
+
         let cols = self.active_view_spec().map(|v| v.columns).unwrap_or(&[]);
-
-        let mut idxs: Vec<usize> = (0..self.rows.len())
-            .filter(|&i| {
-                if needle.is_empty() {
-                    return true;
-                }
-                let row = &self.rows[i];
-                cols.iter()
-                    .any(|c| row.cell(c.key).to_ascii_lowercase().contains(&needle))
-            })
-            .collect();
-
         if let Some(col) = cols.get(self.sort_col) {
             let key = col.key;
-            idxs.sort_by(|&a, &b| {
-                let ord = self.rows[a].sort_val(key).cmp(&self.rows[b].sort_val(key));
-                if self.sort_desc { ord.reverse() } else { ord }
+            let desc = self.sort_desc;
+            let mut keyed: Vec<(usize, SortVal)> = idxs
+                .into_iter()
+                .map(|i| (i, self.rows[i].sort_val(key)))
+                .collect();
+            keyed.sort_by(|(ia, ka), (ib, kb)| {
+                let ord = ka.cmp(kb);
+                let ord = if desc { ord.reverse() } else { ord };
+                ord.then_with(|| ia.cmp(ib))
             });
+            self.filtered = keyed.into_iter().map(|(i, _)| i).collect();
+        } else {
+            self.filtered = idxs;
         }
-        idxs
+
+        self.filter_base = needle;
+        self.cached_sort = sort_key;
+        self.cursor = self.cursor.min(self.filtered.len().saturating_sub(1));
     }
 
-    /// Currently highlighted row, if any.
+    /// Cached filtered & sorted row indices (O(1), zero allocations).
+    pub fn filtered_indices(&self) -> &[usize] {
+        &self.filtered
+    }
+
+    /// Currently highlighted row in O(1) from the cached index list.
     pub fn selected_row(&self) -> Option<&dyn TabularRow> {
-        let idxs = self.filtered_indices();
-        let idx = *idxs.get(self.cursor)?;
-        Some(self.rows[idx].as_ref())
+        let idx = *self.filtered.get(self.cursor)?;
+        self.rows.get(idx).map(|r| r.as_ref())
     }
 }
 
@@ -252,12 +357,61 @@ mod tests {
             ],
             vec![],
         );
-        let idxs = st.filtered_indices();
-        assert_eq!(idxs, vec![1, 0]); // sorted by name asc
+        assert_eq!(st.filtered_indices(), &[1, 0]); // sorted by name asc
 
-        st.filter = "running".into();
-        let filtered = st.filtered_indices();
-        assert_eq!(filtered, vec![1]);
+        st.set_filter("running");
+        assert_eq!(st.filtered_indices(), &[1]);
         assert_eq!(st.selected_row().unwrap().cell("name"), "api-01");
+    }
+
+    #[test]
+    fn cloud_state_cache_invalidates_on_filter_sort_and_rows() {
+        let mut st = CloudState::default();
+        st.register_backend(Arc::new(StubBackend));
+        st.switch_cloud(CloudProvider::Aws);
+        st.set_rows(
+            vec![
+                Box::new(TestRow("web-02", "stopped", json!({}))),
+                Box::new(TestRow("api-01", "running", json!({}))),
+                Box::new(TestRow("api-02", "stopped", json!({}))),
+            ],
+            vec![],
+        );
+        // Default sort: col 0 (name) ascending -> api-01 (1), api-02 (2), web-02 (0)
+        assert_eq!(st.filtered_indices(), &[1, 2, 0]);
+        assert_eq!(st.selected_row().unwrap().cell("name"), "api-01");
+
+        // Sort descending flips order
+        st.set_sort(0, true);
+        assert_eq!(st.filtered_indices(), &[0, 2, 1]);
+        assert_eq!(st.selected_row().unwrap().cell("name"), "web-02");
+
+        // Sort by col 1 (state) ascending: running (1), then stopped (0, 2 in original index order)
+        st.set_sort(1, false);
+        assert_eq!(st.filtered_indices(), &[1, 0, 2]);
+
+        // Filter narrowing (api -> api-02) preserves order and narrows correctly
+        st.set_filter("API");
+        assert_eq!(st.filtered_indices(), &[1, 2]);
+        st.set_filter("api-02");
+        assert_eq!(st.filtered_indices(), &[2]);
+        assert_eq!(st.selected_row().unwrap().cell("name"), "api-02");
+
+        // Widening filter back restores all matches
+        st.set_filter("");
+        assert_eq!(st.filtered_indices(), &[1, 0, 2]);
+
+        // Toggle sort flips direction
+        st.toggle_sort(1);
+        assert!(st.sort_desc);
+        assert_eq!(st.filtered_indices(), &[0, 2, 1]);
+
+        // Replacing rows refreshes haystacks & cache cleanly
+        st.set_rows(
+            vec![Box::new(TestRow("db-01", "running", json!({})))],
+            vec![],
+        );
+        assert_eq!(st.filtered_indices(), &[0]);
+        assert_eq!(st.selected_row().unwrap().cell("name"), "db-01");
     }
 }

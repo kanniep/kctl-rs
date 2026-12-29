@@ -64,14 +64,14 @@ pub(super) fn render_logs(f: &mut Frame, area: Rect, state: &mut LogsState, app:
         .wrap(Wrap { trim: false });
         f.render_widget(p, body_area);
     } else {
-        let needle = state.filter.to_ascii_lowercase();
+        let needle = state.filter.as_str();
         let mut lines: Vec<Line> = state
             .entries
             .iter()
             .filter(|e| {
                 needle.is_empty()
-                    || e.message.to_ascii_lowercase().contains(&needle)
-                    || e.severity.to_ascii_lowercase().contains(&needle)
+                    || super::contains_ascii_ignore_case(&e.message, needle)
+                    || super::contains_ascii_ignore_case(&e.severity, needle)
             })
             .map(|e| {
                 let sev = e.severity.as_str();

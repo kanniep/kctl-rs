@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TuiRow, Table};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TuiRow, Table, TableState};
 
 use crate::app::App;
 
@@ -65,21 +65,25 @@ pub fn render_cloud_view(f: &mut Frame, area: Rect, app: &App) {
     }));
 
     let idxs = app.cloud.filtered_indices();
-    let rows: Vec<TuiRow<'_>> = idxs
+    let total = idxs.len();
+    let visible = chunks[1].height.saturating_sub(3) as usize; // 2 borders + 1 header
+    let sel = if total == 0 {
+        0
+    } else {
+        app.cloud.cursor.min(total - 1)
+    };
+    let offset = if visible == 0 || total <= visible || sel < visible {
+        0
+    } else {
+        (sel + 1 - visible).min(total - visible)
+    };
+    let end = (offset + visible).min(total);
+
+    let rows: Vec<TuiRow<'_>> = idxs[offset..end]
         .iter()
-        .enumerate()
-        .map(|(pos, &row_idx)| {
+        .map(|&row_idx| {
             let row = &app.cloud.rows[row_idx];
-            let style = if pos == app.cloud.cursor {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            TuiRow::new(
-                cols.iter()
-                    .map(|c| Cell::from(row.cell(c.key).into_owned())),
-            )
-            .style(style)
+            TuiRow::new(cols.iter().map(|c| Cell::from(row.cell(c.key))))
         })
         .collect();
 
@@ -91,13 +95,19 @@ pub fn render_cloud_view(f: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    let title = format!(" {} ({}) ", spec.label, idxs.len());
-    let table = Table::new(rows, widths).header(header).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(Line::from(title)),
+    let title = format!(" {} ({}) ", spec.label, total);
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Line::from(title)),
+        );
+    let mut window_state = TableState::default().with_selected(
+        (total > 0 && app.cloud.cursor < total).then(|| app.cloud.cursor.saturating_sub(offset)),
     );
-    f.render_widget(table, chunks[1]);
+    f.render_stateful_widget(table, chunks[1], &mut window_state);
 }
 
 #[cfg(test)]
@@ -252,10 +262,50 @@ mod tests {
         assert!(rendered.contains("running"));
 
         // Filtered branch
-        app.cloud.filter = "db".into();
+        app.cloud.set_filter("db");
         assert_eq!(app.cloud.filtered_indices().len(), 1);
         terminal
             .draw(|f| render_cloud_view(f, f.area(), &app))
             .unwrap();
+    }
+
+    #[test]
+    fn render_cloud_view_windows_large_fleet_around_cursor() {
+        let mut app = crate::app::App::new(
+            "demo".into(),
+            "quota".into(),
+            std::collections::BTreeMap::new(),
+            crate::app::ViewKind::default(),
+        );
+        app.cloud.register_backend(Arc::new(MockBackend));
+        app.cloud.switch_cloud(CloudProvider::Aws);
+        let rows: Vec<Box<dyn TabularRow>> = (0..500)
+            .map(|i| {
+                Box::new(MockRow {
+                    name: format!("inst-{i:04}"),
+                    state: "running".into(),
+                    raw: serde_json::json!({}),
+                }) as Box<dyn TabularRow>
+            })
+            .collect();
+        app.cloud.set_rows(rows, vec![]);
+        app.cloud.cursor = 350;
+
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_cloud_view(f, f.area(), &app))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..12 {
+            for x in 0..80 {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(rendered.contains("EC2 Instances (500)"));
+        assert!(rendered.contains("inst-0350"));
+        assert!(!rendered.contains("inst-0000"));
     }
 }
