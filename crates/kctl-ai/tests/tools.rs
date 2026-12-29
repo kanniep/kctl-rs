@@ -29,7 +29,7 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 #[test]
 fn registry_classifies_read_and_mutating_tools() {
     let tools = gcp_tools();
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 31);
 
     let mutating: Vec<&str> = tools
         .iter()
@@ -39,6 +39,7 @@ fn registry_classifies_read_and_mutating_tools() {
     assert_eq!(
         mutating,
         vec![
+            "plan_storage_harden",
             "scale_service",
             "plan_cloudrun_mutation",
             "plan_maintenance_mutation",
@@ -50,6 +51,9 @@ fn registry_classifies_read_and_mutating_tools() {
 
     for read_name in [
         "list_alerts",
+        "list_storage",
+        "audit_storage",
+        "preview_storage",
         "list_secrets",
         "inspect_secret",
         "audit_secrets",
@@ -57,6 +61,41 @@ fn registry_classifies_read_and_mutating_tools() {
         let def = tools.iter().find(|t| t.name == read_name).unwrap();
         assert!(!def.mutating, "{read_name} must be non-mutating");
     }
+}
+
+#[test]
+fn security_invariant_no_storage_upload_delete_apply_tool_and_prompt_enforces_boundary() {
+    let tools = gcp_tools();
+    let forbidden_substrings = [
+        "upload_storage",
+        "storage_upload",
+        "upload_object",
+        "delete_storage",
+        "storage_delete",
+        "delete_object",
+        "apply_storage",
+        "storage_apply",
+        "write_storage",
+        "put_object",
+    ];
+    for tool in &tools {
+        let lower = tool.name.to_ascii_lowercase();
+        for forbidden in forbidden_substrings {
+            assert!(
+                !lower.contains(forbidden),
+                "registered AI tool {:?} violates no-storage-write invariant (matched {:?})",
+                tool.name,
+                forbidden
+            );
+        }
+    }
+
+    let prompt = build_system_prompt(&AgentContext::default());
+    assert!(prompt.contains("plan_storage_harden"));
+    assert!(prompt.contains("preview_storage"));
+    assert!(prompt.contains("<= 64 KiB"));
+    assert!(prompt.contains("kctl gcp storage"));
+    assert!(prompt.contains("kctl aws s3"));
 }
 
 #[test]
@@ -110,7 +149,9 @@ fn system_prompt_embeds_redacted_context_without_branding() {
     assert!(prompt.contains("cloudrun_service demo-proj/us-central1/checkout"));
     assert!(prompt.contains("[REDACTED]"));
     assert!(prompt.contains("plan_iam_mutation"));
-    assert!(prompt.contains("IAM and Secret Manager plan tools return dry-run plan JSON only"));
+    assert!(prompt.contains(
+        "IAM, Secret Manager, and Object Storage plan tools return dry-run plan JSON only"
+    ));
     assert!(!prompt.contains("ya29.a0AfBcD1234567890"));
 }
 
@@ -870,5 +911,330 @@ async fn secret_manager_tools_are_metadata_only_and_dry_run_never_writes() {
     assert!(
         requests.iter().all(|r| !r.url.path().contains(":access")),
         "kctl-ai must never call :access on Secret Manager"
+    );
+}
+
+#[tokio::test]
+async fn storage_tools_multiscope_list_audit_preview_and_dry_run_harden() {
+    let _guard = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let base = server.uri();
+
+    unsafe {
+        std::env::set_var("KCTL_STORAGE_ENDPOINT", format!("{base}/gcs"));
+    }
+
+    // Multi-scope buckets: p1 (insecure bucket), p2 (hardened bucket), p3 (403 non-fatal warning)
+    Mock::given(method("GET"))
+        .and(path("/gcs/storage/v1/b"))
+        .and(wiremock::matchers::query_param("project", "p1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                {
+                    "name": "p1-public-data",
+                    "location": "US",
+                    "storageClass": "STANDARD",
+                    "timeCreated": "2026-01-01T00:00:00Z",
+                    "iamConfiguration": {
+                        "publicAccessPrevention": "inherited",
+                        "uniformBucketLevelAccess": { "enabled": false }
+                    },
+                    "versioning": { "enabled": false },
+                    "labels": { "env": "dev" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gcs/storage/v1/b"))
+        .and(wiremock::matchers::query_param("project", "p2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                {
+                    "name": "p2-locked-archive",
+                    "location": "EU",
+                    "storageClass": "ARCHIVE",
+                    "timeCreated": "2026-02-01T00:00:00Z",
+                    "iamConfiguration": {
+                        "publicAccessPrevention": "enforced",
+                        "uniformBucketLevelAccess": { "enabled": true }
+                    },
+                    "versioning": { "enabled": true },
+                    "encryption": {
+                        "defaultKmsKeyName": "projects/p2/locations/eu/keyRings/kr/cryptoKeys/k1"
+                    }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gcs/storage/v1/b"))
+        .and(wiremock::matchers::query_param("project", "p3"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": { "code": 403, "message": "Access Denied" }
+        })))
+        .mount(&server)
+        .await;
+
+    // Paginated objects inside p1-public-data
+    Mock::given(method("GET"))
+        .and(path("/gcs/storage/v1/b/p1-public-data/o"))
+        .and(wiremock::matchers::query_param("prefix", "logs/"))
+        .and(wiremock::matchers::query_param("maxResults", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "prefixes": ["logs/2026/"],
+            "items": [
+                {
+                    "name": "logs/app.log",
+                    "size": "128",
+                    "updated": "2026-03-01T10:00:00Z",
+                    "contentType": "text/plain",
+                    "storageClass": "STANDARD",
+                    "generation": "1",
+                    "etag": "etag-1"
+                }
+            ],
+            "nextPageToken": "tok-page-2"
+        })))
+        .mount(&server)
+        .await;
+
+    // Text object preview containing embedded credentials (must be redacted!)
+    Mock::given(method("GET"))
+        .and(path("/gcs/storage/v1/b/p1-public-data/o/logs%2Fapp.log"))
+        .and(wiremock::matchers::query_param("alt", "media"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-type", "text/plain")
+                .insert_header("content-range", "bytes 0-99/512")
+                .set_body_string(
+                    "line1 ok
+Authorization: Bearer ya29.a0AfBcD1234567890
+aws_key=AKIAIOSFODNN7EXAMPLE
+",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    // Binary object preview (must NOT return raw bytes)
+    Mock::given(method("GET"))
+        .and(path("/gcs/storage/v1/b/p1-public-data/o/bin%2Fdump.bin"))
+        .and(wiremock::matchers::query_param("alt", "media"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-type", "application/octet-stream")
+                .insert_header("content-range", "bytes 0-15/1024")
+                .set_body_bytes(vec![0x00, 0x01, 0x02, 0xFF, 0x00, 0x42, 0x00, 0x99]),
+        )
+        .mount(&server)
+        .await;
+
+    // Bucket GET for plan_storage_harden
+    Mock::given(method("GET"))
+        .and(path("/gcs/storage/v1/b/p1-public-data"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "p1-public-data",
+            "location": "US",
+            "storageClass": "STANDARD",
+            "timeCreated": "2026-01-01T00:00:00Z",
+            "iamConfiguration": {
+                "publicAccessPrevention": "inherited",
+                "uniformBucketLevelAccess": { "enabled": false }
+            },
+            "versioning": { "enabled": false }
+        })))
+        .mount(&server)
+        .await;
+
+    let exec = GcpTools::with_context(client().await, AgentContext::default());
+
+    // 1a. Multi-scope list_storage (buckets + posture + non-fatal 403 warning)
+    let list_res = exec
+        .execute(&call(
+            "list_storage",
+            json!({"projects": ["p1", "p2", "p3"]}),
+        ))
+        .await;
+    assert!(!list_res.blocked);
+    let list_v: Value = serde_json::from_str(&list_res.output).unwrap();
+    assert_eq!(list_v["total_buckets"], 2);
+    assert_eq!(list_v["warnings"].as_array().unwrap().len(), 1);
+    let buckets = list_v["buckets"].as_array().unwrap();
+    let p1_b = buckets
+        .iter()
+        .find(|b| b["name"] == "p1-public-data")
+        .unwrap();
+    assert_eq!(p1_b["project"], "p1");
+    assert_eq!(p1_b["public_access_prevention"], "inherited");
+    assert_eq!(p1_b["uniform_bucket_level_access"], false);
+    assert_eq!(p1_b["versioning_enabled"], false);
+    assert_eq!(p1_b["finding_count"], 4);
+
+    let p2_b = buckets
+        .iter()
+        .find(|b| b["name"] == "p2-locked-archive")
+        .unwrap();
+    assert_eq!(p2_b["public_access_prevention"], "enforced");
+    assert_eq!(p2_b["uniform_bucket_level_access"], true);
+    assert_eq!(p2_b["versioning_enabled"], true);
+    assert_eq!(p2_b["finding_count"], 0);
+
+    // 1b. Paginated list_storage (objects inside bucket)
+    let page_res = exec
+        .execute(&call(
+            "list_storage",
+            json!({
+                "bucket": "p1-public-data",
+                "prefix": "logs/",
+                "max_results": 2
+            }),
+        ))
+        .await;
+    assert!(!page_res.blocked);
+    let page_v: Value = serde_json::from_str(&page_res.output).unwrap();
+    assert_eq!(page_v["bucket"], "p1-public-data");
+    assert_eq!(page_v["prefixes"], json!(["logs/2026/"]));
+    assert_eq!(page_v["next_page_token"], "tok-page-2");
+    assert_eq!(page_v["truncated"], true);
+    assert_eq!(page_v["total_objects"], 1);
+    assert_eq!(page_v["objects"][0]["name"], "logs/app.log");
+
+    // 2. audit_storage across multi-scope
+    let audit_res = exec
+        .execute(&call(
+            "audit_storage",
+            json!({"projects": ["p1", "p2", "p3"], "min_severity": "info"}),
+        ))
+        .await;
+    assert!(!audit_res.blocked);
+    let audit_v: Value = serde_json::from_str(&audit_res.output).unwrap();
+    assert_eq!(audit_v["scanned_count"], 2);
+    assert_eq!(audit_v["with_findings_count"], 1);
+    assert_eq!(audit_v["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(audit_v["severity_counts"]["high"], 1);
+    assert_eq!(audit_v["severity_counts"]["medium"], 1);
+    assert_eq!(audit_v["severity_counts"]["low"], 1);
+    assert_eq!(audit_v["severity_counts"]["info"], 1);
+    let codes: Vec<&str> = audit_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            "STORAGE_PUBLIC_ACCESS_NOT_ENFORCED",
+            "STORAGE_UNIFORM_ACCESS_DISABLED",
+            "STORAGE_VERSIONING_DISABLED",
+            "STORAGE_NO_CMEK",
+        ]
+    );
+
+    // 3a. preview_storage text object MUST redact embedded credentials/tokens
+    let prev_txt = exec
+        .execute(&call(
+            "preview_storage",
+            json!({
+                "bucket": "p1-public-data",
+                "object": "logs/app.log",
+                "max_bytes": 999999
+            }),
+        ))
+        .await;
+    assert!(!prev_txt.blocked);
+    let prev_txt_v: Value = serde_json::from_str(&prev_txt.output).unwrap();
+    assert_eq!(prev_txt_v["is_binary"], false);
+    assert_eq!(prev_txt_v["redacted"], true);
+    assert_eq!(prev_txt_v["total_size"], 512);
+    assert_eq!(prev_txt_v["truncated"], true);
+    let body = prev_txt_v["preview"].as_str().unwrap();
+    assert!(body.contains("line1 ok"));
+    assert!(body.contains("[REDACTED]"));
+    assert!(!body.contains("ya29.a0AfBcD1234567890"));
+    assert!(!body.contains("AKIAIOSFODNN7EXAMPLE"));
+
+    // 3b. preview_storage binary object MUST omit raw bytes
+    let prev_bin = exec
+        .execute(&call(
+            "preview_storage",
+            json!({
+                "bucket": "p1-public-data",
+                "object": "bin/dump.bin"
+            }),
+        ))
+        .await;
+    assert!(!prev_bin.blocked);
+    let prev_bin_v: Value = serde_json::from_str(&prev_bin.output).unwrap();
+    assert_eq!(prev_bin_v["is_binary"], true);
+    assert!(prev_bin_v.get("preview").is_none());
+    assert!(prev_bin_v["note"].as_str().unwrap().contains("binary"));
+    assert_eq!(prev_bin_v["total_size"], 1024);
+
+    // 4a. plan_storage_harden rejects empty hardening spec
+    let empty_plan = exec
+        .execute(&call(
+            "plan_storage_harden",
+            json!({"bucket": "p1-public-data"}),
+        ))
+        .await;
+    assert!(
+        empty_plan
+            .output
+            .contains("requires at least one hardening field")
+    );
+
+    // 4b. plan_storage_harden computes dry-run diff, never applies, never stages
+    let harden_res = exec
+        .execute(&call(
+            "plan_storage_harden",
+            json!({
+                "bucket": "p1-public-data",
+                "project": "p1",
+                "enforce_public_access_prevention": true,
+                "enable_uniform_access": true,
+                "enable_versioning": true,
+                "kms_key_name": "projects/p1/locations/us/keyRings/kr/cryptoKeys/k1"
+            }),
+        ))
+        .await;
+    assert!(harden_res.blocked, "plan_storage_harden must be blocked");
+    let harden_v: Value = serde_json::from_str(&harden_res.output).unwrap();
+    assert_eq!(harden_v["dry_run"], true);
+    assert_eq!(harden_v["applied"], false);
+    assert_eq!(harden_v["staged"], false);
+    assert_eq!(harden_v["bucket"], "p1-public-data");
+    let cli_cmd = harden_v["cli_command"].as_str().unwrap();
+    assert!(cli_cmd.contains("kctl gcp storage harden p1-public-data"));
+    assert!(cli_cmd.contains("--enforce-public-access-prevention"));
+    assert!(cli_cmd.contains("--enable-uniform-access"));
+    assert!(cli_cmd.contains("--enable-versioning"));
+    assert!(cli_cmd.contains("--kms-key projects/p1/locations/us/keyRings/kr/cryptoKeys/k1"));
+    assert!(cli_cmd.ends_with("--apply"));
+    assert_eq!(harden_v["plan"]["changes"][0]["disposition"], "will_change");
+    assert_eq!(
+        harden_v["plan"]["changes"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // Never stage proposals and NEVER issue any PATCH/PUT/POST/DELETE write request!
+    assert!(exec.take_proposals().is_empty());
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(!requests.is_empty());
+    assert!(
+        requests.iter().all(|r| r.method.as_str() == "GET"),
+        "expected 0 write requests, got: {:?}",
+        requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.url.path()))
+            .collect::<Vec<_>>()
     );
 }

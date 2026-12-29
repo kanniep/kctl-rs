@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Provider-agnostic LLM client and agent-ready tool-calling types for kctl"
 
 [dependencies]
+kctl-cloud = { workspace = true }
 kctl-core = { workspace = true }
 kctl-gcp = { workspace = true }
 kctl-resources = { workspace = true }

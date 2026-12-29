@@ -76,6 +76,8 @@
 | **IAM** | `Enter` / `a` | **Principal Dossier** modal (direct vs inherited bindings, hierarchy tree, permissions, SA keys, risk findings) / **Analyze Principal** input |
 | **Secrets** | `Enter` / `v` | **Secret Metadata & Versions Inspector** (metadata, version states, hygiene findings) / **Explicit Masked Reveal** (opt-in local payload fetch, masked by default, never logged) |
 | **Secrets** | `d` / `e` / `D` / `p` | **Disable Version** / **Enable Version** / **Destroy Version** / **Update Policy** (expiry, rotation, labels) via dry-run diff confirmation modal |
+| **Storage** | `Enter` / `Backspace` | **Drill-Down** into bucket / prefix folder (`/` delimiter) and navigate back up the breadcrumb hierarchy |
+| **Storage** | `v` / `h` / `D` | **Bounded Object Preview** (`<= 64 KiB`, binary-safe) / **Harden Bucket** (PAP, UBLA, versioning, CMEK) / **Delete Object** — mutations always route through the dry-run diff confirmation modal |
 
 **IAM View (`:iam`, key `6`):**
 - **Three tabs:** **Bindings** (flattened policy rows with principal/role/scope/condition columns and filter pills for public/primitive/conditional/deleted), **Principals** (aggregated principal summaries + risk badges; `Enter` opens the Principal Access Dossier), and **Roles** (predefined/org/project custom roles; `Enter` shows detail and optional role diff).
@@ -85,6 +87,10 @@
 **Secret Manager View (`:secrets`):**
 - **Metadata-First Table:** Lists secrets across the active Org/Folder/Project scope with version counts (`enabled/disabled/destroyed`), encryption mode (CMEK vs Google-managed), rotation/expiry status, and hygiene severity badges — never fetches payloads during discovery.
 - **Masked Reveal UX:** Inspecting a secret shows metadata, version states, and hygiene findings. Viewing a version's payload requires an explicit operator reveal action, renders masked by default with short-lived reveal toggle, clears on close, and never writes secret bytes to logs or AI context.
+
+**Object Storage View (`:storage` / `:gcs` / `:s3`):**
+- **Bucket List & Posture Badges:** Lists GCS buckets across Org/Folder/Project scope (or AWS S3 buckets across Org/OU/Account scope) with location/region, storage class, Public Access Prevention / Block Public Access, Uniform Access, Versioning, KMS/CMEK status, and posture finding counts.
+- **Prefix & Object Drill-Down:** Pressing `Enter` drills into a bucket or virtual prefix folder with a live breadcrumb bar, lazy pagination, and bounded `<= 64 KiB` binary-safe preview (`v`). Hardening (`h`) and object deletion (`D`) always open the dry-run diff confirmation modal before dispatching writes.
 
 **Mandatory Two-Step Confirmation in TUI:**
 1. Pressing any action key (`w`, `u`, `r`, `s`, `l`, `g`, `x`, `c`, `e`, `d`) opens an input form -> immediately computes the adapter plan (`plan_mutation` / `plan_policy_mutations` / `plan_role_mutations`).
@@ -106,7 +112,7 @@ Every TUI feature has a 1:1 non-interactive CLI counterpart sharing the same `Sc
 
 ```bash
 # Launch k9s-style TUI explorer (default on TTY)
-kctl [--org <id> | --folder <id,...> | -p <proj,...>] [--view cai|run|sql|redis|alloydb|iam|secrets]
+kctl [--org <id> | --folder <id,...> | -p <proj,...>] [--view cai|run|sql|redis|alloydb|iam|secrets|storage]
 kctl tui [--org <id> | --folder <id,...> | -p <proj,...>] [--view ...]
 
 # Universal multi-scope GCP resource exploration (CAI)
@@ -157,6 +163,26 @@ kctl gcp secrets disable-version -p <proj> <secret-id> --version <id> [--apply] 
 kctl gcp secrets enable-version  -p <proj> <secret-id> --version <id> [--apply] [--json]
 kctl gcp secrets destroy-version -p <proj> <secret-id> --version <id> [--apply] [--json]
 kctl gcp secrets update-policy   -p <proj> <secret-id> [--expire-time <rfc3339> | --clear-expire-time] [--rotation-period <dur> | --clear-rotation-period] [--label <k=v>...] [--remove-label <k>...] [--apply] [--json]
+
+# GCS Object Storage multi-scope bucket discovery, posture audit, browsing, transfer & hardening (dry-run default; --apply required for writes)
+kctl gcp storage buckets         <SCOPE_FLAGS> [--name <substr>] [--location <loc>] [--only-with-findings] [--json]
+kctl gcp storage ls              <bucket> [--prefix <p>] [--delimiter <d>] [--page-token <tok>] [--max-results <n>] [--json]
+kctl gcp storage inspect         <bucket> [--object <key>] [--json]
+kctl gcp storage audit           <SCOPE_FLAGS> [--min-severity <high|medium|low|info>] [--json]
+kctl gcp storage cat             <bucket> <object> [--max-bytes <n>] [--json]   # Bounded <= 64 KiB binary-safe preview
+kctl gcp storage cp              <src> <dst> [--apply] [--json]                 # Streaming upload/download (gs://bucket/key <-> local path)
+kctl gcp storage rm              <bucket> <object> [--apply] [--json]           # Dry-run delete diff; --apply required
+kctl gcp storage harden          <bucket> [--enforce-public-access-prevention] [--enable-uniform-access] [--enable-versioning] [--kms-key <key>] [--apply] [--json]
+
+# AWS S3 Object Storage multi-account discovery, posture audit, browsing, transfer & hardening (dry-run default; --apply required for writes)
+kctl aws s3 buckets              <AWS_SCOPE_FLAGS> [--name <substr>] [--only-with-findings] [--json]
+kctl aws s3 ls                   <bucket> [--region <r>] [--prefix <p>] [--delimiter <d>] [--page-token <tok>] [--max-results <n>] [--json]
+kctl aws s3 inspect              <bucket> [--region <r>] [--object <key>] [--json]
+kctl aws s3 audit                <AWS_SCOPE_FLAGS> [--min-severity <high|medium|low|info>] [--json]
+kctl aws s3 cat                  <bucket> <object> [--region <r>] [--max-bytes <n>] [--json]
+kctl aws s3 cp                   <src> <dst> [--region <r>] [--apply] [--json]
+kctl aws s3 rm                   <bucket> <object> [--region <r>] [--apply] [--json]
+kctl aws s3 harden               <bucket> [--region <r>] [--enforce-public-access-prevention] [--enable-versioning] [--kms-key <arn>] [--apply] [--json]
 
 # Configuration, profiles, completions & atomic single-binary update
 kctl config init | show [--json] | set <key> <value> | use-profile <name>

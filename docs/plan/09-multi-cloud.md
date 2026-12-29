@@ -220,7 +220,7 @@ crates/kctl-aws/src/
 ├── scope.rs        # Organizations recursive Org -> OU -> Account resolver
 ├── index.rs        # Resource Explorer 2 FleetIndex + RGTA GetResources fallback
 ├── waiter.rs       # Generic AWS client-side waiter emitting CloudOperationEvent
-└── services/       # (MC-1c) ec2.rs, rds.rs
+└── services/       # (MC-1c+) ec2.rs, rds.rs, s3.rs
 ```
 
 Key technical details:
@@ -245,8 +245,9 @@ Key technical details:
 2. **AWS services (`crates/kctl-aws/src/services/`)**:
    - **EC2 (`ec2.rs`)**: `DescribeInstances` (`ec2Query` XML), `TabularRow` columns (`sel`, `account`, `region`, `id`, `name`, `type`, `state`, `az`, `ip`, `tags`), dry-run + `--apply` mutations (`start`, `stop`, `reboot`) with waiter polling.
    - **RDS (`rds.rs`)**: `DescribeDBInstances` (`awsQuery` XML), maintenance-window & engine-version view (direct operational counterpart to GCP Cloud SQL `ma`), dry-run + `--apply` `ModifyDBInstance` maintenance-window update.
+   - **S3 (`s3.rs`)**: `restXml` + SigV4 multi-account bucket discovery (`ListBuckets` + regional posture hydration via `GetBucketLocation`, `GetPublicAccessBlock`, `GetBucketVersioning`, `GetBucketEncryption`, `GetBucketTagging`), paginated `ListObjectsV2`, bounded `<= 64 KiB` Range preview, streaming upload/download (including multipart upload), and dry-run hardening (`PutPublicAccessBlock`, `PutBucketVersioning`, `PutBucketEncryption`) / `DeleteObject` aligned with `kctl-cloud::storage`.
 3. **CLI (`crates/kctl-cli`)**:
-   - Add `kctl aws` subcommand behind Cargo feature `aws` (enabled by default in `kctl-cli`): `kctl aws resources`, `kctl aws ec2`, `kctl aws rds`.
+   - Add `kctl aws` subcommand behind Cargo feature `aws` (enabled by default in `kctl-cli`): `kctl aws resources`, `kctl aws ec2`, `kctl aws rds`, `kctl aws s3`.
    - Scope flags: `--org <id>`, `--ou <id>`, `-a/--account <id>`, `--accounts-file <path>`, `--region <r>` (repeatable), `--all-regions`, `--mode <m>`, `--json`, `--apply` / `--yes` (dry-run by default).
 4. **TUI (`crates/kctl-tui`)**:
    - Register `BTreeMap<CloudProvider, Arc<dyn ProviderBackend>>` alongside the existing GCP engine (strangler pattern: existing GCP views/snapshots remain byte-identical during transition).

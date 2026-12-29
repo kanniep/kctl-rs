@@ -61,6 +61,12 @@
 - [x] AI agent (`kctl-ai`): 4 metadata/hygiene/dry-run-only tools (`list_secrets`, `inspect_secret`, `audit_secrets`, `plan_secret_mutation`) with an enforced no-payload-access security boundary (no `access_secret`/`reveal_secret` tool, `add_version` rejected, zero write calls).
 - [ ] CLI & TUI surface: `kctl gcp secrets` subcommands and `:secrets` TUI view with explicit masked reveal UX and dry-run diff confirmation.
 
+### Milestone 7 — Multi-Scope Object Storage: GCS & AWS S3 — IN PROGRESS
+- [x] Neutral contracts (`kctl-cloud::storage`): `StorageBucket`, `StorageObject`, `ObjectPage`, `BucketPosture`, `ObjectPreview`, `StorageHardenPatch`, `StorageMutationPlan`, and deterministic posture auditing (`STORAGE_PUBLIC_ACCESS_NOT_ENFORCED`, `STORAGE_UNIFORM_ACCESS_DISABLED`, `STORAGE_VERSIONING_DISABLED`, `STORAGE_NO_CMEK`).
+- [x] GCS (`kctl-gcp::storage` + `GcsStorageAdapter` in `kctl-resources::storage`) & AWS S3 (`kctl-aws::services::s3`): multi-scope bucket discovery with non-fatal 403/404 warnings, paginated object browsing, bounded `<= 64 KiB` Range preview, streaming upload/download, and typed dry-run bucket hardening & object deletion.
+- [x] AI agent (`kctl-ai`): 4 storage tools (`list_storage`, `audit_storage`, `preview_storage`, `plan_storage_harden`) with enforced no-upload/no-delete/no-apply security boundary, `<= 64 KiB` redacted binary-safe previews, and zero write calls.
+- [ ] CLI & TUI surface: `kctl gcp storage` / `kctl aws s3` subcommands and `:storage` (`:gcs` / `:s3`) TUI drill-down, bounded preview, and dry-run hardening modals.
+
 ---
 
 ## 2. Phase 2+ Expansion Roadmap (Post-Phase 1)

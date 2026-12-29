@@ -201,3 +201,23 @@ Multi-scope Secret Manager inventory, deterministic hygiene auditing, and typed 
   - Supports `DisableVersion`, `EnableVersion`, `DestroyVersion`, `AddVersion`, and `UpdatePolicy` (`expireTime`, `rotationPeriod`, and label add/update/remove patches).
   - `plan_secret_mutations` computes `WillChange` / `Unchanged` / `NotApplicable` `PlannedChange` diffs without writing; `apply_secret_mutations` defaults to `dry_run: true` (0 writes) and executes only when explicitly applied.
   - **Zero payload logging:** `SecretPayload` redacts its `Debug` output to `"[REDACTED]"`, `SecretMutation` intentionally omits `Serialize`, and `AddVersion` diffs represent new payloads solely by their SHA-256 fingerprint and byte length (`sha256:<hex> (<N> bytes)`) — raw secret bytes never enter logs, diffs, or JSON reports.
+
+## 9. Domain 8: Multi-Scope Object Storage — GCS & AWS S3 (`:storage` / `kctl gcp storage` / `kctl aws s3`)
+
+Unified multi-scope object storage exploration, deterministic security posture auditing, bounded object preview, streaming transfers, and dry-run hardening across both GCP Cloud Storage (GCS) and AWS S3:
+
+- **Cloud-Neutral Storage Contracts (`kctl-cloud::storage`):**
+  - Shared types: `StorageProvider` (`Gcs | S3`), `StorageBucket`, `StorageObject`, `ObjectPage` (paginated objects + delimiter `prefixes` + `next_page_token`), `BucketPosture`, `StorageAuditConfig`, `StorageFinding`, `StorageHardenPatch`, `ObjectPreview`, `ObjectTransferPlan`, and `StorageMutationPlan`.
+  - **Deterministic Posture Rules (`audit_bucket_posture`):**
+    - `STORAGE_PUBLIC_ACCESS_NOT_ENFORCED` (High): GCS `publicAccessPrevention != "enforced"` or S3 Public Access Block not fully enabled.
+    - `STORAGE_UNIFORM_ACCESS_DISABLED` (Medium): GCS `uniformBucketLevelAccess` disabled (or legacy ACLs enabled).
+    - `STORAGE_VERSIONING_DISABLED` (Low): object versioning disabled on the bucket.
+    - `STORAGE_NO_CMEK` (Info): bucket uses provider-managed encryption instead of KMS/CMEK.
+- **GCS Adapter (`kctl-gcp::storage` + `GcsStorageAdapter` in `kctl-resources::storage`):**
+  - Multi-scope `discover_buckets` fans out GCS JSON API `GET /storage/v1/b?project=...` across `ScopeTree` projects under a bounded concurrency semaphore; HTTP `403`/`404` or disabled API on individual projects is surfaced as a non-fatal warning. Endpoint override for tests/emulators: `KCTL_STORAGE_ENDPOINT`.
+  - Paginated object browsing (`list_objects_page`) with `prefix`, `delimiter` (default `/`), `page_token`, and `max_results`.
+  - Bounded object preview (`preview_object`) via HTTP `Range` header capped at `<= 64 KiB` (`65,536` bytes), detecting binary content (`is_binary`) without buffering large objects into memory.
+  - Streaming upload/download via `tokio::fs` + `reqwest` streams (resumable upload for large GCS objects), plus typed dry-run `StorageMutationPlan` for bucket hardening (`publicAccessPrevention`, `uniformBucketLevelAccess`, `versioning`, `defaultKmsKeyName`) and object deletion (dry-run default; `--apply` required for writes).
+- **AWS S3 Adapter (`kctl-aws::services::s3`):**
+  - Multi-account bucket discovery via `restXml` + SigV4 (`ListBuckets` + regional posture hydration: `GetBucketLocation`, `GetPublicAccessBlock`, `GetBucketVersioning`, `GetBucketEncryption`, `GetBucketTagging`) with non-fatal `403`/`404` warnings per account/bucket.
+  - Paginated `ListObjectsV2` browsing, bounded `<= 64 KiB` Range preview, streaming upload/download (with multipart upload support), and typed dry-run hardening (`PutPublicAccessBlock`, `PutBucketVersioning`, `PutBucketEncryption`) and `DeleteObject`.

@@ -1739,6 +1739,7 @@ version = "0.3.2"
 dependencies = [
  "futures",
  "jiff",
+ "kctl-cloud",
  "kctl-core",
  "kctl-gcp",
  "kctl-resources",
