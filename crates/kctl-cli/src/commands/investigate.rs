@@ -5,6 +5,7 @@
 
 use clap::Args;
 use comfy_table::{Cell, Color, Table};
+use futures::stream::{self, StreamExt};
 use owo_colors::OwoColorize;
 
 use kctl_core::scope::ScopeArgs;
@@ -15,6 +16,9 @@ use kctl_resources::investigate::{InvestigateBases, Investigation, TriageGroup, 
 use kctl_resources::observability::Range;
 
 use super::obs::{discover_targets, parse_service, setup};
+
+/// Bounded concurrent fan-out for investigation, alert, and trace queries.
+const INVESTIGATE_CONCURRENCY: usize = 8;
 
 #[derive(Args, Clone)]
 pub struct InvestigateArgs {
@@ -175,6 +179,77 @@ fn render_investigation(inv: &Investigation, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn investigate_targets(
+    client: &kctl_gcp::GcpClient,
+    bases: &InvestigateBases,
+    targets: &[kctl_resources::observability::ObsTarget],
+    range: Range,
+    now: jiff::Timestamp,
+    min_latency: Option<u64>,
+) -> anyhow::Result<Vec<Investigation>> {
+    let mut results: Vec<(usize, Result<Investigation, kctl_gcp::GcpApiError>)> =
+        stream::iter(targets.iter().enumerate())
+            .map(|(idx, t)| async move {
+                let svc = service_name_of(t);
+                let res =
+                    investigate(client, bases, t, range, now, svc.as_deref(), min_latency).await;
+                (idx, res)
+            })
+            .buffer_unordered(INVESTIGATE_CONCURRENCY)
+            .collect()
+            .await;
+    results.sort_by_key(|(idx, _)| *idx);
+    let mut ordered = Vec::with_capacity(results.len());
+    for (_, res) in results {
+        ordered.push(res?);
+    }
+    Ok(ordered)
+}
+
+async fn fetch_alerts_for_projects(
+    client: &kctl_gcp::GcpClient,
+    base: &str,
+    projects: &[kctl_core::scope::ProjectNode],
+    state: &str,
+) -> Vec<kctl_gcp::monitoring::Alert> {
+    let mut per_project: Vec<(usize, Vec<kctl_gcp::monitoring::Alert>)> =
+        stream::iter(projects.iter().enumerate())
+            .map(|(idx, p)| async move {
+                let alerts = list_alerts(client, base, &p.project_id, Some(state), 100)
+                    .await
+                    .unwrap_or_default();
+                (idx, alerts)
+            })
+            .buffer_unordered(INVESTIGATE_CONCURRENCY)
+            .collect()
+            .await;
+    per_project.sort_by_key(|(idx, _)| *idx);
+    per_project.into_iter().flat_map(|(_, a)| a).collect()
+}
+
+async fn fetch_traces_for_targets(
+    client: &kctl_gcp::GcpClient,
+    base: &str,
+    targets: &[kctl_resources::observability::ObsTarget],
+    filter: &str,
+    start: &str,
+    end: &str,
+) -> Vec<kctl_gcp::trace::TraceSummary> {
+    let mut per_target: Vec<(usize, Vec<kctl_gcp::trace::TraceSummary>)> =
+        stream::iter(targets.iter().enumerate())
+            .map(|(idx, t)| async move {
+                let traces = list_traces(client, base, &t.project, filter, start, end, 50)
+                    .await
+                    .unwrap_or_default();
+                (idx, traces)
+            })
+            .buffer_unordered(INVESTIGATE_CONCURRENCY)
+            .collect()
+            .await;
+    per_target.sort_by_key(|(idx, _)| *idx);
+    per_target.into_iter().flat_map(|(_, tr)| tr).collect()
+}
+
 pub async fn run_investigate(args: InvestigateArgs, quota: Option<&str>) -> anyhow::Result<()> {
     let service = parse_service(&args.service)?;
     let range = Range::parse(&args.range).map_err(|e| anyhow::anyhow!(e))?;
@@ -185,18 +260,10 @@ pub async fn run_investigate(args: InvestigateArgs, quota: Option<&str>) -> anyh
     }
     let bases = InvestigateBases::default();
     let now = jiff::Timestamp::now();
-    for t in &targets {
-        let inv = investigate(
-            &client,
-            &bases,
-            t,
-            range,
-            now,
-            service_name_of(t).as_deref(),
-            args.min_latency,
-        )
-        .await?;
-        render_investigation(&inv, args.json)?;
+    let investigations =
+        investigate_targets(&client, &bases, &targets, range, now, args.min_latency).await?;
+    for inv in &investigations {
+        render_investigation(inv, args.json)?;
     }
     Ok(())
 }
@@ -211,17 +278,8 @@ pub async fn run_errors(args: ErrorsArgs, quota: Option<&str>) -> anyhow::Result
     }
     let bases = InvestigateBases::default();
     let now = jiff::Timestamp::now();
-    for t in &targets {
-        let inv = investigate(
-            &client,
-            &bases,
-            t,
-            range,
-            now,
-            service_name_of(t).as_deref(),
-            None,
-        )
-        .await?;
+    let investigations = investigate_targets(&client, &bases, &targets, range, now, None).await?;
+    for (t, inv) in targets.iter().zip(&investigations) {
         if args.json {
             println!(
                 "{}",
@@ -249,13 +307,7 @@ pub async fn run_errors(args: ErrorsArgs, quota: Option<&str>) -> anyhow::Result
 pub async fn run_alerts(args: AlertsArgs, quota: Option<&str>) -> anyhow::Result<()> {
     let (client, tree) = setup(&args.scope, quota).await?;
     let base = kctl_gcp::monitoring::monitoring_api_base();
-    let mut all = Vec::new();
-    for p in &tree.projects {
-        let alerts = list_alerts(&client, &base, &p.project_id, Some(&args.state), 100)
-            .await
-            .unwrap_or_default();
-        all.extend(alerts);
-    }
+    let all = fetch_alerts_for_projects(&client, &base, &tree.projects, &args.state).await;
     if args.json {
         println!(
             "{}",
@@ -295,21 +347,9 @@ pub async fn run_traces(args: TracesArgs, quota: Option<&str>) -> anyhow::Result
         .min_latency
         .map(|ms| format!("latency:{}ms", ms))
         .unwrap_or_default();
-    let mut all = Vec::new();
-    for t in &targets {
-        let traces = list_traces(
-            &client,
-            &base,
-            &t.project,
-            &filter,
-            &start.to_string(),
-            &now.to_string(),
-            50,
-        )
-        .await
-        .unwrap_or_default();
-        all.extend(traces);
-    }
+    let start_s = start.to_string();
+    let now_s = now.to_string();
+    let all = fetch_traces_for_targets(&client, &base, &targets, &filter, &start_s, &now_s).await;
     if args.json {
         println!(
             "{}",
@@ -339,24 +379,30 @@ pub async fn run_trace(args: TraceArgs, quota: Option<&str>) -> anyhow::Result<(
     let client =
         kctl_gcp::GcpClient::new(std::sync::Arc::new(kctl_gcp::TokenProvider::new()), quota_p)
             .await?;
-    let detail = get_trace(&client, &trace_api_base(), &args.project, &args.trace_id).await?;
-    let logs = if args.logs {
+    let trace_base = trace_api_base();
+    let (detail, logs) = if args.logs {
         let filter = format!(
             "trace=\"projects/{}/traces/{}\"",
             args.project, args.trace_id
         );
-        list_entries(
-            &client,
-            &logging_api_base(),
-            &args.project,
-            &filter,
-            "timestamp asc",
-            200,
-        )
-        .await
-        .unwrap_or_default()
+        let log_base = logging_api_base();
+        let (detail_res, logs_res) = tokio::join!(
+            get_trace(&client, &trace_base, &args.project, &args.trace_id),
+            list_entries(
+                &client,
+                &log_base,
+                &args.project,
+                &filter,
+                "timestamp asc",
+                200,
+            ),
+        );
+        (detail_res?, logs_res.unwrap_or_default())
     } else {
-        vec![]
+        (
+            get_trace(&client, &trace_base, &args.project, &args.trace_id).await?,
+            vec![],
+        )
     };
     if args.json {
         println!(
@@ -413,4 +459,97 @@ pub async fn run_trace(args: TraceArgs, quota: Option<&str>) -> anyhow::Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[tokio::test]
+    async fn fetch_alerts_fans_out_across_projects_deterministically_with_partial_error() {
+        struct AlertResponder {
+            arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+
+        impl Respond for AlertResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                self.arrivals.lock().unwrap().push(Instant::now());
+                let p = request.url.path();
+                if p.contains("/proj-slow/") {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(90))
+                        .set_body_json(serde_json::json!({
+                            "alerts": [{
+                                "name": "projects/proj-slow/alerts/a-1",
+                                "state": "OPEN",
+                                "policyName": "SlowPolicy",
+                                "startTime": "2026-01-01T00:00:00Z"
+                            }]
+                        }))
+                } else if p.contains("/proj-denied/") {
+                    ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                        "error": { "code": 403, "message": "denied", "status": "PERMISSION_DENIED" }
+                    }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(5))
+                        .set_body_json(serde_json::json!({
+                            "alerts": [{
+                                "name": "projects/proj-fast/alerts/a-2",
+                                "state": "OPEN",
+                                "policyName": "FastPolicy",
+                                "startTime": "2026-01-01T00:01:00Z"
+                            }]
+                        }))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("GET"))
+            .respond_with(AlertResponder {
+                arrivals: Arc::clone(&arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        let client =
+            kctl_gcp::GcpClient::new(Arc::new(kctl_gcp::TokenProvider::static_token("tok")), None)
+                .await
+                .unwrap()
+                .with_retry_delays(vec![]);
+
+        let mk_proj = |id: &str| kctl_core::scope::ProjectNode {
+            project_id: id.into(),
+            project_number: String::new(),
+            display_name: id.into(),
+            parent: None,
+            ancestry_path: vec![],
+            ancestry_ids: vec![],
+            labels: std::collections::BTreeMap::new(),
+            inferred_mode: None,
+        };
+        let projects = vec![
+            mk_proj("proj-slow"),
+            mk_proj("proj-denied"),
+            mk_proj("proj-fast"),
+        ];
+
+        let alerts = fetch_alerts_for_projects(&client, &server.uri(), &projects, "OPEN").await;
+        let policies: Vec<&str> = alerts.iter().map(|a| a.policy_name.as_str()).collect();
+        assert_eq!(policies, vec!["SlowPolicy", "FastPolicy"]);
+
+        let times = arrivals.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[2].duration_since(times[0]) < Duration::from_millis(85),
+            "expected concurrent alert fan-out, spread was {:?}",
+            times[2].duration_since(times[0])
+        );
+    }
 }

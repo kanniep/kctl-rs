@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use futures::stream::{self, StreamExt};
 use kctl_cloud::{
     BatchMutationReport, ChangeDisposition, CloudError, CloudProvider, ColumnSpec, ColumnWidth,
     FieldDiff, PlannedChange, ResourceId, ScanTarget, SortVal, TabularRow, TimingStats,
@@ -219,6 +220,9 @@ pub fn plan_maintenance_window(instances: &[RdsInstance], new_window: &str) -> V
         .collect()
 }
 
+/// Bounded concurrent fan-out for RDS mutation writes.
+const APPLY_CONCURRENCY: usize = 4;
+
 /// Execute (or dry-run) planned RDS maintenance-window updates.
 pub async fn apply_maintenance_windows(
     client: &AwsClient,
@@ -256,40 +260,59 @@ pub async fn apply_maintenance_windows(
         };
     }
 
+    let trimmed_window = new_window.trim().to_string();
+    let to_apply: Vec<(usize, &PlannedChange)> = plans
+        .iter()
+        .enumerate()
+        .filter(|(_, plan)| plan.disposition == ChangeDisposition::WillChange)
+        .collect();
+
+    let outcomes: BTreeMap<usize, (Result<(), CloudError>, f64)> = stream::iter(to_apply)
+        .map(|(idx, plan)| {
+            let win = trimmed_window.clone();
+            async move {
+                let item_start = Instant::now();
+                let params = vec![
+                    ("Action".to_string(), "ModifyDBInstance".to_string()),
+                    ("Version".to_string(), "2014-10-31".to_string()),
+                    (
+                        "DBInstanceIdentifier".to_string(),
+                        plan.resource_id.name.clone(),
+                    ),
+                    ("PreferredMaintenanceWindow".to_string(), win),
+                    (
+                        "ApplyImmediately".to_string(),
+                        if apply_immediately { "true" } else { "false" }.to_string(),
+                    ),
+                ];
+                let res = client
+                    .query_xml(
+                        "rds",
+                        &plan.resource_id.location,
+                        &params,
+                        Some(&plan.resource_id.project),
+                    )
+                    .await
+                    .map(|_| ());
+                (idx, (res, item_start.elapsed().as_secs_f64()))
+            }
+        })
+        .buffer_unordered(APPLY_CONCURRENCY)
+        .collect()
+        .await;
+
     let mut applied_count = 0usize;
-    for plan in plans {
+    let mut durations = Vec::new();
+    for (idx, plan) in plans.iter().enumerate() {
         if plan.disposition != ChangeDisposition::WillChange {
             *counts.entry("skipped".into()).or_insert(0) += 1;
             results.push(serde_json::to_value(plan).unwrap_or(Value::Null));
             continue;
         }
-        let params = vec![
-            ("Action".to_string(), "ModifyDBInstance".to_string()),
-            ("Version".to_string(), "2014-10-31".to_string()),
-            (
-                "DBInstanceIdentifier".to_string(),
-                plan.resource_id.name.clone(),
-            ),
-            (
-                "PreferredMaintenanceWindow".to_string(),
-                new_window.trim().to_string(),
-            ),
-            (
-                "ApplyImmediately".to_string(),
-                if apply_immediately { "true" } else { "false" }.to_string(),
-            ),
-        ];
-        match client
-            .query_xml(
-                "rds",
-                &plan.resource_id.location,
-                &params,
-                Some(&plan.resource_id.project),
-            )
-            .await
-        {
-            Ok(_) => {
+        match outcomes.get(&idx) {
+            Some((Ok(()), secs)) => {
                 applied_count += 1;
+                durations.push(*secs);
                 *counts.entry("applied".into()).or_insert(0) += 1;
                 results.push(json!({
                     "resource_id": plan.resource_id,
@@ -297,7 +320,7 @@ pub async fn apply_maintenance_windows(
                     "status": "applied",
                 }));
             }
-            Err(e) => {
+            Some((Err(e), _)) => {
                 *counts.entry("failed".into()).or_insert(0) += 1;
                 warnings.push(format!("{}: {e}", plan.resource_id.display_key()));
                 results.push(json!({
@@ -307,8 +330,17 @@ pub async fn apply_maintenance_windows(
                     "error": e.to_string(),
                 }));
             }
+            None => {}
         }
     }
+
+    let min_seconds = durations.iter().copied().reduce(f64::min);
+    let max_seconds = durations.iter().copied().reduce(f64::max);
+    let avg_seconds = if durations.is_empty() {
+        None
+    } else {
+        Some(durations.iter().sum::<f64>() / durations.len() as f64)
+    };
 
     BatchMutationReport {
         service: "aws.rds".into(),
@@ -319,7 +351,9 @@ pub async fn apply_maintenance_windows(
         timing: Some(TimingStats {
             total_wall_seconds: start.elapsed().as_secs_f64(),
             completed_count: applied_count,
-            ..TimingStats::default()
+            min_seconds,
+            avg_seconds,
+            max_seconds,
         }),
     }
 }
@@ -418,5 +452,108 @@ mod tests {
         let applied =
             apply_maintenance_windows(&client, &plans, "sat:02:00-sat:03:00", false, true).await;
         assert_eq!(applied.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_rds_maintenance_fans_out_concurrently_preserving_order_and_skipped() {
+        use crate::auth::{AwsAuthConfig, AwsCredentialProvider, AwsCredentials};
+        use kctl_cloud::retry::RetrySchedule;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct RdsMutationResponder {
+            arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+
+        impl Respond for RdsMutationResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                self.arrivals.lock().unwrap().push(Instant::now());
+                let body = String::from_utf8_lossy(&request.body);
+                if body.contains("db-slow") {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(90))
+                        .set_body_string(r#"<ModifyDBInstanceResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/"/>"#)
+                } else if body.contains("db-denied") {
+                    ResponseTemplate::new(403).set_body_string(
+                        r#"<ErrorResponse><Error><Code>AccessDenied</Code><Message>denied</Message></Error></ErrorResponse>"#,
+                    )
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(5))
+                        .set_body_string(r#"<ModifyDBInstanceResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/"/>"#)
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(RdsMutationResponder {
+                arrivals: Arc::clone(&arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        kctl_cloud::http_pool::ensure_crypto_provider();
+        let http = reqwest::Client::new();
+        let auth = Arc::new(AwsCredentialProvider::new(
+            http.clone(),
+            AwsAuthConfig {
+                static_creds: Some(AwsCredentials {
+                    access_key_id: "AKIA1111111111111111".into(),
+                    secret_access_key: "secret".into(),
+                    session_token: None,
+                }),
+                ..AwsAuthConfig::default()
+            },
+        ));
+        let client = AwsClient::from_parts(http, auth)
+            .with_retry_schedule(RetrySchedule::fast_for_tests(1))
+            .with_endpoint_override("rds", server.uri());
+
+        let xml = r#"<DescribeDBInstancesResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/">
+          <DescribeDBInstancesResult><DBInstances>
+            <DBInstance><DBInstanceIdentifier>db-slow</DBInstanceIdentifier><Engine>postgres</Engine><EngineVersion>16.4</EngineVersion><DBInstanceClass>db.t4g.micro</DBInstanceClass><DBInstanceStatus>available</DBInstanceStatus><PreferredMaintenanceWindow>sun:03:00-sun:04:00</PreferredMaintenanceWindow></DBInstance>
+            <DBInstance><DBInstanceIdentifier>db-unchanged</DBInstanceIdentifier><Engine>postgres</Engine><EngineVersion>16.4</EngineVersion><DBInstanceClass>db.t4g.micro</DBInstanceClass><DBInstanceStatus>available</DBInstanceStatus><PreferredMaintenanceWindow>sat:02:00-sat:03:00</PreferredMaintenanceWindow></DBInstance>
+            <DBInstance><DBInstanceIdentifier>db-denied</DBInstanceIdentifier><Engine>postgres</Engine><EngineVersion>16.4</EngineVersion><DBInstanceClass>db.t4g.micro</DBInstanceClass><DBInstanceStatus>available</DBInstanceStatus><PreferredMaintenanceWindow>sun:03:00-sun:04:00</PreferredMaintenanceWindow></DBInstance>
+            <DBInstance><DBInstanceIdentifier>db-fast</DBInstanceIdentifier><Engine>postgres</Engine><EngineVersion>16.4</EngineVersion><DBInstanceClass>db.t4g.micro</DBInstanceClass><DBInstanceStatus>available</DBInstanceStatus><PreferredMaintenanceWindow>sun:03:00-sun:04:00</PreferredMaintenanceWindow></DBInstance>
+          </DBInstances></DescribeDBInstancesResult>
+        </DescribeDBInstancesResponse>"#;
+        let (rows, _) =
+            parse_describe_db_instances_xml(xml, "111111111111", "ap-southeast-1").unwrap();
+        let plans = plan_maintenance_window(&rows, "sat:02:00-sat:03:00");
+        let report =
+            apply_maintenance_windows(&client, &plans, "sat:02:00-sat:03:00", true, true).await;
+
+        assert_eq!(report.results.len(), 4);
+        assert_eq!(report.results[0]["resource_id"]["name"], "db-slow");
+        assert_eq!(report.results[0]["status"], "applied");
+        assert_eq!(report.results[1]["resource_id"]["name"], "db-unchanged");
+        assert_eq!(report.results[2]["resource_id"]["name"], "db-denied");
+        assert_eq!(report.results[2]["status"], "failed");
+        assert_eq!(report.results[3]["resource_id"]["name"], "db-fast");
+        assert_eq!(report.results[3]["status"], "applied");
+
+        assert_eq!(report.counts.get("applied").copied(), Some(2));
+        assert_eq!(report.counts.get("skipped").copied(), Some(1));
+        assert_eq!(report.counts.get("failed").copied(), Some(1));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("db-denied"));
+        let timing = report.timing.unwrap();
+        assert_eq!(timing.completed_count, 2);
+        assert!(timing.min_seconds.is_some());
+        assert!(timing.avg_seconds.is_some());
+        assert!(timing.max_seconds.is_some());
+
+        let times = arrivals.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[2].duration_since(times[0]) < Duration::from_millis(85),
+            "expected concurrent RDS mutation dispatch, spread was {:?}",
+            times[2].duration_since(times[0])
+        );
     }
 }

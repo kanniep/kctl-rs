@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use futures::stream::{self, StreamExt};
 use kctl_cloud::{
     BatchMutationReport, ChangeDisposition, CloudError, CloudProvider, ColumnSpec, ColumnWidth,
     FieldDiff, PlannedChange, ResourceId, ScanTarget, SortVal, TabularRow, TimingStats,
@@ -311,6 +312,9 @@ pub fn plan_instance_action(instances: &[Ec2Instance], action: Ec2Action) -> Vec
         .collect()
 }
 
+/// Bounded concurrent fan-out for EC2 mutation writes.
+const APPLY_CONCURRENCY: usize = 4;
+
 /// Execute (or dry-run) planned EC2 lifecycle mutations.
 pub async fn apply_instance_actions(
     client: &AwsClient,
@@ -347,29 +351,47 @@ pub async fn apply_instance_actions(
         };
     }
 
+    let to_apply: Vec<(usize, &PlannedChange)> = plans
+        .iter()
+        .enumerate()
+        .filter(|(_, plan)| plan.disposition == ChangeDisposition::WillChange)
+        .collect();
+
+    let outcomes: BTreeMap<usize, (Result<(), CloudError>, f64)> = stream::iter(to_apply)
+        .map(|(idx, plan)| async move {
+            let item_start = Instant::now();
+            let params = vec![
+                ("Action".to_string(), action.api_action().to_string()),
+                ("Version".to_string(), "2016-11-15".to_string()),
+                ("InstanceId.1".to_string(), plan.resource_id.name.clone()),
+            ];
+            let res = client
+                .query_xml(
+                    "ec2",
+                    &plan.resource_id.location,
+                    &params,
+                    Some(&plan.resource_id.project),
+                )
+                .await
+                .map(|_| ());
+            (idx, (res, item_start.elapsed().as_secs_f64()))
+        })
+        .buffer_unordered(APPLY_CONCURRENCY)
+        .collect()
+        .await;
+
     let mut applied_count = 0usize;
-    for plan in plans {
+    let mut durations = Vec::new();
+    for (idx, plan) in plans.iter().enumerate() {
         if plan.disposition != ChangeDisposition::WillChange {
             *counts.entry("skipped".into()).or_insert(0) += 1;
             results.push(serde_json::to_value(plan).unwrap_or(Value::Null));
             continue;
         }
-        let params = vec![
-            ("Action".to_string(), action.api_action().to_string()),
-            ("Version".to_string(), "2016-11-15".to_string()),
-            ("InstanceId.1".to_string(), plan.resource_id.name.clone()),
-        ];
-        match client
-            .query_xml(
-                "ec2",
-                &plan.resource_id.location,
-                &params,
-                Some(&plan.resource_id.project),
-            )
-            .await
-        {
-            Ok(_) => {
+        match outcomes.get(&idx) {
+            Some((Ok(()), secs)) => {
                 applied_count += 1;
+                durations.push(*secs);
                 *counts.entry("applied".into()).or_insert(0) += 1;
                 results.push(json!({
                     "resource_id": plan.resource_id,
@@ -377,7 +399,7 @@ pub async fn apply_instance_actions(
                     "status": "applied",
                 }));
             }
-            Err(e) => {
+            Some((Err(e), _)) => {
                 *counts.entry("failed".into()).or_insert(0) += 1;
                 warnings.push(format!("{}: {e}", plan.resource_id.display_key()));
                 results.push(json!({
@@ -387,8 +409,17 @@ pub async fn apply_instance_actions(
                     "error": e.to_string(),
                 }));
             }
+            None => {}
         }
     }
+
+    let min_seconds = durations.iter().copied().reduce(f64::min);
+    let max_seconds = durations.iter().copied().reduce(f64::max);
+    let avg_seconds = if durations.is_empty() {
+        None
+    } else {
+        Some(durations.iter().sum::<f64>() / durations.len() as f64)
+    };
 
     BatchMutationReport {
         service: "aws.ec2".into(),
@@ -399,7 +430,9 @@ pub async fn apply_instance_actions(
         timing: Some(TimingStats {
             total_wall_seconds: start.elapsed().as_secs_f64(),
             completed_count: applied_count,
-            ..TimingStats::default()
+            min_seconds,
+            avg_seconds,
+            max_seconds,
         }),
     }
 }
@@ -501,5 +534,109 @@ mod tests {
             let applied = apply_instance_actions(&client, &plans, action, true).await;
             assert_eq!(applied.results.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn apply_ec2_actions_fans_out_concurrently_preserving_order_and_skipped() {
+        use crate::auth::{AwsAuthConfig, AwsCredentialProvider, AwsCredentials};
+        use kctl_cloud::retry::RetrySchedule;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct Ec2MutationResponder {
+            arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+
+        impl Respond for Ec2MutationResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                self.arrivals.lock().unwrap().push(Instant::now());
+                let body = String::from_utf8_lossy(&request.body);
+                if body.contains("i-slow") {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(90))
+                        .set_body_string(r#"<StopInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"/>"#)
+                } else if body.contains("i-denied") {
+                    ResponseTemplate::new(403).set_body_string(
+                        r#"<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors></Response>"#,
+                    )
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(5))
+                        .set_body_string(r#"<StopInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"/>"#)
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(Ec2MutationResponder {
+                arrivals: Arc::clone(&arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        kctl_cloud::http_pool::ensure_crypto_provider();
+        let http = reqwest::Client::new();
+        let auth = Arc::new(AwsCredentialProvider::new(
+            http.clone(),
+            AwsAuthConfig {
+                static_creds: Some(AwsCredentials {
+                    access_key_id: "AKIA1111111111111111".into(),
+                    secret_access_key: "secret".into(),
+                    session_token: None,
+                }),
+                ..AwsAuthConfig::default()
+            },
+        ));
+        let client = AwsClient::from_parts(http, auth)
+            .with_retry_schedule(RetrySchedule::fast_for_tests(1))
+            .with_endpoint_override("ec2", server.uri());
+
+        let xml = r#"<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+          <reservationSet><item><instancesSet>
+            <item><instanceId>i-slow</instanceId><instanceType>t3.micro</instanceType><instanceState><name>running</name></instanceState></item>
+            <item><instanceId>i-already-stopped</instanceId><instanceType>t3.micro</instanceType><instanceState><name>stopped</name></instanceState></item>
+            <item><instanceId>i-denied</instanceId><instanceType>t3.micro</instanceType><instanceState><name>running</name></instanceState></item>
+            <item><instanceId>i-fast</instanceId><instanceType>t3.micro</instanceType><instanceState><name>running</name></instanceState></item>
+          </instancesSet></item></reservationSet>
+        </DescribeInstancesResponse>"#;
+        let (rows, _) = parse_describe_instances_xml(xml, "111111111111", "us-east-1").unwrap();
+        let plans = plan_instance_action(&rows, Ec2Action::Stop);
+        let report = apply_instance_actions(&client, &plans, Ec2Action::Stop, true).await;
+
+        assert_eq!(report.results.len(), 4);
+        assert_eq!(report.results[0]["resource_id"]["name"], "i-slow");
+        assert_eq!(report.results[0]["status"], "applied");
+        assert_eq!(
+            report.results[1]["resource_id"]["name"],
+            "i-already-stopped"
+        );
+        assert_eq!(report.results[2]["resource_id"]["name"], "i-denied");
+        assert_eq!(report.results[2]["status"], "failed");
+        assert_eq!(report.results[3]["resource_id"]["name"], "i-fast");
+        assert_eq!(report.results[3]["status"], "applied");
+
+        assert_eq!(report.counts.get("applied").copied(), Some(2));
+        assert_eq!(report.counts.get("skipped").copied(), Some(1));
+        assert_eq!(report.counts.get("failed").copied(), Some(1));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("i-denied"));
+        let timing = report.timing.unwrap();
+        assert_eq!(timing.completed_count, 2);
+        assert!(timing.min_seconds.is_some());
+        assert!(timing.avg_seconds.is_some());
+        assert!(timing.max_seconds.is_some());
+
+        let times = arrivals.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[2].duration_since(times[0]) < Duration::from_millis(85),
+            "expected concurrent EC2 mutation dispatch, spread was {:?}",
+            times[2].duration_since(times[0])
+        );
     }
 }

@@ -9,10 +9,14 @@ use std::sync::Arc;
 
 use clap::{Args, Subcommand, ValueEnum};
 use comfy_table::Table;
+use futures::stream::{self, StreamExt};
 use kctl_aws::services::{ec2, rds};
 use kctl_aws::{AwsAuthConfig, AwsBackend, AwsClient};
 use kctl_cloud::{CloudProvider, CloudScopeQuery, ProviderBackend, ScopeRoot};
 use kctl_core::config::{active_profile, load_config};
+
+/// Bounded concurrent fan-out for AWS CLI multi-target discovery reads.
+const AWS_CLI_CONCURRENCY: usize = 16;
 
 /// Shared AWS multi-account / multi-region scope flags.
 #[derive(Debug, Clone, Args, Default)]
@@ -184,11 +188,10 @@ pub async fn run(cmd: AwsCommand, readonly: bool) -> anyhow::Result<()> {
                 } else {
                     vec!["us-east-1".to_string()]
                 };
-                let mut instances = Vec::new();
-                for target in tree.scan_targets(&regions) {
-                    if let Ok(mut list) = ec2::list_instances(&client, &target).await {
-                        instances.append(&mut list);
-                    }
+                let targets = tree.scan_targets(&regions);
+                let (mut instances, warnings) = collect_ec2_instances(&client, &targets).await;
+                for w in &warnings {
+                    eprintln!("warning: {w}");
                 }
                 if !instance_ids.is_empty() {
                     instances.retain(|i| instance_ids.iter().any(|id| id == &i.instance_id));
@@ -229,11 +232,10 @@ pub async fn run(cmd: AwsCommand, readonly: bool) -> anyhow::Result<()> {
                 } else {
                     vec!["us-east-1".to_string()]
                 };
-                let mut dbs = Vec::new();
-                for target in tree.scan_targets(&regions) {
-                    if let Ok(mut list) = rds::list_db_instances(&client, &target).await {
-                        dbs.append(&mut list);
-                    }
+                let targets = tree.scan_targets(&regions);
+                let (dbs, warnings) = collect_rds_instances(&client, &targets).await;
+                for w in &warnings {
+                    eprintln!("warning: {w}");
                 }
                 let plans = rds::plan_maintenance_window(&dbs, &win);
                 let report =
@@ -255,6 +257,64 @@ pub async fn run(cmd: AwsCommand, readonly: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn collect_ec2_instances(
+    client: &AwsClient,
+    targets: &[kctl_cloud::ScanTarget],
+) -> (Vec<ec2::Ec2Instance>, Vec<String>) {
+    let mut per_target = stream::iter(targets.iter().enumerate())
+        .map(|(idx, target)| async move {
+            let res = ec2::list_instances(client, target).await;
+            (idx, target, res)
+        })
+        .buffer_unordered(AWS_CLI_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    per_target.sort_by_key(|(idx, _, _)| *idx);
+    let mut instances = Vec::new();
+    let mut warnings = Vec::new();
+    for (_, target, res) in per_target {
+        match res {
+            Ok(mut list) => instances.append(&mut list),
+            Err(e) => warnings.push(format!(
+                "{}/{}: {}",
+                target.account,
+                target.region.as_deref().unwrap_or("global"),
+                e
+            )),
+        }
+    }
+    (instances, warnings)
+}
+
+async fn collect_rds_instances(
+    client: &AwsClient,
+    targets: &[kctl_cloud::ScanTarget],
+) -> (Vec<rds::RdsInstance>, Vec<String>) {
+    let mut per_target = stream::iter(targets.iter().enumerate())
+        .map(|(idx, target)| async move {
+            let res = rds::list_db_instances(client, target).await;
+            (idx, target, res)
+        })
+        .buffer_unordered(AWS_CLI_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    per_target.sort_by_key(|(idx, _, _)| *idx);
+    let mut dbs = Vec::new();
+    let mut warnings = Vec::new();
+    for (_, target, res) in per_target {
+        match res {
+            Ok(mut list) => dbs.append(&mut list),
+            Err(e) => warnings.push(format!(
+                "{}/{}: {}",
+                target.account,
+                target.region.as_deref().unwrap_or("global"),
+                e
+            )),
+        }
+    }
+    (dbs, warnings)
 }
 
 fn render_view(
@@ -323,5 +383,100 @@ mod tests {
         };
         render_view(&ec2::EC2_VIEW, &batch, true).unwrap();
         render_view(&ec2::EC2_VIEW, &batch, false).unwrap();
+    }
+
+    #[tokio::test]
+    async fn collect_ec2_instances_fans_out_deterministically_with_partial_error() {
+        use kctl_aws::{AwsCredentialProvider, AwsCredentials};
+        use kctl_cloud::ScanTarget;
+        use kctl_cloud::retry::RetrySchedule;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct Ec2ListResponder {
+            arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+
+        impl Respond for Ec2ListResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                self.arrivals.lock().unwrap().push(Instant::now());
+                let auth = request
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth.contains("/us-east-1/") {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(90))
+                        .set_body_string(r#"<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><reservationSet><item><instancesSet><item><instanceId>i-east</instanceId><instanceType>t3.micro</instanceType><instanceState><name>running</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"#)
+                } else if auth.contains("/eu-west-1/") {
+                    ResponseTemplate::new(403).set_body_string(
+                        r#"<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors></Response>"#,
+                    )
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(5))
+                        .set_body_string(r#"<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><reservationSet><item><instancesSet><item><instanceId>i-ap</instanceId><instanceType>t3.micro</instanceType><instanceState><name>running</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"#)
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(Ec2ListResponder {
+                arrivals: Arc::clone(&arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        kctl_cloud::http_pool::ensure_crypto_provider();
+        let http = reqwest::Client::new();
+        let auth = Arc::new(AwsCredentialProvider::new(
+            http.clone(),
+            AwsAuthConfig {
+                static_creds: Some(AwsCredentials {
+                    access_key_id: "AKIA1111111111111111".into(),
+                    secret_access_key: "secret".into(),
+                    session_token: None,
+                }),
+                ..AwsAuthConfig::default()
+            },
+        ));
+        let client = AwsClient::from_parts(http, auth)
+            .with_retry_schedule(RetrySchedule::fast_for_tests(1))
+            .with_endpoint_override("ec2", server.uri());
+
+        let targets = vec![
+            ScanTarget {
+                account: "111111111111".into(),
+                region: Some("us-east-1".into()),
+            },
+            ScanTarget {
+                account: "111111111111".into(),
+                region: Some("eu-west-1".into()),
+            },
+            ScanTarget {
+                account: "111111111111".into(),
+                region: Some("ap-southeast-1".into()),
+            },
+        ];
+
+        let (instances, warnings) = collect_ec2_instances(&client, &targets).await;
+        let ids: Vec<&str> = instances.iter().map(|i| i.instance_id.as_str()).collect();
+        assert_eq!(ids, vec!["i-east", "i-ap"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("eu-west-1"));
+
+        let times = arrivals.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[2].duration_since(times[0]) < Duration::from_millis(85),
+            "expected concurrent AWS CLI fan-out, spread was {:?}",
+            times[2].duration_since(times[0])
+        );
     }
 }

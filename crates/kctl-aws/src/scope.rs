@@ -4,8 +4,9 @@
 //! ListAccountsForParent, DescribeAccount}`. Denied OUs surface as non-fatal
 //! [CloudScopeWarning]s so sibling OUs and accounts always complete.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use kctl_cloud::{
     AccountNode, CloudError, CloudHierarchyNode, CloudNodeKind, CloudProvider, CloudScopeQuery,
     CloudScopeTree, CloudScopeWarning, FleetScope, ScopeRoot,
@@ -13,6 +14,9 @@ use kctl_cloud::{
 use serde_json::{Value, json};
 
 use crate::client::AwsClient;
+
+/// Bounded concurrent fan-out for Organizations OU & account discovery.
+const DEFAULT_SCOPE_CONCURRENCY: usize = 16;
 
 /// Options controlling AWS scope resolution.
 #[derive(Debug, Clone, Default)]
@@ -33,109 +37,116 @@ pub async fn resolve_aws_scope(
     };
     let mut seen_accounts = BTreeSet::new();
 
+    enum RootEntry {
+        Walk {
+            kind: CloudNodeKind,
+            id: String,
+            display_name: String,
+            recursive: bool,
+        },
+        Unit(String),
+        Warning(CloudScopeWarning),
+    }
+
+    let mut entries = Vec::new();
     if query.roots.is_empty() && query.accessible {
         // Discover from Organization root(s).
         let roots = list_org_roots(client).await?;
         for (root_id, root_name) in roots {
-            let mut node = CloudHierarchyNode {
+            entries.push(RootEntry::Walk {
                 kind: CloudNodeKind::Management,
-                id: root_id.clone(),
-                display_name: root_name.clone(),
-                children: Vec::new(),
-            };
-            walk_parent(
-                client,
-                &root_id,
-                &[root_name],
-                std::slice::from_ref(&root_id),
-                query.recursive,
-                &mut node.children,
-                &mut tree.accounts,
-                &mut seen_accounts,
-                &mut tree.warnings,
-            )
-            .await;
-            tree.fleet_roots.push(FleetScope {
-                path: root_id,
-                region: opts.aggregator_region.clone(),
+                id: root_id,
+                display_name: root_name,
+                recursive: query.recursive,
             });
-            tree.roots.push(node);
         }
-        return Ok(tree);
-    }
-
-    for root in &query.roots {
-        match root {
-            ScopeRoot::Root(org_or_root_id) => {
-                // If caller passed "o-...", resolve its r-* root IDs via ListRoots.
-                let parent_ids = if org_or_root_id.starts_with("o-") {
-                    match list_org_roots(client).await {
-                        Ok(list) if !list.is_empty() => list,
-                        Ok(_) => vec![(org_or_root_id.clone(), org_or_root_id.clone())],
-                        Err(e) => {
-                            tree.warnings.push(CloudScopeWarning {
-                                scope: org_or_root_id.clone(),
-                                message: e.to_string(),
-                            });
-                            continue;
+    } else {
+        for root in &query.roots {
+            match root {
+                ScopeRoot::Root(org_or_root_id) => {
+                    // If caller passed "o-...", resolve its r-* root IDs via ListRoots.
+                    let parent_ids = if org_or_root_id.starts_with("o-") {
+                        match list_org_roots(client).await {
+                            Ok(list) if !list.is_empty() => list,
+                            Ok(_) => vec![(org_or_root_id.clone(), org_or_root_id.clone())],
+                            Err(e) => {
+                                entries.push(RootEntry::Warning(CloudScopeWarning {
+                                    scope: org_or_root_id.clone(),
+                                    message: e.to_string(),
+                                }));
+                                continue;
+                            }
                         }
-                    }
-                } else {
-                    vec![(org_or_root_id.clone(), org_or_root_id.clone())]
-                };
-
-                for (pid, pname) in parent_ids {
-                    let mut node = CloudHierarchyNode {
-                        kind: CloudNodeKind::Management,
-                        id: pid.clone(),
-                        display_name: pname.clone(),
-                        children: Vec::new(),
+                    } else {
+                        vec![(org_or_root_id.clone(), org_or_root_id.clone())]
                     };
-                    walk_parent(
-                        client,
-                        &pid,
-                        &[pname],
-                        std::slice::from_ref(&pid),
-                        true,
-                        &mut node.children,
-                        &mut tree.accounts,
-                        &mut seen_accounts,
-                        &mut tree.warnings,
-                    )
-                    .await;
-                    tree.fleet_roots.push(FleetScope {
-                        path: pid,
-                        region: opts.aggregator_region.clone(),
+                    for (pid, pname) in parent_ids {
+                        entries.push(RootEntry::Walk {
+                            kind: CloudNodeKind::Management,
+                            id: pid,
+                            display_name: pname,
+                            recursive: true,
+                        });
+                    }
+                }
+                ScopeRoot::Group(ou_id) => {
+                    entries.push(RootEntry::Walk {
+                        kind: CloudNodeKind::Group,
+                        id: ou_id.clone(),
+                        display_name: ou_id.clone(),
+                        recursive: query.recursive,
                     });
-                    tree.roots.push(node);
+                }
+                ScopeRoot::Unit(acct_id) => {
+                    entries.push(RootEntry::Unit(acct_id.clone()));
                 }
             }
-            ScopeRoot::Group(ou_id) => {
+        }
+    }
+
+    let seeds: Vec<(String, bool)> = entries
+        .iter()
+        .filter_map(|e| match e {
+            RootEntry::Walk { id, recursive, .. } => Some((id.clone(), *recursive)),
+            _ => None,
+        })
+        .collect();
+    let fetched = fetch_ou_graph(client, seeds, DEFAULT_SCOPE_CONCURRENCY).await;
+
+    for entry in entries {
+        match entry {
+            RootEntry::Walk {
+                kind,
+                id,
+                display_name,
+                recursive,
+            } => {
                 let mut node = CloudHierarchyNode {
-                    kind: CloudNodeKind::Group,
-                    id: ou_id.clone(),
-                    display_name: ou_id.clone(),
+                    kind,
+                    id: id.clone(),
+                    display_name: display_name.clone(),
                     children: Vec::new(),
                 };
-                walk_parent(
-                    client,
-                    ou_id,
-                    std::slice::from_ref(ou_id),
-                    std::slice::from_ref(ou_id),
-                    query.recursive,
+                let mut active_ancestors = BTreeSet::new();
+                build_subtree(
+                    &fetched,
+                    &id,
+                    &[display_name],
+                    std::slice::from_ref(&id),
+                    recursive,
+                    &mut active_ancestors,
                     &mut node.children,
                     &mut tree.accounts,
                     &mut seen_accounts,
                     &mut tree.warnings,
-                )
-                .await;
+                );
                 tree.fleet_roots.push(FleetScope {
-                    path: ou_id.clone(),
+                    path: id,
                     region: opts.aggregator_region.clone(),
                 });
                 tree.roots.push(node);
             }
-            ScopeRoot::Unit(acct_id) => {
+            RootEntry::Unit(acct_id) => {
                 if seen_accounts.insert(acct_id.clone()) {
                     tree.accounts.push(AccountNode {
                         id: acct_id.clone(),
@@ -155,11 +166,12 @@ pub async fn resolve_aws_scope(
                         children: vec![],
                     });
                     tree.fleet_roots.push(FleetScope {
-                        path: acct_id.clone(),
+                        path: acct_id,
                         region: opts.aggregator_region.clone(),
                     });
                 }
             }
+            RootEntry::Warning(w) => tree.warnings.push(w),
         }
     }
 
@@ -207,55 +219,144 @@ async fn list_org_roots(client: &AwsClient) -> Result<Vec<(String, String)>, Clo
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_parent<'a>(
-    client: &'a AwsClient,
-    parent_id: &'a str,
-    ancestry_path: &'a [String],
-    ancestry_ids: &'a [String],
-    recursive: bool,
-    children_out: &'a mut Vec<CloudHierarchyNode>,
-    accounts_out: &'a mut Vec<AccountNode>,
-    seen_accounts: &'a mut BTreeSet<String>,
-    warnings: &'a mut Vec<CloudScopeWarning>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    Box::pin(async move {
-        // 1. Direct child accounts
-        match list_accounts_for_parent(client, parent_id).await {
-            Ok(accts) => {
-                for acct in accts {
-                    if acct.status != "ACTIVE" {
-                        continue;
-                    }
-                    children_out.push(CloudHierarchyNode {
-                        kind: CloudNodeKind::Unit,
-                        id: acct.id.clone(),
-                        display_name: acct.display_name.clone(),
-                        children: vec![],
-                    });
-                    if seen_accounts.insert(acct.id.clone()) {
-                        accounts_out.push(AccountNode {
-                            ancestry_path: ancestry_path.to_vec(),
-                            ancestry_ids: ancestry_ids.to_vec(),
-                            ..acct
-                        });
-                    }
+struct ParentFetch {
+    accounts: Result<Vec<AccountNode>, String>,
+    ous: Option<Result<Vec<(String, String)>, String>>,
+}
+
+/// Bounded-concurrency OU graph fetch using `FuturesUnordered` with cycle detection.
+async fn fetch_ou_graph(
+    client: &AwsClient,
+    seeds: Vec<(String, bool)>,
+    concurrency: usize,
+) -> BTreeMap<String, ParentFetch> {
+    let limit = concurrency.max(1);
+
+    // Merge duplicate seeds so if any seed asks for recursive traversal, we fetch child OUs.
+    let mut seed_map: BTreeMap<String, bool> = BTreeMap::new();
+    let mut seed_order: Vec<String> = Vec::new();
+    for (id, recursive) in seeds {
+        match seed_map.get_mut(&id) {
+            Some(prev) => *prev = *prev || recursive,
+            None => {
+                seed_map.insert(id.clone(), recursive);
+                seed_order.push(id);
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut pending: VecDeque<(String, bool)> = VecDeque::new();
+    for id in seed_order {
+        let recursive = seed_map[&id];
+        if visited.insert(id.clone()) {
+            pending.push_back((id, recursive));
+        }
+    }
+
+    let mut in_flight = FuturesUnordered::new();
+    let mut fetched: BTreeMap<String, ParentFetch> = BTreeMap::new();
+
+    loop {
+        while in_flight.len() < limit {
+            let Some((pid, recursive)) = pending.pop_front() else {
+                break;
+            };
+            in_flight.push(async move {
+                let (accounts, ous) = if recursive {
+                    let (a, o) = tokio::join!(
+                        list_accounts_for_parent(client, &pid),
+                        list_ous_for_parent(client, &pid),
+                    );
+                    (
+                        a.map_err(|e| e.to_string()),
+                        Some(o.map_err(|e| e.to_string())),
+                    )
+                } else {
+                    let a = list_accounts_for_parent(client, &pid)
+                        .await
+                        .map_err(|e| e.to_string());
+                    (a, None)
+                };
+                (pid, ParentFetch { accounts, ous })
+            });
+        }
+
+        let Some((pid, parent_fetch)) = in_flight.next().await else {
+            break;
+        };
+
+        if let Some(Ok(ref child_ous)) = parent_fetch.ous {
+            for (ou_id, _) in child_ous {
+                if visited.insert(ou_id.clone()) {
+                    pending.push_back((ou_id.clone(), true));
                 }
             }
-            Err(e) => warnings.push(CloudScopeWarning {
-                scope: parent_id.to_string(),
-                message: e.to_string(),
-            }),
         }
+        fetched.insert(pid, parent_fetch);
+    }
 
-        if !recursive {
-            return;
+    fetched
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_subtree(
+    fetched: &BTreeMap<String, ParentFetch>,
+    parent_id: &str,
+    ancestry_path: &[String],
+    ancestry_ids: &[String],
+    recursive: bool,
+    active_ancestors: &mut BTreeSet<String>,
+    children_out: &mut Vec<CloudHierarchyNode>,
+    accounts_out: &mut Vec<AccountNode>,
+    seen_accounts: &mut BTreeSet<String>,
+    warnings: &mut Vec<CloudScopeWarning>,
+) {
+    if !active_ancestors.insert(parent_id.to_string()) {
+        return;
+    }
+
+    let Some(entry) = fetched.get(parent_id) else {
+        active_ancestors.remove(parent_id);
+        return;
+    };
+
+    // 1. Direct child accounts
+    match &entry.accounts {
+        Ok(accts) => {
+            for acct in accts {
+                if acct.status != "ACTIVE" {
+                    continue;
+                }
+                children_out.push(CloudHierarchyNode {
+                    kind: CloudNodeKind::Unit,
+                    id: acct.id.clone(),
+                    display_name: acct.display_name.clone(),
+                    children: vec![],
+                });
+                if seen_accounts.insert(acct.id.clone()) {
+                    accounts_out.push(AccountNode {
+                        ancestry_path: ancestry_path.to_vec(),
+                        ancestry_ids: ancestry_ids.to_vec(),
+                        ..acct.clone()
+                    });
+                }
+            }
         }
+        Err(msg) => warnings.push(CloudScopeWarning {
+            scope: parent_id.to_string(),
+            message: msg.clone(),
+        }),
+    }
 
+    if recursive && let Some(ous_res) = &entry.ous {
         // 2. Child OUs
-        match list_ous_for_parent(client, parent_id).await {
+        match ous_res {
             Ok(ous) => {
                 for (ou_id, ou_name) in ous {
+                    if active_ancestors.contains(ou_id) {
+                        continue;
+                    }
                     let mut ou_node = CloudHierarchyNode {
                         kind: CloudNodeKind::Group,
                         id: ou_id.clone(),
@@ -263,30 +364,32 @@ fn walk_parent<'a>(
                         children: Vec::new(),
                     };
                     let mut next_path = ancestry_path.to_vec();
-                    next_path.push(ou_name);
+                    next_path.push(ou_name.clone());
                     let mut next_ids = ancestry_ids.to_vec();
                     next_ids.push(ou_id.clone());
-                    walk_parent(
-                        client,
-                        &ou_id,
+                    build_subtree(
+                        fetched,
+                        ou_id,
                         &next_path,
                         &next_ids,
                         true,
+                        active_ancestors,
                         &mut ou_node.children,
                         accounts_out,
                         seen_accounts,
                         warnings,
-                    )
-                    .await;
+                    );
                     children_out.push(ou_node);
                 }
             }
-            Err(e) => warnings.push(CloudScopeWarning {
+            Err(msg) => warnings.push(CloudScopeWarning {
                 scope: parent_id.to_string(),
-                message: e.to_string(),
+                message: msg.clone(),
             }),
         }
-    })
+    }
+
+    active_ancestors.remove(parent_id);
 }
 
 async fn list_accounts_for_parent(
@@ -540,5 +643,191 @@ mod tests {
         assert_eq!(tree.accounts[1].ancestry_path, vec!["Root", "Production"]);
         assert_eq!(tree.warnings.len(), 1);
         assert_eq!(tree.warnings[0].scope, "ou-denied");
+    }
+
+    #[tokio::test]
+    async fn resolves_multi_ou_subtree_concurrently_with_deterministic_order() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        use wiremock::{Request, Respond};
+
+        struct OuResponder {
+            child_arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+
+        impl Respond for OuResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let target = request
+                    .headers
+                    .get("x-amz-target")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                let parent = body
+                    .get("ParentId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+
+                if target.ends_with("ListAccountsForParent") {
+                    if parent.starts_with("ou-") {
+                        self.child_arrivals.lock().unwrap().push(Instant::now());
+                    }
+                    match parent {
+                        "r-root" => ResponseTemplate::new(200).set_body_json(json!({
+                            "Accounts": [{ "Id": "100000000001", "Name": "root-acct", "Status": "ACTIVE" }]
+                        })),
+                        "ou-a" => ResponseTemplate::new(200)
+                            .set_delay(Duration::from_millis(90))
+                            .set_body_json(json!({
+                                "Accounts": [{ "Id": "200000000002", "Name": "acct-a", "Status": "ACTIVE" }]
+                            })),
+                        "ou-b" => ResponseTemplate::new(400).set_body_json(json!({
+                            "__type": "AccessDeniedException",
+                            "message": "denied on ou-b"
+                        })),
+                        "ou-c" => ResponseTemplate::new(200)
+                            .set_delay(Duration::from_millis(5))
+                            .set_body_json(json!({
+                                "Accounts": [{ "Id": "300000000003", "Name": "acct-c", "Status": "ACTIVE" }]
+                            })),
+                        "ou-c1" => ResponseTemplate::new(200).set_body_json(json!({
+                            "Accounts": [{ "Id": "400000000004", "Name": "acct-c1", "Status": "ACTIVE" }]
+                        })),
+                        _ => ResponseTemplate::new(200).set_body_json(json!({ "Accounts": [] })),
+                    }
+                } else {
+                    match parent {
+                        "r-root" => ResponseTemplate::new(200).set_body_json(json!({
+                            "OrganizationalUnits": [
+                                { "Id": "ou-a", "Name": "Alpha" },
+                                { "Id": "ou-b", "Name": "Beta" },
+                                { "Id": "ou-c", "Name": "Gamma" }
+                            ]
+                        })),
+                        "ou-c" => ResponseTemplate::new(200).set_body_json(json!({
+                            "OrganizationalUnits": [
+                                { "Id": "ou-c1", "Name": "GammaSub" }
+                            ]
+                        })),
+                        _ => ResponseTemplate::new(200)
+                            .set_body_json(json!({ "OrganizationalUnits": [] })),
+                    }
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let child_arrivals = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .respond_with(OuResponder {
+                child_arrivals: Arc::clone(&child_arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        let client = test_client(server.uri());
+        let query = CloudScopeQuery {
+            provider: Some(CloudProvider::Aws),
+            roots: vec![ScopeRoot::Root("r-root".into())],
+            recursive: true,
+            ..CloudScopeQuery::default()
+        };
+        let tree = resolve_aws_scope(&client, &query, &AwsScopeOptions::default())
+            .await
+            .unwrap();
+
+        let ids: Vec<&str> = tree.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "100000000001",
+                "200000000002",
+                "300000000003",
+                "400000000004"
+            ]
+        );
+        assert_eq!(
+            tree.accounts[3].ancestry_path,
+            vec!["r-root", "Gamma", "GammaSub"]
+        );
+        assert_eq!(tree.warnings.len(), 1);
+        assert_eq!(tree.warnings[0].scope, "ou-b");
+
+        // All 3 sibling OUs (ou-a, ou-b, ou-c) should arrive before ou-a's 90ms delay completes.
+        let times = child_arrivals.lock().unwrap();
+        assert!(times.len() >= 3);
+        assert!(
+            times[2].duration_since(times[0]) < Duration::from_millis(85),
+            "expected sibling OUs to be fetched concurrently, spread was {:?}",
+            times[2].duration_since(times[0])
+        );
+    }
+
+    #[tokio::test]
+    async fn handles_ou_cycle_without_infinite_loop() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(header(
+                "x-amz-target",
+                "AmazonOrganizationsV20161128.ListAccountsForParent",
+            ))
+            .and(body_partial_json(json!({ "ParentId": "ou-a" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Accounts": [{ "Id": "111111111111", "Name": "a", "Status": "ACTIVE" }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(header(
+                "x-amz-target",
+                "AmazonOrganizationsV20161128.ListOrganizationalUnitsForParent",
+            ))
+            .and(body_partial_json(json!({ "ParentId": "ou-a" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "OrganizationalUnits": [{ "Id": "ou-b", "Name": "B" }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(header(
+                "x-amz-target",
+                "AmazonOrganizationsV20161128.ListAccountsForParent",
+            ))
+            .and(body_partial_json(json!({ "ParentId": "ou-b" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Accounts": [{ "Id": "222222222222", "Name": "b", "Status": "ACTIVE" }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(header(
+                "x-amz-target",
+                "AmazonOrganizationsV20161128.ListOrganizationalUnitsForParent",
+            ))
+            .and(body_partial_json(json!({ "ParentId": "ou-b" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "OrganizationalUnits": [{ "Id": "ou-a", "Name": "A-cycle" }]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(server.uri());
+        let query = CloudScopeQuery {
+            provider: Some(CloudProvider::Aws),
+            roots: vec![ScopeRoot::Group("ou-a".into())],
+            recursive: true,
+            ..CloudScopeQuery::default()
+        };
+        let tree = resolve_aws_scope(&client, &query, &AwsScopeOptions::default())
+            .await
+            .unwrap();
+
+        let ids: Vec<&str> = tree.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["111111111111", "222222222222"]);
+        assert!(tree.warnings.is_empty());
     }
 }

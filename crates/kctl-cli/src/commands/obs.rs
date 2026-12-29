@@ -5,6 +5,7 @@
 
 use clap::Args;
 use comfy_table::{Cell, Color, Table};
+use futures::stream::{self, StreamExt};
 use owo_colors::OwoColorize;
 
 use kctl_core::config::{active_profile, default_mode_map, load_config, resolve_quota_project};
@@ -16,6 +17,9 @@ use kctl_resources::observability::{
     self, ObsService, ObsTarget, Range, fetch_logs, fetch_metrics, target_from_ma, target_from_run,
 };
 use kctl_resources::{CloudRunAdapter, MaintenanceAdapter, ResourceAdapter, ServiceKind};
+
+/// Bounded concurrent fan-out for per-resource metrics and logs queries.
+const OBS_CONCURRENCY: usize = 8;
 
 #[derive(Args, Clone)]
 pub struct MetricsArgs {
@@ -154,6 +158,53 @@ fn fmt_val(v: Option<f64>, unit: &str) -> String {
     }
 }
 
+async fn fetch_metrics_for_targets<'a>(
+    client: &GcpClient,
+    mon_base: &str,
+    targets: &'a [ObsTarget],
+    range: Range,
+    now: jiff::Timestamp,
+) -> anyhow::Result<Vec<(&'a ObsTarget, Vec<observability::MetricSeries>)>> {
+    let mut per_target = stream::iter(targets.iter().enumerate())
+        .map(|(idx, t)| async move {
+            let res = fetch_metrics(client, mon_base, t, range, now).await;
+            (idx, t, res)
+        })
+        .buffer_unordered(OBS_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    per_target.sort_by_key(|(idx, _, _)| *idx);
+    let mut out = Vec::with_capacity(per_target.len());
+    for (_, t, res) in per_target {
+        out.push((t, res?));
+    }
+    Ok(out)
+}
+
+async fn fetch_logs_for_targets<'a>(
+    client: &GcpClient,
+    log_base: &str,
+    targets: &'a [ObsTarget],
+    severity: Option<&str>,
+    text: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Vec<(&'a ObsTarget, Vec<kctl_gcp::logging::LogEntry>)>> {
+    let mut per_target = stream::iter(targets.iter().enumerate())
+        .map(|(idx, t)| async move {
+            let res = fetch_logs(client, log_base, t, severity, text, limit).await;
+            (idx, t, res)
+        })
+        .buffer_unordered(OBS_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    per_target.sort_by_key(|(idx, _, _)| *idx);
+    let mut out = Vec::with_capacity(per_target.len());
+    for (_, t, res) in per_target {
+        out.push((t, res?));
+    }
+    Ok(out)
+}
+
 pub async fn run_metrics(args: MetricsArgs, quota_flag: Option<&str>) -> anyhow::Result<()> {
     let service = parse_service(&args.service)?;
     let range = Range::parse(&args.range).map_err(|e| anyhow::anyhow!(e))?;
@@ -164,11 +215,7 @@ pub async fn run_metrics(args: MetricsArgs, quota_flag: Option<&str>) -> anyhow:
     }
     let (mon_base, _) = observability::default_bases();
     let now = jiff::Timestamp::now();
-    let mut resources = Vec::new();
-    for t in &targets {
-        let series = fetch_metrics(&client, &mon_base, t, range, now).await?;
-        resources.push((t, series));
-    }
+    let resources = fetch_metrics_for_targets(&client, &mon_base, &targets, range, now).await?;
 
     if args.json {
         let out = serde_json::json!({
@@ -241,19 +288,15 @@ pub async fn run_logs(args: LogsArgs, quota_flag: Option<&str>) -> anyhow::Resul
         anyhow::bail!("no {} resources found in scope", args.service);
     }
     let (_, log_base) = observability::default_bases();
-    let mut all = Vec::new();
-    for t in &targets {
-        let entries = fetch_logs(
-            &client,
-            &log_base,
-            t,
-            args.severity.as_deref(),
-            args.text.as_deref(),
-            args.limit,
-        )
-        .await?;
-        all.push((t, entries));
-    }
+    let all = fetch_logs_for_targets(
+        &client,
+        &log_base,
+        &targets,
+        args.severity.as_deref(),
+        args.text.as_deref(),
+        args.limit,
+    )
+    .await?;
 
     if args.json {
         let out = serde_json::json!({
@@ -289,4 +332,90 @@ pub async fn run_logs(args: LogsArgs, quota_flag: Option<&str>) -> anyhow::Resul
     let total: usize = all.iter().map(|(_, e)| e.len()).sum();
     println!("{total} entries across {} resources", all.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[tokio::test]
+    async fn fetch_logs_fans_out_across_targets_preserving_deterministic_order() {
+        struct LogResponder {
+            arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+
+        impl Respond for LogResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                self.arrivals.lock().unwrap().push(Instant::now());
+                let body = String::from_utf8_lossy(&request.body);
+                if body.contains("svc-slow") {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(90))
+                        .set_body_json(serde_json::json!({
+                            "entries": [{
+                                "timestamp": "2026-01-01T00:00:00Z",
+                                "severity": "ERROR",
+                                "textPayload": "slow-entry"
+                            }]
+                        }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(5))
+                        .set_body_json(serde_json::json!({
+                            "entries": [{
+                                "timestamp": "2026-01-01T00:00:01Z",
+                                "severity": "INFO",
+                                "textPayload": "fast-entry"
+                            }]
+                        }))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .respond_with(LogResponder {
+                arrivals: Arc::clone(&arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        let client = GcpClient::new(Arc::new(TokenProvider::static_token("tok")), None)
+            .await
+            .unwrap()
+            .with_retry_delays(vec![]);
+
+        let mk = |name: &str| ObsTarget {
+            service: ObsService::Run,
+            project: "demo-proj".into(),
+            location: "us-central1".into(),
+            resource_type: "cloud_run_revision".into(),
+            display: name.into(),
+            labels: BTreeMap::from([("service_name".into(), name.into())]),
+        };
+        let targets = vec![mk("svc-slow"), mk("svc-fast")];
+
+        let all = fetch_logs_for_targets(&client, &server.uri(), &targets, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0.display, "svc-slow");
+        assert_eq!(all[0].1[0].message, "slow-entry");
+        assert_eq!(all[1].0.display, "svc-fast");
+        assert_eq!(all[1].1[0].message, "fast-entry");
+
+        let times = arrivals.lock().unwrap();
+        assert_eq!(times.len(), 2);
+        assert!(
+            times[1].duration_since(times[0]) < Duration::from_millis(85),
+            "expected concurrent log fan-out, spread was {:?}",
+            times[1].duration_since(times[0])
+        );
+    }
 }

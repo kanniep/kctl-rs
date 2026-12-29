@@ -7,10 +7,16 @@ use std::sync::Arc;
 
 use clap::{Args, Subcommand, ValueEnum};
 use comfy_table::Table;
+use futures::stream::{self, StreamExt};
 use kctl_cloud::{ChangeDisposition, CloudProvider, CloudScopeQuery, ProviderBackend, ScopeRoot};
 use kctl_core::config::{active_profile, load_config};
 use kctl_hwc::services::{ecs, rds};
 use kctl_hwc::{HwcBackend, HwcClient};
+
+/// Bounded concurrent fan-out for HWC CLI multi-region / multi-EP reads.
+const HWC_READ_CONCURRENCY: usize = 16;
+/// Bounded concurrent fan-out for HWC CLI mutations.
+const HWC_APPLY_CONCURRENCY: usize = 4;
 
 /// Shared Huawei Cloud scope flags.
 #[derive(Debug, Clone, Args, Default)]
@@ -181,18 +187,9 @@ pub async fn run(cmd: HwcCommand, readonly: bool) -> anyhow::Result<()> {
                 .resolve_scope(&scope.to_query(Some(hwc_cfg.default_enterprise_project.as_str())))
                 .await?;
 
-            let mut rows = Vec::new();
-            for region in &regions {
-                let pid = client
-                    .project_id_for_region(region)
-                    .await
-                    .unwrap_or_else(|| region.clone());
-                for acct in &tree.accounts {
-                    match ecs::list_ecs_servers(&client, region, &pid, Some(&acct.id)).await {
-                        Ok(mut list) => rows.append(&mut list),
-                        Err(e) => eprintln!("warning: {region}/{}: {}", acct.id, e.message),
-                    }
-                }
+            let (rows, warnings) = collect_ecs_servers(&client, &regions, &tree.accounts).await;
+            for w in &warnings {
+                eprintln!("warning: {w}");
             }
 
             if let Some(act) = action {
@@ -217,17 +214,35 @@ pub async fn run(cmd: HwcCommand, readonly: bool) -> anyhow::Result<()> {
                     }
                 }
                 if apply {
-                    for (row, c) in rows.iter().zip(&changes) {
-                        if c.disposition == ChangeDisposition::WillChange {
-                            let _ = ecs::apply_ecs_action(
-                                &client,
-                                &row.region,
-                                &row.project_id,
-                                &row.id,
-                                act,
-                            )
-                            .await?;
-                        }
+                    let to_apply: Vec<(usize, &ecs::EcsServerRow)> = rows
+                        .iter()
+                        .zip(&changes)
+                        .enumerate()
+                        .filter(|(_, (_, c))| c.disposition == ChangeDisposition::WillChange)
+                        .map(|(idx, (row, _))| (idx, row))
+                        .collect();
+                    let mut outcomes: Vec<(usize, Result<String, kctl_cloud::CloudError>)> =
+                        stream::iter(to_apply)
+                            .map(|(idx, row)| {
+                                let client = Arc::clone(&client);
+                                async move {
+                                    let res = ecs::apply_ecs_action(
+                                        &client,
+                                        &row.region,
+                                        &row.project_id,
+                                        &row.id,
+                                        act,
+                                    )
+                                    .await;
+                                    (idx, res)
+                                }
+                            })
+                            .buffer_unordered(HWC_APPLY_CONCURRENCY)
+                            .collect()
+                            .await;
+                    outcomes.sort_by_key(|(idx, _)| *idx);
+                    for (_, res) in outcomes {
+                        let _ = res?;
                     }
                 }
             } else if scope.json {
@@ -269,16 +284,9 @@ pub async fn run(cmd: HwcCommand, readonly: bool) -> anyhow::Result<()> {
                 .resolve_scope(&scope.to_query(Some(hwc_cfg.default_enterprise_project.as_str())))
                 .await?;
 
-            let mut rows = Vec::new();
-            for region in &regions {
-                let pid = client
-                    .project_id_for_region(region)
-                    .await
-                    .unwrap_or_else(|| region.clone());
-                match rds::list_rds_instances(&client, region, &pid).await {
-                    Ok(mut list) => rows.append(&mut list),
-                    Err(e) => eprintln!("warning: {region}: {}", e.message),
-                }
+            let (rows, warnings) = collect_rds_instances(&client, &regions).await;
+            for w in &warnings {
+                eprintln!("warning: {w}");
             }
 
             if let (Some(st), Some(et)) = (start_time, end_time) {
@@ -302,18 +310,38 @@ pub async fn run(cmd: HwcCommand, readonly: bool) -> anyhow::Result<()> {
                     }
                 }
                 if apply {
-                    for (row, c) in rows.iter().zip(&changes) {
-                        if c.disposition == ChangeDisposition::WillChange {
-                            rds::apply_rds_maintenance(
-                                &client,
-                                &row.region,
-                                &row.project_id,
-                                &row.id,
-                                &st,
-                                &et,
-                            )
-                            .await?;
-                        }
+                    let to_apply: Vec<(usize, &rds::HwcRdsRow)> = rows
+                        .iter()
+                        .zip(&changes)
+                        .enumerate()
+                        .filter(|(_, (_, c))| c.disposition == ChangeDisposition::WillChange)
+                        .map(|(idx, (row, _))| (idx, row))
+                        .collect();
+                    let st_ref = st.as_str();
+                    let et_ref = et.as_str();
+                    let mut outcomes: Vec<(usize, Result<(), kctl_cloud::CloudError>)> =
+                        stream::iter(to_apply)
+                            .map(|(idx, row)| {
+                                let client = Arc::clone(&client);
+                                async move {
+                                    let res = rds::apply_rds_maintenance(
+                                        &client,
+                                        &row.region,
+                                        &row.project_id,
+                                        &row.id,
+                                        st_ref,
+                                        et_ref,
+                                    )
+                                    .await;
+                                    (idx, res)
+                                }
+                            })
+                            .buffer_unordered(HWC_APPLY_CONCURRENCY)
+                            .collect()
+                            .await;
+                    outcomes.sort_by_key(|(idx, _)| *idx);
+                    for (_, res) in outcomes {
+                        res?;
                     }
                 }
             } else if scope.json {
@@ -341,6 +369,73 @@ pub async fn run(cmd: HwcCommand, readonly: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn collect_ecs_servers(
+    client: &HwcClient,
+    regions: &[String],
+    accounts: &[kctl_cloud::AccountNode],
+) -> (Vec<ecs::EcsServerRow>, Vec<String>) {
+    let mut pairs: Vec<(usize, String, String, String)> = Vec::new();
+    for region in regions {
+        let pid = client
+            .project_id_for_region(region)
+            .await
+            .unwrap_or_else(|| region.clone());
+        for acct in accounts {
+            let idx = pairs.len();
+            pairs.push((idx, region.clone(), pid.clone(), acct.id.clone()));
+        }
+    }
+
+    let mut per_pair = stream::iter(pairs)
+        .map(|(idx, region, pid, acct_id)| async move {
+            let res = ecs::list_ecs_servers(client, &region, &pid, Some(&acct_id)).await;
+            (idx, region, acct_id, res)
+        })
+        .buffer_unordered(HWC_READ_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    per_pair.sort_by_key(|(idx, _, _, _)| *idx);
+
+    let mut rows = Vec::new();
+    let mut warnings = Vec::new();
+    for (_, region, acct_id, res) in per_pair {
+        match res {
+            Ok(mut list) => rows.append(&mut list),
+            Err(e) => warnings.push(format!("{region}/{acct_id}: {}", e.message)),
+        }
+    }
+    (rows, warnings)
+}
+
+async fn collect_rds_instances(
+    client: &HwcClient,
+    regions: &[String],
+) -> (Vec<rds::HwcRdsRow>, Vec<String>) {
+    let mut per_region = stream::iter(regions.iter().cloned().enumerate())
+        .map(|(idx, region)| async move {
+            let pid = client
+                .project_id_for_region(&region)
+                .await
+                .unwrap_or_else(|| region.clone());
+            let res = rds::list_rds_instances(client, &region, &pid).await;
+            (idx, region, res)
+        })
+        .buffer_unordered(HWC_READ_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    per_region.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut rows = Vec::new();
+    let mut warnings = Vec::new();
+    for (_, region, res) in per_region {
+        match res {
+            Ok(mut list) => rows.append(&mut list),
+            Err(e) => warnings.push(format!("{region}: {}", e.message)),
+        }
+    }
+    (rows, warnings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +454,109 @@ mod tests {
 
         let fallback = HwcScopeArgs::default().to_query(Some("0"));
         assert_eq!(fallback.roots.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn collect_ecs_servers_fans_out_across_regions_and_eps_deterministically() {
+        use kctl_cloud::AccountNode;
+        use kctl_cloud::http_pool::{HttpPoolOptions, build_http_client};
+        use kctl_hwc::{HwcAuthMode, HwcAuthProvider};
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct EcsResponder {
+            arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+
+        impl Respond for EcsResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                self.arrivals.lock().unwrap().push(Instant::now());
+                let p = request.url.path();
+                if p.contains("/ap-southeast-1/") {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(90))
+                        .set_body_json(serde_json::json!({
+                            "servers": [{
+                                "id": "ecs-1",
+                                "name": "web-sg",
+                                "status": "ACTIVE",
+                                "enterprise_project_id": "ep-1",
+                                "flavor": { "id": "s6.large.2" }
+                            }]
+                        }))
+                } else if p.contains("/ap-southeast-2/") {
+                    ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                        "error_code": "ECS.0001",
+                        "error_msg": "denied"
+                    }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(5))
+                        .set_body_json(serde_json::json!({
+                            "servers": [{
+                                "id": "ecs-3",
+                                "name": "web-bkk",
+                                "status": "ACTIVE",
+                                "enterprise_project_id": "ep-1",
+                                "flavor": { "id": "s6.large.2" }
+                            }]
+                        }))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("GET"))
+            .respond_with(EcsResponder {
+                arrivals: Arc::clone(&arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        let http = build_http_client(CloudProvider::Hwc, &HttpPoolOptions::default())
+            .await
+            .unwrap();
+        let auth = HwcAuthProvider::new(
+            http.clone(),
+            HwcAuthMode::Token {
+                token: "tok".into(),
+            },
+        );
+        let client = HwcClient::with_endpoint(http, auth, server.uri(), None);
+
+        let regions = vec![
+            "ap-southeast-1".into(),
+            "ap-southeast-2".into(),
+            "ap-southeast-3".into(),
+        ];
+        let accounts = vec![AccountNode {
+            id: "ep-1".into(),
+            aliases: vec![],
+            display_name: "ep-1".into(),
+            ancestry_path: vec![],
+            ancestry_ids: vec![],
+            tags: BTreeMap::new(),
+            inferred_mode: None,
+            status: "ACTIVE".into(),
+            provider_data: serde_json::Value::Null,
+        }];
+
+        let (rows, warnings) = collect_ecs_servers(&client, &regions, &accounts).await;
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["web-sg", "web-bkk"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ap-southeast-2/ep-1"));
+
+        let times = arrivals.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[2].duration_since(times[0]) < Duration::from_millis(85),
+            "expected concurrent HWC ECS fan-out, spread was {:?}",
+            times[2].duration_since(times[0])
+        );
     }
 }
