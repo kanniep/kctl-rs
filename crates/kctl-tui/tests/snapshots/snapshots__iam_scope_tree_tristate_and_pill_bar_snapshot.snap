@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.3.2 │ profile: demo │ q…│ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets ⠋ iam: 4 bindings, 4 principals, 2 roles "
+" kctl  0.3.2 │ profile:…│ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets  Storage ⠋ iam: 4 bindings, 4 principals, 2 roles "
 " IAM │ 1 Principals │ 2 Bindings │ 3 Roles │ mode: ExpandProjects (m)  checked: 1                                       "
 " Targets (1): project:demo-alpha                                                                                        "
 "┌ Scope Tree — Space toggle ─────────┐┌ Principals ────────────────────────────────────────────────────────────────────┐"

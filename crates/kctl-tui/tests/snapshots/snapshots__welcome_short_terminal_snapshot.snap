@@ -2,12 +2,12 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: "draw_sized(&mut app, 152, 9)"
 ---
-" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets 3 resources │ 3/3 shown │ 0 sel            "
+" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets  Storage 3 resources │ 3/3 shown │ 0 sel   "
 "┌ kctl — Choose a Service ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐"
 "│ Select a GCP service to explore (auto-discovers accessible scopes)                                                                                   │"
 "│┌ Services ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐│"
 "││  [1] Cloud Run            services & jobs, scaling, NAT, revisions                                                                                 ││"
 "│└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│"
-"│ 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · 6 IAM · 7 Secrets · P picker · : cmd · ? help                                                          │"
+"│ 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · 6 IAM · 7 Secrets · 8 Storage · P picker · : cmd · ? help                                              │"
 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
 " [j/k] move [Enter] open [1-7] service [P] scope picker [:] cmd [?] help [q] quit                                                                       "

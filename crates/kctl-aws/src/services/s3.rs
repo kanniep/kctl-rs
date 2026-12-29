@@ -1063,13 +1063,13 @@ impl S3StorageAdapter {
             });
         }
 
-        let to_apply: Vec<(usize, &S3Mutation, &PlannedChange)> = plan
+        let to_apply: Vec<(usize, S3Mutation, PlannedChange)> = plan
             .mutations
             .iter()
             .zip(plan.changes.iter())
             .enumerate()
             .filter(|(_, (_, ch))| ch.disposition == ChangeDisposition::WillChange)
-            .map(|(i, (m, ch))| (i, m, ch))
+            .map(|(i, (m, ch))| (i, m.clone(), ch.clone()))
             .collect();
 
         let outcomes: BTreeMap<usize, (Result<Value, CloudError>, f64)> = stream::iter(to_apply)
@@ -1077,7 +1077,7 @@ impl S3StorageAdapter {
                 let client = Arc::clone(&self.client);
                 async move {
                     let item_start = Instant::now();
-                    let res = match mutation {
+                    let res = match &mutation {
                         S3Mutation::UploadObject {
                             account,
                             region,

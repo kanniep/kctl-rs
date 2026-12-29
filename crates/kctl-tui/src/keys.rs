@@ -9,7 +9,9 @@ use tui_input::backend::crossterm::EventHandler;
 use crate::app::{
     Action, App, ColDrag, Focus, FormKind, IamFormKind, IamTab, InputMode, Modal, ResizeDrag,
     ScreenMode, SecretDetailState, SecretFormKind, SecretFormState, SecretRevealState, SecretsTab,
-    ViewKind, parse_add_version_path, parse_command, parse_policy_update_form,
+    StorageDownloadForm, StorageHardenForm, StorageObjectEntry, StorageTab, StorageUploadForm,
+    ViewKind, next_severity_filter, parse_add_version_path, parse_command,
+    parse_policy_update_form,
 };
 use kctl_resources::maintenance::MaMutation;
 
@@ -116,14 +118,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Action {
             s.scroll = (s.scroll as i32 + delta).max(0) as u16;
             return Action::Nothing;
         }
-        Modal::Gcs(s) => {
-            let len = match &s.listing {
-                None => s.buckets.len(),
-                Some(l) => l.prefixes.len() + l.objects.len(),
-            };
-            if len > 0 {
-                s.selected = (s.selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
-            }
+        Modal::StorageUpload(_) | Modal::StorageHarden(_) | Modal::StorageDownload(_) => {
             return Action::Nothing;
         }
         _ => {}
@@ -336,32 +331,7 @@ fn modal_left_down(app: &mut App, mouse: MouseEvent, dbl: bool, area: Rect) -> A
                 }
             }
         }
-        Modal::Gcs(s) => {
-            let rect = crate::ui::popup(area, 80, 90);
-            let inner = Rect {
-                x: rect.x + 1,
-                y: rect.y + 1,
-                width: rect.width.saturating_sub(2),
-                height: rect.height.saturating_sub(2),
-            };
-            let len = match &s.listing {
-                None => s.buckets.len(),
-                Some(l) => l.prefixes.len() + l.objects.len(),
-            };
-            let h = usize::from(inner.height);
-            let scroll = if h > 0 && s.selected >= h {
-                s.selected - h + 1
-            } else {
-                0
-            };
-            if mouse.row >= inner.y && mouse.row < inner.bottom() {
-                let idx = scroll + usize::from(mouse.row - inner.y);
-                if idx < len {
-                    s.selected = idx;
-                    activate = dbl;
-                }
-            }
-        }
+
         _ => {}
     }
     if cancel {
@@ -385,7 +355,7 @@ fn handle_welcome_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('P') => return app.open_scope_picker(),
         KeyCode::Char('?') => app.help_open = true,
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char(c @ '1'..='7') => {
+        KeyCode::Char(c @ '1'..='8') => {
             let view = match c {
                 '1' => ViewKind::Run,
                 '2' => ViewKind::Sql,
@@ -393,7 +363,8 @@ fn handle_welcome_key(app: &mut App, key: KeyEvent) -> Action {
                 '4' => ViewKind::AlloyDb,
                 '5' => ViewKind::Cai,
                 '6' => ViewKind::Iam,
-                _ => ViewKind::Secrets,
+                '7' => ViewKind::Secrets,
+                _ => ViewKind::Storage,
             };
             return Action::SwitchView(view);
         }
@@ -462,8 +433,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if matches!(app.modal, Modal::Xray(_)) {
         return handle_xray_key(app, key);
     }
-    if matches!(app.modal, Modal::Gcs(_)) {
-        return handle_gcs_key(app, key);
+    if matches!(app.modal, Modal::StorageUpload(_)) {
+        return handle_storage_upload_key(app, key);
+    }
+    if matches!(app.modal, Modal::StorageHarden(_)) {
+        return handle_storage_harden_key(app, key);
+    }
+    if matches!(app.modal, Modal::StorageDownload(_)) {
+        return handle_storage_download_key(app, key);
     }
     if matches!(app.modal, Modal::Agent(_)) {
         return handle_agent_key(app, key);
@@ -525,7 +502,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         Modal::Investigate(_) => {}
         Modal::Explain(_) => {}
         Modal::Xray(_) => {}
-        Modal::Gcs(_) => {}
+        Modal::StorageUpload(_) | Modal::StorageHarden(_) | Modal::StorageDownload(_) => {}
         Modal::Agent(_) => {}
         Modal::ScopePicker(_) => {}
         Modal::ColumnPicker(_) => {}
@@ -675,6 +652,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                         if app.view == ViewKind::Secrets {
                             app.clear_secret_payload();
                             app.secrets.set_filter(String::new());
+                        } else if app.view == ViewKind::Storage {
+                            app.storage.clamp_selections("");
                         }
                     }
                     app.suggestions.clear();
@@ -710,6 +689,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                         if app.view == ViewKind::Secrets {
                             app.clear_secret_payload();
                             app.secrets.set_filter(app.filter_text.clone());
+                        } else if app.view == ViewKind::Storage {
+                            app.storage.clamp_selections(&app.filter_text);
                         }
                     } else {
                         app.refresh_suggestions();
@@ -748,6 +729,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if app.view == ViewKind::Secrets
         && matches!(app.modal, Modal::None)
         && let Some(action) = handle_secrets_key(app, key)
+    {
+        return action;
+    }
+
+    // Storage view: unified GCS + AWS S3 Buckets / Objects / Posture explorer.
+    if app.view == ViewKind::Storage
+        && matches!(app.modal, Modal::None)
+        && let Some(action) = handle_storage_key(app, key)
     {
         return action;
     }
@@ -862,6 +851,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('5') => return Action::SwitchView(ViewKind::Cai),
         KeyCode::Char('6') => return Action::SwitchView(ViewKind::Iam),
         KeyCode::Char('7') => return Action::SwitchView(ViewKind::Secrets),
+        KeyCode::Char('8') => return Action::SwitchView(ViewKind::Storage),
         KeyCode::Char('j') | KeyCode::Down => nav(app, 1),
         KeyCode::Char('k') | KeyCode::Up => nav(app, -1),
         KeyCode::Left | KeyCode::Char('h') if app.focus == Focus::Tree => {
@@ -1927,126 +1917,570 @@ fn xray_scroll(app: &mut App, delta: i32) {
     }
 }
 
-/// Keys for the Cloud Storage browser: navigate buckets/folders, drill in,
-/// go up, view object metadata, and download.
-fn handle_gcs_key(app: &mut App, key: KeyEvent) -> Action {
-    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-        app.modal = Modal::None;
-        return Action::Nothing;
+/// Dedicated key handler for the multi-cloud Storage view (Buckets, Objects, Posture).
+fn handle_storage_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    // Let global chrome keys pass through to the outer handler.
+    if matches!(
+        key.code,
+        KeyCode::Char(':' | '/' | '?' | 'q' | 'b' | '4'..='8')
+    ) || (ctrl && matches!(key.code, KeyCode::Char('l' | 'p' | 'k')))
+        || matches!(key.code, KeyCode::Char('L' | 'P'))
+    {
+        return None;
     }
-    let Modal::Gcs(state) = &mut app.modal else {
-        return Action::Nothing;
-    };
-    let (count, is_objects) = match &state.listing {
-        None => (state.buckets.len(), false),
-        Some(l) => (l.prefixes.len() + l.objects.len(), true),
-    };
+
     match key.code {
+        KeyCode::Tab | KeyCode::Char(']') => {
+            app.storage.tab = app.storage.tab.next();
+            if app.storage.tab == StorageTab::Objects
+                && app.storage.active_bucket_key.is_none()
+                && let Some(bucket) = app.storage.selected_bucket(&app.filter_text).cloned()
+            {
+                return Some(open_storage_bucket(app, bucket));
+            }
+            app.storage.clamp_selections(&app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::BackTab | KeyCode::Char('[') => {
+            app.storage.tab = app.storage.tab.prev();
+            app.storage.clamp_selections(&app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::Char('1') => {
+            app.storage.tab = StorageTab::Buckets;
+            app.storage.clamp_selections(&app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::Char('2') => {
+            app.storage.tab = StorageTab::Objects;
+            if app.storage.active_bucket_key.is_none()
+                && let Some(bucket) = app.storage.selected_bucket(&app.filter_text).cloned()
+            {
+                return Some(open_storage_bucket(app, bucket));
+            }
+            app.storage.clamp_selections(&app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::Char('3') => {
+            app.storage.tab = StorageTab::Posture;
+            app.storage.clamp_selections(&app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::Char('p') => {
+            app.storage.provider_filter = app.storage.provider_filter.next();
+            app.storage.clamp_selections(&app.filter_text);
+            app.status = format!("storage provider: {}", app.storage.provider_filter.label());
+            return Some(Action::Nothing);
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            if app.storage.tab == StorageTab::Objects
+                && let Some(bucket) = app.storage.active_bucket().cloned()
+            {
+                let prefix = app.storage.prefix.clone();
+                let request_id = app.storage.next_request_id();
+                app.storage.objects_loading = true;
+                app.storage.objects_error = None;
+                app.status = format!("Refreshing {}/{}...", bucket.bucket.name, prefix);
+                return Some(Action::StorageListObjects {
+                    bucket,
+                    prefix,
+                    page_token: None,
+                    append: false,
+                    generation: app.generation,
+                    request_id,
+                });
+            }
+            app.storage.loading = true;
+            app.storage.error = None;
+            app.status = "Refreshing storage buckets...".into();
+            return Some(Action::RefreshStorage);
+        }
         KeyCode::Down | KeyCode::Char('j') => {
-            if count > 0 {
-                state.selected = (state.selected + 1).min(count - 1);
+            app.storage.move_selection(1, &app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.storage.move_selection(-1, &app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::PageDown => {
+            app.storage.move_selection(15, &app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::PageUp => {
+            app.storage.move_selection(-15, &app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::Char('g') | KeyCode::Home => {
+            app.storage.jump_edge(true, &app.filter_text);
+            return Some(Action::Nothing);
+        }
+        KeyCode::Char('G') | KeyCode::End => {
+            app.storage.jump_edge(false, &app.filter_text);
+            return Some(Action::Nothing);
+        }
+        _ => {}
+    }
+
+    match app.storage.tab {
+        StorageTab::Buckets => match key.code {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(bucket) = app.storage.selected_bucket(&app.filter_text).cloned() {
+                    return Some(open_storage_bucket(app, bucket));
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('h') => {
+                if let Some(bucket) = app.storage.selected_bucket(&app.filter_text).cloned() {
+                    open_storage_harden_modal(app, bucket);
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('u') => {
+                if let Some(bucket) = app.storage.selected_bucket(&app.filter_text).cloned() {
+                    open_storage_upload_modal(app, bucket, String::new());
+                }
+                Some(Action::Nothing)
+            }
+            _ => None,
+        },
+        StorageTab::Objects => match key.code {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                let Some(bucket) = app.storage.active_bucket().cloned() else {
+                    return Some(Action::Nothing);
+                };
+                let Some(entry) = app.storage.selected_object_entry(&app.filter_text) else {
+                    return Some(Action::Nothing);
+                };
+                match entry {
+                    StorageObjectEntry::Prefix(p) => Some(drill_storage_prefix(app, bucket, p)),
+                    StorageObjectEntry::Object(obj) => {
+                        Some(request_storage_preview(app, bucket, obj.key))
+                    }
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(StorageObjectEntry::Object(obj)) =
+                    app.storage.selected_object_entry(&app.filter_text)
+                    && !app.storage.selected_objects.remove(&obj.key)
+                {
+                    app.storage.selected_objects.insert(obj.key);
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('v') => {
+                let Some(bucket) = app.storage.active_bucket().cloned() else {
+                    return Some(Action::Nothing);
+                };
+                let Some(StorageObjectEntry::Object(obj)) =
+                    app.storage.selected_object_entry(&app.filter_text)
+                else {
+                    return Some(Action::Nothing);
+                };
+                if app.storage.preview.open && app.storage.preview.key == obj.key {
+                    app.storage.preview.close();
+                    return Some(Action::Nothing);
+                }
+                Some(request_storage_preview(app, bucket, obj.key))
+            }
+            KeyCode::Char('x') => {
+                if app.storage.preview.open {
+                    app.storage.preview.hex_mode = !app.storage.preview.hex_mode;
+                    app.storage.preview.scroll = 0;
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('J') => {
+                if app.storage.preview.open {
+                    app.storage.preview.scroll = app.storage.preview.scroll.saturating_add(3);
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('K') => {
+                if app.storage.preview.open {
+                    app.storage.preview.scroll = app.storage.preview.scroll.saturating_sub(3);
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Backspace | KeyCode::Left => {
+                let Some(bucket) = app.storage.active_bucket().cloned() else {
+                    app.storage.tab = StorageTab::Buckets;
+                    return Some(Action::Nothing);
+                };
+                if !app.storage.prefix.is_empty() {
+                    let parent = parent_prefix(&app.storage.prefix);
+                    return Some(drill_storage_prefix(app, bucket, parent));
+                }
+                app.storage.preview.close();
+                app.storage.tab = StorageTab::Buckets;
+                Some(Action::Nothing)
+            }
+            KeyCode::Esc => {
+                if app.storage.preview.open {
+                    app.storage.preview.close();
+                    return Some(Action::Nothing);
+                }
+                if !app.storage.prefix.is_empty()
+                    && let Some(bucket) = app.storage.active_bucket().cloned()
+                {
+                    let parent = parent_prefix(&app.storage.prefix);
+                    return Some(drill_storage_prefix(app, bucket, parent));
+                }
+                app.storage.tab = StorageTab::Buckets;
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('n') => {
+                if app.storage.objects_loading {
+                    return Some(Action::Nothing);
+                }
+                let Some(token) = app.storage.next_page_token.clone() else {
+                    app.status = "No more object pages".into();
+                    return Some(Action::Nothing);
+                };
+                let Some(bucket) = app.storage.active_bucket().cloned() else {
+                    return Some(Action::Nothing);
+                };
+                let request_id = app.storage.next_request_id();
+                app.storage.objects_loading = true;
+                app.storage.objects_error = None;
+                app.status = format!(
+                    "Loading next page of {}/{}...",
+                    bucket.bucket.name, app.storage.prefix
+                );
+                Some(Action::StorageListObjects {
+                    bucket,
+                    prefix: app.storage.prefix.clone(),
+                    page_token: Some(token),
+                    append: true,
+                    generation: app.generation,
+                    request_id,
+                })
+            }
+            KeyCode::Char('d') => {
+                let Some(bucket) = app.storage.active_bucket().cloned() else {
+                    return Some(Action::Nothing);
+                };
+                let Some(entry) = app.storage.selected_object_entry(&app.filter_text) else {
+                    return Some(Action::Nothing);
+                };
+                let StorageObjectEntry::Object(obj) = entry else {
+                    app.status = "Select an object (not a folder) to download".into();
+                    return Some(Action::Nothing);
+                };
+                app.modal = Modal::StorageDownload(Box::new(StorageDownloadForm::new(
+                    bucket, obj.key, obj.size,
+                )));
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('u') => {
+                if let Some(bucket) = app.storage.active_bucket().cloned() {
+                    let prefix = app.storage.prefix.clone();
+                    open_storage_upload_modal(app, bucket, prefix);
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('h') => {
+                if let Some(bucket) = app.storage.active_bucket().cloned() {
+                    open_storage_harden_modal(app, bucket);
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('D') => {
+                if app.readonly {
+                    app.status = "read-only mode: object delete disabled".into();
+                    return Some(Action::Nothing);
+                }
+                let Some(bucket) = app.storage.active_bucket().cloned() else {
+                    return Some(Action::Nothing);
+                };
+                let keys: Vec<String> = if !app.storage.selected_objects.is_empty() {
+                    let mut ks: Vec<String> =
+                        app.storage.selected_objects.iter().cloned().collect();
+                    ks.sort();
+                    ks
+                } else if let Some(StorageObjectEntry::Object(obj)) =
+                    app.storage.selected_object_entry(&app.filter_text)
+                {
+                    vec![obj.key]
+                } else {
+                    app.status = "Select an object (not a folder) to delete".into();
+                    return Some(Action::Nothing);
+                };
+                app.loading = true;
+                app.status = format!(
+                    "Computing dry-run delete plan for {} object(s)...",
+                    keys.len()
+                );
+                Some(Action::StoragePlanDelete {
+                    bucket,
+                    keys,
+                    generation: app.generation,
+                })
+            }
+            _ => None,
+        },
+        StorageTab::Posture => match key.code {
+            KeyCode::Char('s') => {
+                app.storage.severity_filter = next_severity_filter(app.storage.severity_filter);
+                app.storage.clamp_selections(&app.filter_text);
+                Some(Action::Nothing)
+            }
+            KeyCode::Enter => {
+                if let Some(row) = app.storage.selected_posture_row(&app.filter_text) {
+                    let filtered = app.storage.filtered_bucket_indices(&app.filter_text);
+                    if let Some(pos) = filtered.iter().position(|&idx| idx == row.bucket_idx) {
+                        app.storage.bucket_table.select(Some(pos));
+                    }
+                    app.storage.tab = StorageTab::Buckets;
+                }
+                Some(Action::Nothing)
+            }
+            KeyCode::Char('h') => {
+                if let Some(row) = app.storage.selected_posture_row(&app.filter_text)
+                    && let Some(bucket) = app.storage.buckets.get(row.bucket_idx).cloned()
+                {
+                    open_storage_harden_modal(app, bucket);
+                }
+                Some(Action::Nothing)
+            }
+            _ => None,
+        },
+    }
+}
+
+fn open_storage_bucket(app: &mut App, bucket: crate::app::UnifiedBucket) -> Action {
+    app.storage.enter_bucket(&bucket);
+    let request_id = app.storage.next_request_id();
+    app.status = format!("Listing {}...", bucket.bucket.name);
+    Action::StorageListObjects {
+        bucket,
+        prefix: String::new(),
+        page_token: None,
+        append: false,
+        generation: app.generation,
+        request_id,
+    }
+}
+
+fn drill_storage_prefix(
+    app: &mut App,
+    bucket: crate::app::UnifiedBucket,
+    prefix: String,
+) -> Action {
+    app.storage.begin_prefix(prefix.clone());
+    let request_id = app.storage.next_request_id();
+    app.status = format!("Listing {}/{}...", bucket.bucket.name, prefix);
+    Action::StorageListObjects {
+        bucket,
+        prefix,
+        page_token: None,
+        append: false,
+        generation: app.generation,
+        request_id,
+    }
+}
+
+fn request_storage_preview(
+    app: &mut App,
+    bucket: crate::app::UnifiedBucket,
+    key: String,
+) -> Action {
+    let request_id = app.storage.next_request_id();
+    app.storage.preview.begin_load(bucket.key(), key.clone());
+    Action::StoragePreviewObject {
+        bucket,
+        key,
+        generation: app.generation,
+        request_id,
+    }
+}
+
+fn open_storage_upload_modal(app: &mut App, bucket: crate::app::UnifiedBucket, prefix: String) {
+    if app.readonly {
+        app.status = "read-only mode: upload disabled".into();
+        return;
+    }
+    app.modal = Modal::StorageUpload(Box::new(StorageUploadForm::new(bucket, &prefix)));
+}
+
+fn open_storage_harden_modal(app: &mut App, bucket: crate::app::UnifiedBucket) {
+    if app.readonly {
+        app.status = "read-only mode: bucket hardening disabled".into();
+        return;
+    }
+    app.modal = Modal::StorageHarden(Box::new(StorageHardenForm::new(bucket)));
+}
+
+fn handle_storage_upload_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc => {
+            app.modal = Modal::None;
+            app.status = "upload cancelled".into();
+            Action::Nothing
+        }
+        KeyCode::Tab | KeyCode::Down => {
+            if let Modal::StorageUpload(form) = &mut app.modal {
+                form.next_field();
             }
             Action::Nothing
         }
-        KeyCode::Up | KeyCode::Char('k') => {
-            state.selected = state.selected.saturating_sub(1);
+        KeyCode::BackTab | KeyCode::Up => {
+            if let Modal::StorageUpload(form) = &mut app.modal {
+                form.prev_field();
+            }
             Action::Nothing
         }
         KeyCode::Enter => {
-            if state.loading {
-                return Action::Nothing;
-            }
-            if !is_objects {
-                let bucket = state.buckets.get(state.selected).map(|b| b.name.clone());
-                if let Some(bucket) = bucket {
-                    state.loading = true;
-                    state.note = None;
-                    return Action::LoadGcsObjects {
-                        bucket,
-                        prefix: String::new(),
-                    };
-                }
-                return Action::Nothing;
-            }
-            let (folder, obj) = {
-                let l = state.listing.as_ref().unwrap();
-                if state.selected < l.prefixes.len() {
-                    (Some(l.prefixes[state.selected].clone()), None)
-                } else {
-                    (
-                        None,
-                        Some(l.objects[state.selected - l.prefixes.len()].clone()),
-                    )
+            let (bucket, object_key, local_path, content_type) = {
+                let Modal::StorageUpload(form) = &mut app.modal else {
+                    return Action::Nothing;
+                };
+                match form.validate() {
+                    Ok((obj, path, ct)) => (form.bucket.clone(), obj, path, ct),
+                    Err(e) => {
+                        form.error = Some(e);
+                        return Action::Nothing;
+                    }
                 }
             };
-            if let Some(prefix) = folder {
-                let bucket = state.bucket.clone();
-                state.loading = true;
-                return Action::LoadGcsObjects { bucket, prefix };
+            app.modal = Modal::None;
+            app.loading = true;
+            app.status = format!("Computing upload dry-run plan for {object_key}...");
+            Action::StoragePlanUpload {
+                bucket,
+                local_path,
+                object_key,
+                content_type,
+                generation: app.generation,
             }
-            if let Some(obj) = obj {
-                state.note = Some(format!(
-                    "{}  {} bytes  {}  {}",
-                    obj.name, obj.size, obj.content_type, obj.updated
-                ));
+        }
+        _ => {
+            if let Modal::StorageUpload(form) = &mut app.modal {
+                form.error = None;
+                form.active_input_mut().handle_event(&Event::Key(key));
             }
             Action::Nothing
         }
-        KeyCode::Backspace => {
-            if !is_objects || state.loading {
-                return Action::Nothing;
-            }
-            if state.prefix.is_empty() {
-                state.listing = None;
-                state.bucket = String::new();
-                state.selected = 0;
-                state.note = None;
-                Action::Nothing
-            } else {
-                let parent = parent_prefix(&state.prefix);
-                let bucket = state.bucket.clone();
-                state.loading = true;
-                Action::LoadGcsObjects {
-                    bucket,
-                    prefix: parent,
-                }
-            }
+    }
+}
+
+fn handle_storage_harden_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc => {
+            app.modal = Modal::None;
+            app.status = "hardening cancelled".into();
+            Action::Nothing
         }
-        KeyCode::Char('d') => {
-            if !is_objects || state.loading {
-                return Action::Nothing;
-            }
-            let object = {
-                let l = state.listing.as_ref().unwrap();
-                if state.selected >= l.prefixes.len() {
-                    Some(l.objects[state.selected - l.prefixes.len()].name.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(object) = object {
-                let bucket = state.bucket.clone();
-                state.loading = true;
-                state.note = Some(format!("downloading {object}…"));
-                return Action::DownloadGcs { bucket, object };
+        KeyCode::Tab | KeyCode::Down => {
+            if let Modal::StorageHarden(form) = &mut app.modal {
+                form.next_field();
             }
             Action::Nothing
         }
-        KeyCode::Char('r') => {
-            if state.loading {
-                return Action::Nothing;
+        KeyCode::BackTab | KeyCode::Up => {
+            if let Modal::StorageHarden(form) = &mut app.modal {
+                form.prev_field();
             }
-            state.loading = true;
-            if is_objects {
-                Action::LoadGcsObjects {
-                    bucket: state.bucket.clone(),
-                    prefix: state.prefix.clone(),
+            Action::Nothing
+        }
+        KeyCode::Char('j') if matches!(&app.modal, Modal::StorageHarden(f) if f.active_field < 3) =>
+        {
+            if let Modal::StorageHarden(form) = &mut app.modal {
+                form.next_field();
+            }
+            Action::Nothing
+        }
+        KeyCode::Char('k') if matches!(&app.modal, Modal::StorageHarden(f) if f.active_field < 3) =>
+        {
+            if let Modal::StorageHarden(form) = &mut app.modal {
+                form.prev_field();
+            }
+            Action::Nothing
+        }
+        KeyCode::Char(' ') if matches!(&app.modal, Modal::StorageHarden(f) if f.active_field < 3) =>
+        {
+            if let Modal::StorageHarden(form) = &mut app.modal {
+                form.error = None;
+                form.toggle_active();
+            }
+            Action::Nothing
+        }
+        KeyCode::Enter => {
+            let (bucket, spec, kms_key_name) = {
+                let Modal::StorageHarden(form) = &mut app.modal else {
+                    return Action::Nothing;
+                };
+                match form.build_spec() {
+                    Ok((spec, kms)) => (form.bucket.clone(), spec, kms),
+                    Err(e) => {
+                        form.error = Some(e);
+                        return Action::Nothing;
+                    }
                 }
-            } else {
-                Action::LoadGcsBuckets
+            };
+            app.modal = Modal::None;
+            app.loading = true;
+            app.status = format!(
+                "Computing hardening dry-run plan for {}...",
+                bucket.bucket.name
+            );
+            Action::StoragePlanHarden {
+                bucket,
+                spec,
+                kms_key_name,
+                generation: app.generation,
             }
         }
-        _ => Action::Nothing,
+        _ => {
+            if let Modal::StorageHarden(form) = &mut app.modal
+                && form.active_field == 3
+            {
+                form.error = None;
+                form.kms_key_name.handle_event(&Event::Key(key));
+            }
+            Action::Nothing
+        }
+    }
+}
+
+fn handle_storage_download_key(app: &mut App, key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc => {
+            app.modal = Modal::None;
+            app.status = "download cancelled".into();
+            Action::Nothing
+        }
+        KeyCode::Enter => {
+            let (bucket, object_key, dest_path) = {
+                let Modal::StorageDownload(form) = &mut app.modal else {
+                    return Action::Nothing;
+                };
+                match form.validate() {
+                    Ok(dest) => (form.bucket.clone(), form.object_key.clone(), dest),
+                    Err(e) => {
+                        form.error = Some(e);
+                        return Action::Nothing;
+                    }
+                }
+            };
+            app.modal = Modal::None;
+            app.loading = true;
+            app.status = format!("Downloading {object_key}...");
+            Action::StorageDownloadObject {
+                bucket,
+                key: object_key,
+                dest_path,
+                generation: app.generation,
+            }
+        }
+        _ => {
+            if let Modal::StorageDownload(form) = &mut app.modal {
+                form.error = None;
+                form.dest_path.handle_event(&Event::Key(key));
+            }
+            Action::Nothing
+        }
     }
 }
 
@@ -2131,60 +2565,179 @@ fn nav_edge(app: &mut App, top: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{AppEvent, GcsState, Row};
+    use crate::app::{AppEvent, Row, StorageProviderFilter, UnifiedBucket};
     use crossterm::event::KeyEventState;
+    use kctl_cloud::CloudProvider;
     use kctl_core::config::default_mode_map;
     use kctl_core::scope::ScopeSpec;
-    use kctl_gcp::storage::{Bucket, GcsListing, GcsObject};
     use kctl_resources::CaiAdapter;
     use kctl_resources::cloudrun::parse_run_service;
     use kctl_resources::maintenance::parse_sql_instance;
     use serde_json::json;
 
     #[test]
-    fn gcs_keys_drill_and_download() {
+    fn storage_keys_drill_preview_download_and_mutations() {
+        use kctl_cloud::storage::{
+            BucketPosture, EncryptionKind, ObjectListingPage, PublicAccessPrevention,
+            StorageBucket, StorageObject,
+        };
+
         let mut app = App::new(
-            "acme".into(),
+            "example".into(),
             "ops".into(),
             default_mode_map(),
-            ViewKind::Cai,
+            ViewKind::Storage,
         );
-        app.modal = Modal::Gcs(Box::new(GcsState {
-            generation: app.generation,
-            buckets: vec![Bucket {
+        app.welcome = false;
+        let b1 = UnifiedBucket {
+            bucket: StorageBucket {
+                provider: CloudProvider::Gcp,
+                account: "proj-1".into(),
                 name: "b1".into(),
                 location: "US".into(),
                 storage_class: "STANDARD".into(),
-                time_created: String::new(),
-            }],
-            ..Default::default()
-        }));
+                created_at: "2026-01-01T00:00:00Z".into(),
+                labels: std::collections::BTreeMap::new(),
+                posture: BucketPosture {
+                    public_access_prevention: PublicAccessPrevention::Inherited,
+                    uniform_access: Some(false),
+                    versioning_enabled: Some(false),
+                    encryption_kind: EncryptionKind::CloudManaged,
+                    lifecycle_rules: 0,
+                    retention_locked: None,
+                    soft_delete_seconds: None,
+                },
+            },
+            findings: Vec::new(),
+        };
+        let b2 = UnifiedBucket {
+            bucket: StorageBucket {
+                provider: CloudProvider::Aws,
+                account: "123456789012".into(),
+                name: "s3-b1".into(),
+                location: "us-east-1".into(),
+                storage_class: "STANDARD".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                labels: std::collections::BTreeMap::new(),
+                posture: BucketPosture {
+                    public_access_prevention: PublicAccessPrevention::Enforced,
+                    uniform_access: Some(true),
+                    versioning_enabled: Some(true),
+                    encryption_kind: EncryptionKind::CloudManaged,
+                    lifecycle_rules: 1,
+                    retention_locked: None,
+                    soft_delete_seconds: None,
+                },
+            },
+            findings: Vec::new(),
+        };
+        app.storage.buckets = vec![b1, b2];
+        app.storage.bucket_table.select(Some(0));
+
+        // Provider filter cycles All -> GCP -> AWS -> All.
+        let _ = press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.storage.provider_filter, StorageProviderFilter::Gcp);
+        assert_eq!(app.storage.filtered_bucket_indices("").len(), 1);
+        let _ = press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.storage.provider_filter, StorageProviderFilter::Aws);
+        let _ = press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.storage.provider_filter, StorageProviderFilter::All);
+
+        // Enter opens Objects tab and dispatches StorageListObjects.
         let a = press(&mut app, KeyCode::Enter);
-        assert!(matches!(a, Action::LoadGcsObjects { bucket, .. } if bucket == "b1"));
-        if let Modal::Gcs(s) = &mut app.modal {
-            s.loading = false;
-            s.bucket = "b1".into();
-            s.listing = Some(GcsListing {
+        assert!(
+            matches!(a, Action::StorageListObjects { ref bucket, ref prefix, .. } if bucket.bucket.name == "b1" && prefix.is_empty())
+        );
+        assert_eq!(app.storage.tab, StorageTab::Objects);
+
+        // Populate folder + object + next page token.
+        app.storage.apply_objects_page(
+            ObjectListingPage {
                 prefixes: vec!["logs/".into()],
-                objects: vec![GcsObject {
-                    name: "b1/a.txt".into(),
-                    size: 3,
-                    updated: String::new(),
-                    content_type: "text/plain".into(),
+                objects: vec![StorageObject {
+                    bucket: "b1".into(),
+                    key: "app.json".into(),
+                    size: 42,
+                    updated: "2026-01-01".into(),
+                    content_type: "application/json".into(),
+                    etag: Some("e1".into()),
+                    generation: None,
+                    storage_class: Some("STANDARD".into()),
                 }],
-            });
-            s.selected = 1;
-        }
-        let a = press(&mut app, KeyCode::Char('d'));
-        assert!(matches!(a, Action::DownloadGcs { object, .. } if object == "b1/a.txt"));
-        if let Modal::Gcs(s) = &mut app.modal {
-            s.loading = false;
-            s.prefix = String::new();
-        }
-        let _ = press(&mut app, KeyCode::Backspace);
-        assert!(matches!(&app.modal, Modal::Gcs(s) if s.listing.is_none()));
+                next_page_token: Some("tok-2".into()),
+                truncated: true,
+            },
+            false,
+        );
+
+        // 'n' loads next page.
+        let a = press(&mut app, KeyCode::Char('n'));
+        assert!(
+            matches!(a, Action::StorageListObjects { page_token: Some(ref t), append: true, .. } if t == "tok-2")
+        );
+        app.storage.objects_loading = false;
+
+        // Move to object row and open Preview Drawer + toggle hex mode.
+        let _ = press(&mut app, KeyCode::Char('j'));
+        let a = press(&mut app, KeyCode::Enter);
+        assert!(matches!(a, Action::StoragePreviewObject { ref key, .. } if key == "app.json"));
+        assert!(app.storage.preview.open);
+        let _ = press(&mut app, KeyCode::Char('x'));
+        assert!(app.storage.preview.hex_mode);
         let _ = press(&mut app, KeyCode::Esc);
+        assert!(!app.storage.preview.open);
+
+        // 'd' opens Download modal and Enter submits StorageDownloadObject.
+        let _ = press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.modal, Modal::StorageDownload(_)));
+        let a = press(&mut app, KeyCode::Enter);
+        assert!(matches!(a, Action::StorageDownloadObject { ref key, .. } if key == "app.json"));
+
+        // 'D' computes dry-run delete plan (never mutates directly).
+        let a = press(&mut app, KeyCode::Char('D'));
+        assert!(matches!(a, Action::StoragePlanDelete { ref keys, .. } if keys == &["app.json"]));
+
+        // Readonly blocks 'D', 'u', 'h' mutations while still allowing 'd' download.
+        app.readonly = true;
+        let a = press(&mut app, KeyCode::Char('D'));
+        assert!(matches!(a, Action::Nothing));
+        let _ = press(&mut app, KeyCode::Char('u'));
         assert!(matches!(app.modal, Modal::None));
+        let _ = press(&mut app, KeyCode::Char('h'));
+        assert!(matches!(app.modal, Modal::None));
+        app.readonly = false;
+
+        // 'h' opens Harden modal; Enter computes dry-run plan (default toggles pre-checked for unhardened bucket).
+        let _ = press(&mut app, KeyCode::Char('h'));
+        assert!(matches!(app.modal, Modal::StorageHarden(_)));
+        let a = press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(a, Action::StoragePlanHarden { ref spec, .. } if spec.enforce_public_access_prevention)
+        );
+
+        // Backspace at root returns to Buckets tab.
+        let _ = press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.storage.tab, StorageTab::Buckets);
+    }
+
+    #[test]
+    fn hotkey_8_switches_to_storage_from_welcome_and_table() {
+        let mut app = App::new(
+            "example".into(),
+            "ops".into(),
+            default_mode_map(),
+            ViewKind::Run,
+        );
+        app.welcome = true;
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('8')),
+            Action::SwitchView(ViewKind::Storage)
+        ));
+        app.welcome = false;
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('8')),
+            Action::SwitchView(ViewKind::Storage)
+        ));
     }
 
     #[test]

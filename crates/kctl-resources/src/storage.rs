@@ -523,13 +523,13 @@ impl GcsStorageAdapter {
             });
         }
 
-        let to_apply: Vec<(usize, &StorageMutation, &PlannedChange)> = plan
+        let to_apply: Vec<(usize, StorageMutation, PlannedChange)> = plan
             .mutations
             .iter()
             .zip(plan.changes.iter())
             .enumerate()
             .filter(|(_, (_, ch))| ch.disposition == ChangeDisposition::WillChange)
-            .map(|(i, (m, ch))| (i, m, ch))
+            .map(|(i, (m, ch))| (i, m.clone(), ch.clone()))
             .collect();
 
         let outcomes: BTreeMap<usize, (Result<Value, GcpApiError>, f64)> = stream::iter(to_apply)
@@ -538,7 +538,7 @@ impl GcsStorageAdapter {
                 let base = self.base.clone();
                 async move {
                     let item_start = Instant::now();
-                    let res = match mutation {
+                    let res = match &mutation {
                         StorageMutation::UploadObject {
                             bucket,
                             object,

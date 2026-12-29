@@ -13,11 +13,12 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
     match head {
         "q" | "quit" | "exit" => Ok(Command::Quit),
         "cai" | "resources" | "assets" => Ok(Command::View(ViewKind::Cai)),
-        "run" | "sql" | "redis" | "alloydb" | "iam" | "iam-view" | "secrets" | "sm" | "secret" => {
-            ViewKind::parse(head)
-                .map(Command::View)
-                .map_err(|e| e.to_string())
-        }
+        "run" | "sql" | "redis" | "alloydb" | "iam" | "iam-view" | "secrets" | "sm" | "secret"
+        | "storage" | "buckets" => ViewKind::parse(head)
+            .map(Command::View)
+            .map_err(|e| e.to_string()),
+        "gcs" => Ok(Command::StorageProvider(StorageProviderFilter::Gcp)),
+        "s3" => Ok(Command::StorageProvider(StorageProviderFilter::Aws)),
         "scope" => {
             if rest.is_empty() {
                 Ok(Command::ScopePicker)
@@ -28,7 +29,6 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
         "scopes" => Ok(Command::ScopePicker),
         "cols" | "columns" => Ok(Command::Columns),
         "layout" => Ok(Command::Layout(rest.to_string())),
-        "gcs" => Ok(Command::Gcs),
         "agent" => Ok(Command::Agent),
         "bookmark" => Ok(Command::Bookmark(rest.to_string())),
         "go" => {
@@ -90,7 +90,11 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("profile", "profile <name>", true),
     ("bookmark", "save current scope as <name>", true),
     ("go", "jump to bookmark <name>", true),
-    ("gcs", "Cloud Storage browser", false),
+    (
+        "storage",
+        "Object storage buckets, objects, posture (GCS/S3)",
+        false,
+    ),
     ("agent", "tool-calling agent", false),
     ("cloud", "switch cloud: gcp | aws | azure | hwc", true),
     ("quit", "exit kctl", false),
@@ -102,6 +106,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("assets", "cai"),
     ("sm", "secrets"),
     ("secret", "secrets"),
+    ("buckets", "storage"),
+    ("gcs", "storage"),
+    ("s3", "storage"),
     ("q", "quit"),
     ("exit", "quit"),
 ];
@@ -370,7 +377,7 @@ mod suggestion_tests {
         assert!(t.iter().any(|x| x == "profile "));
         assert!(t.iter().any(|x| x == "bookmark "));
         assert!(t.iter().any(|x| x == "go "));
-        assert!(t.iter().any(|x| x == "gcs"));
+        assert!(t.iter().any(|x| x == "storage"));
         assert!(t.iter().any(|x| x == "agent"));
     }
 
@@ -388,8 +395,23 @@ mod suggestion_tests {
     }
 
     #[test]
-    fn gcs_command_parses() {
-        assert_eq!(parse_command("gcs").unwrap(), Command::Gcs);
+    fn storage_gcs_and_s3_commands_parse() {
+        assert_eq!(
+            parse_command("storage").unwrap(),
+            Command::View(ViewKind::Storage)
+        );
+        assert_eq!(
+            parse_command("buckets").unwrap(),
+            Command::View(ViewKind::Storage)
+        );
+        assert_eq!(
+            parse_command("gcs").unwrap(),
+            Command::StorageProvider(StorageProviderFilter::Gcp)
+        );
+        assert_eq!(
+            parse_command("s3").unwrap(),
+            Command::StorageProvider(StorageProviderFilter::Aws)
+        );
     }
 
     #[test]

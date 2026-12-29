@@ -29,11 +29,14 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use kctl_aws::{AwsAuthConfig, AwsClient};
 use kctl_core::config::{active_profile, default_mode_map, load_config, resolve_quota_project};
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::{GcpClient, TokenProvider};
 
-use app::{Action, AnyMutation, AnyTargets, IamPlanKind, Modal, SPINNER};
+use app::{
+    Action, AnyMutation, AnyTargets, IamPlanKind, Modal, SPINNER, StorageProviderFilter, StorageTab,
+};
 use kctl_resources::observability::Range;
 
 /// Launch options (CLI parses flags; None scope = auto-discover accessible scopes).
@@ -304,16 +307,121 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     result
 }
 
+/// Lazily initialized AWS client + region + warning for multi-cloud Storage operations.
+/// Never initialized on startup so GCP-only sessions incur zero AWS overhead.
+#[derive(Default)]
+struct AwsSession {
+    initialized: bool,
+    client: Option<Arc<AwsClient>>,
+    default_region: String,
+    init_warning: Option<String>,
+}
+
+impl AwsSession {
+    async fn get_or_init(&mut self) -> (Option<Arc<AwsClient>>, String, Option<String>) {
+        if !self.initialized {
+            self.initialized = true;
+            let (auth_cfg, region) = match load_config().await {
+                Ok(cfg) => match active_profile(&cfg).await {
+                    Ok(Some(p)) => {
+                        let region = p
+                            .aws
+                            .default_regions
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "us-east-1".into());
+                        (
+                            AwsAuthConfig {
+                                profile: p.aws.profile,
+                                assume_role_name: p.aws.assume_role_name,
+                                external_id: p.aws.external_id,
+                                ..AwsAuthConfig::default()
+                            },
+                            region,
+                        )
+                    }
+                    _ => (AwsAuthConfig::default(), "us-east-1".into()),
+                },
+                Err(_) => (AwsAuthConfig::default(), "us-east-1".into()),
+            };
+            self.default_region = region;
+            match AwsClient::new(auth_cfg).await {
+                Ok(c) => {
+                    self.client = Some(Arc::new(c));
+                    self.init_warning = None;
+                }
+                Err(e) => {
+                    self.client = None;
+                    self.init_warning = Some(format!("aws.s3: {e}"));
+                }
+            }
+        }
+        (
+            self.client.clone(),
+            self.default_region.clone(),
+            self.init_warning.clone(),
+        )
+    }
+
+    fn reset(&mut self) {
+        self.initialized = false;
+        self.client = None;
+        self.default_region.clear();
+        self.init_warning = None;
+    }
+}
+
 /// Cancel stale work and start a fresh load for the current scope+view.
 /// force bypasses the session scope cache (explicit reload / profile switch).
-fn reload_current(
+#[allow(clippy::too_many_arguments)]
+async fn reload_current(
     app: &mut App,
     client: &Arc<GcpClient>,
+    aws_session: &mut AwsSession,
     mode_map: &BTreeMap<String, String>,
     tx: &mpsc::Sender<AppEvent>,
     cancel: &mut CancellationToken,
     force: bool,
 ) {
+    if app.view == ViewKind::Storage {
+        app.clear_secret_payload();
+        cancel.cancel();
+        *cancel = CancellationToken::new();
+        let spec = app.spec.clone();
+        if let Some(s) = spec.clone() {
+            app.set_scope(s);
+        } else {
+            app.generation = app.generation.wrapping_add(1);
+            app.loading = true;
+        }
+        let cached = if force {
+            None
+        } else {
+            spec.as_ref().and_then(|s| app.fresh_scope_cache(s))
+        };
+        let (aws_client, aws_region, aws_warn) =
+            if app.storage.provider_filter != StorageProviderFilter::Gcp {
+                aws_session.get_or_init().await
+            } else {
+                (None, "us-east-1".into(), None)
+            };
+        app.storage.loading = true;
+        app.storage.error = None;
+        worker::spawn_storage_discover(
+            client.clone(),
+            aws_client,
+            aws_region,
+            aws_warn,
+            spec,
+            mode_map.clone(),
+            cached,
+            app.storage.provider_filter,
+            app.generation,
+            tx.clone(),
+            cancel.child_token(),
+        );
+        return;
+    }
     let Some(spec) = app.spec.clone() else { return };
     app.clear_secret_payload();
     cancel.cancel();
@@ -480,6 +588,7 @@ where
         .unwrap_or_else(Instant::now);
     let mut last_spinner = Instant::now();
     let mut ai_cache: Option<(kctl_core::config::AiConfig, kctl_ai::Client)> = None;
+    let mut aws_session = AwsSession::default();
     let mut agent_cancel = cancel.child_token();
     loop {
         if dirty && (flush_immediate || last_draw.elapsed() >= pacing.min_frame_interval) {
@@ -521,12 +630,23 @@ where
                         dirty = true;
                         let refresh = matches!(
                             ev,
-                            AppEvent::ApplyDone { .. } | AppEvent::IamApplyDone { .. }
+                            AppEvent::ApplyDone { .. }
+                                | AppEvent::IamApplyDone { .. }
+                                | AppEvent::StorageApplyDone { .. }
                         );
                         app.apply(ev);
                         if refresh {
                             app.view_cache.clear();
-                            reload_current(app, client, mode_map, tx, cancel, false);
+                            reload_current(
+                                app,
+                                client,
+                                &mut aws_session,
+                                mode_map,
+                                tx,
+                                cancel,
+                                false,
+                            )
+                            .await;
                         }
                     }
                     if dirty {
@@ -542,18 +662,67 @@ where
                     ev,
                     AppEvent::ApplyDone { .. } | AppEvent::IamApplyDone { .. }
                 );
+                let mut need_storage_refresh = matches!(ev, AppEvent::StorageApplyDone { .. });
                 app.apply(ev);
                 while let Ok(more) = rx.try_recv() {
                     need_refresh |= matches!(
                         more,
                         AppEvent::ApplyDone { .. } | AppEvent::IamApplyDone { .. }
                     );
+                    need_storage_refresh |= matches!(more, AppEvent::StorageApplyDone { .. });
                     app.apply(more);
                 }
                 if need_refresh {
                     // Re-discover after an apply so the table reflects new state.
                     app.view_cache.clear();
-                    reload_current(app, client, mode_map, tx, cancel, false);
+                    reload_current(
+                        app,
+                        client,
+                        &mut aws_session,
+                        mode_map,
+                        tx,
+                        cancel,
+                        false,
+                    )
+                    .await;
+                } else if need_storage_refresh {
+                    if app.view == ViewKind::Storage
+                        && app.storage.tab == StorageTab::Objects
+                        && let Some(bucket) = app.storage.active_bucket().cloned()
+                    {
+                        let prefix = app.storage.prefix.clone();
+                        let request_id = app.storage.next_request_id();
+                        app.storage.objects_loading = true;
+                        let (aws_client, _, _) =
+                            if bucket.bucket.provider == kctl_cloud::CloudProvider::Aws {
+                                aws_session.get_or_init().await
+                            } else {
+                                (None, String::new(), None)
+                            };
+                        worker::spawn_storage_objects_page(
+                            client.clone(),
+                            aws_client,
+                            bucket,
+                            prefix,
+                            None,
+                            false,
+                            app.generation,
+                            request_id,
+                            tx.clone(),
+                            cancel.child_token(),
+                        );
+                    } else {
+                        reload_current(
+                            app,
+                            client,
+                            &mut aws_session,
+                            mode_map,
+                            tx,
+                            cancel,
+                            false,
+                        )
+                        .await;
+                    }
                 }
                 Action::Nothing
             }
@@ -627,13 +796,13 @@ where
                     }
                 }
                 app.spec = Some(spec);
-                reload_current(app, client, mode_map, tx, cancel, true);
+                reload_current(app, client, &mut aws_session, mode_map, tx, cancel, true).await;
             }
             Action::PrevScope(spec) => {
                 app.welcome = false;
                 app.view_cache.clear();
                 app.spec = Some(spec);
-                reload_current(app, client, mode_map, tx, cancel, false);
+                reload_current(app, client, &mut aws_session, mode_map, tx, cancel, false).await;
             }
             Action::SwitchView(view) => {
                 app.clear_secret_payload();
@@ -650,7 +819,8 @@ where
                     app.spec = Some(ScopeSpec::accessible());
                 }
                 if !app.restore_cached_view(view) {
-                    reload_current(app, client, mode_map, tx, cancel, false);
+                    reload_current(app, client, &mut aws_session, mode_map, tx, cancel, false)
+                        .await;
                 }
             }
             Action::PrevView => {
@@ -658,7 +828,8 @@ where
                 if let Some(prev) = app.view_history.pop() {
                     app.view = prev;
                     if app.spec.is_some() && !app.restore_cached_view(prev) {
-                        reload_current(app, client, mode_map, tx, cancel, false);
+                        reload_current(app, client, &mut aws_session, mode_map, tx, cancel, false)
+                            .await;
                     }
                 }
             }
@@ -692,6 +863,23 @@ where
                     worker::spawn_secrets_apply(
                         client.clone(),
                         plan,
+                        app.generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
+                }
+                (AnyMutation::Storage { title, payload }, AnyTargets::Storage(_)) => {
+                    let (aws_client, _, _) =
+                        if matches!(payload, app::StorageApplyPayload::S3 { .. }) {
+                            aws_session.get_or_init().await
+                        } else {
+                            (None, String::new(), None)
+                        };
+                    worker::spawn_storage_apply(
+                        client.clone(),
+                        aws_client,
+                        title,
+                        payload,
                         app.generation,
                         tx.clone(),
                         cancel.child_token(),
@@ -909,8 +1097,9 @@ where
                     *mode_map = p.mode_map();
                     app.mode_map = mode_map.clone();
                     app.profile_name = p.name.clone();
+                    aws_session.reset();
                     app.status = format!("profile: {}", p.name);
-                    reload_current(app, client, mode_map, tx, cancel, true);
+                    reload_current(app, client, &mut aws_session, mode_map, tx, cancel, true).await;
                 }
                 Err(e) => app.status = format!("profile error: {e}"),
             },
@@ -931,53 +1120,146 @@ where
                     }
                 });
             }
-            Action::LoadGcsBuckets => {
-                let project = app.spec.as_ref().and_then(|s| s.projects.first()).cloned();
-                match project {
-                    Some(project) => {
-                        let generation = match &app.modal {
-                            Modal::Gcs(s) => s.generation,
-                            _ => app.generation,
-                        };
-                        worker::spawn_gcs_buckets(
-                            client.clone(),
-                            project,
-                            generation,
-                            tx.clone(),
-                            cancel.child_token(),
-                        );
-                    }
-                    None => {
-                        app.status = "gcs needs a project scope (:scope proj/<id>)".into();
-                        if let Modal::Gcs(s) = &mut app.modal {
-                            s.loading = false;
-                        }
-                    }
-                }
+            Action::RefreshStorage => {
+                reload_current(app, client, &mut aws_session, mode_map, tx, cancel, true).await;
             }
-            Action::LoadGcsObjects { bucket, prefix } => {
-                let generation = match &app.modal {
-                    Modal::Gcs(s) => s.generation,
-                    _ => app.generation,
+            Action::StorageListObjects {
+                bucket,
+                prefix,
+                page_token,
+                append,
+                generation,
+                request_id,
+            } => {
+                let (aws_client, _, _) = if bucket.bucket.provider == kctl_cloud::CloudProvider::Aws
+                {
+                    aws_session.get_or_init().await
+                } else {
+                    (None, String::new(), None)
                 };
-                worker::spawn_gcs_objects(
+                worker::spawn_storage_objects_page(
                     client.clone(),
+                    aws_client,
                     bucket,
                     prefix,
+                    page_token,
+                    append,
+                    generation,
+                    request_id,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::StoragePreviewObject {
+                bucket,
+                key,
+                generation,
+                request_id,
+            } => {
+                let (aws_client, _, _) = if bucket.bucket.provider == kctl_cloud::CloudProvider::Aws
+                {
+                    aws_session.get_or_init().await
+                } else {
+                    (None, String::new(), None)
+                };
+                worker::spawn_storage_preview(
+                    client.clone(),
+                    aws_client,
+                    bucket,
+                    key,
+                    generation,
+                    request_id,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::StorageDownloadObject {
+                bucket,
+                key,
+                dest_path,
+                generation,
+            } => {
+                let (aws_client, _, _) = if bucket.bucket.provider == kctl_cloud::CloudProvider::Aws
+                {
+                    aws_session.get_or_init().await
+                } else {
+                    (None, String::new(), None)
+                };
+                worker::spawn_storage_download(
+                    client.clone(),
+                    aws_client,
+                    bucket,
+                    key,
+                    dest_path,
                     generation,
                     tx.clone(),
                     cancel.child_token(),
                 );
             }
-            Action::DownloadGcs { bucket, object } => {
-                let generation = match &app.modal {
-                    Modal::Gcs(s) => s.generation,
-                    _ => app.generation,
+            Action::StoragePlanUpload {
+                bucket,
+                local_path,
+                object_key,
+                content_type,
+                generation,
+            } => {
+                let (aws_client, _, _) = if bucket.bucket.provider == kctl_cloud::CloudProvider::Aws
+                {
+                    aws_session.get_or_init().await
+                } else {
+                    (None, String::new(), None)
                 };
-                worker::spawn_gcs_download(
+                worker::spawn_storage_plan_upload(
                     client.clone(),
+                    aws_client,
                     bucket,
-                    object,
+                    local_path,
+                    object_key,
+                    content_type,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::StoragePlanDelete {
+                bucket,
+                keys,
+                generation,
+            } => {
+                let (aws_client, _, _) = if bucket.bucket.provider == kctl_cloud::CloudProvider::Aws
+                {
+                    aws_session.get_or_init().await
+                } else {
+                    (None, String::new(), None)
+                };
+                worker::spawn_storage_plan_delete(
+                    client.clone(),
+                    aws_client,
+                    bucket,
+                    keys,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::StoragePlanHarden {
+                bucket,
+                spec,
+                kms_key_name,
+                generation,
+            } => {
+                let (aws_client, _, _) = if bucket.bucket.provider == kctl_cloud::CloudProvider::Aws
+                {
+                    aws_session.get_or_init().await
+                } else {
+                    (None, String::new(), None)
+                };
+                worker::spawn_storage_plan_harden(
+                    client.clone(),
+                    aws_client,
+                    bucket,
+                    spec,
+                    kms_key_name,
                     generation,
                     tx.clone(),
                     cancel.child_token(),

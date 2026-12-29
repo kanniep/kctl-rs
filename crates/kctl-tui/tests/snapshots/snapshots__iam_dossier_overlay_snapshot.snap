@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.3.2 │ profile: demo │ q…│ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets ⠋ iam: 4 bindings, 4 principals, 2 roles "
+" kctl  0.3.2 │ profile:…│ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets  Storage ⠋ iam: 4 bindings, 4 principals, 2 roles "
 " IAM │ 1 Principals │ 2 Bindings │ 3 Roles │ mode: Direct (m)  checked: 0                                               "
 " Targe┌ Principal Access Dossier — user:alice@example.com ───────────────────────────────────────────────────────┐      "
 "┌ Scop│ 1 Hierarchy    2 Effective Permissions    3 Keys & Audit    4 Findings                                   │─────┐"

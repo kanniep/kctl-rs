@@ -1237,3 +1237,241 @@ fn secrets_destroy_diff_modal_snapshot() {
     };
     insta::assert_snapshot!(draw(&mut app));
 }
+
+fn storage_app() -> App {
+    use kctl_cloud::CloudProvider;
+    use kctl_cloud::storage::{
+        BucketPosture, EncryptionKind, PublicAccessPrevention, StorageBucket, StorageFinding,
+        StorageSeverity,
+    };
+    use kctl_tui::app::{UnifiedBucket, ViewKind};
+
+    let mut app = App::new(
+        "acme".into(),
+        "ops-alpha".into(),
+        default_mode_map(),
+        ViewKind::Storage,
+    );
+    app.welcome = false;
+    app.set_scope(ScopeSpec {
+        projects: vec!["demo-app-prod".into()],
+        ..Default::default()
+    });
+    app.storage.buckets = vec![
+        UnifiedBucket {
+            bucket: StorageBucket {
+                provider: CloudProvider::Gcp,
+                account: "demo-app-prod".into(),
+                name: "demo-prod-assets".into(),
+                location: "US".into(),
+                storage_class: "STANDARD".into(),
+                created_at: "2025-06-01T12:00:00Z".into(),
+                labels: std::collections::BTreeMap::new(),
+                posture: BucketPosture {
+                    public_access_prevention: PublicAccessPrevention::Inherited,
+                    uniform_access: Some(false),
+                    versioning_enabled: Some(false),
+                    encryption_kind: EncryptionKind::CloudManaged,
+                    lifecycle_rules: 0,
+                    retention_locked: None,
+                    soft_delete_seconds: Some(604800),
+                },
+            },
+            findings: vec![
+                StorageFinding {
+                    severity: StorageSeverity::High,
+                    code: "PUBLIC_ACCESS_NOT_ENFORCED".into(),
+                    title: "Public access prevention not enforced".into(),
+                    detail: "Bucket inherits public access prevention setting".into(),
+                    recommendation: "Enforce public access prevention".into(),
+                },
+                StorageFinding {
+                    severity: StorageSeverity::Medium,
+                    code: "VERSIONING_DISABLED".into(),
+                    title: "Object versioning disabled".into(),
+                    detail: "Object versioning is not enabled on this bucket".into(),
+                    recommendation: "Enable versioning".into(),
+                },
+            ],
+        },
+        UnifiedBucket {
+            bucket: StorageBucket {
+                provider: CloudProvider::Aws,
+                account: "123456789012".into(),
+                name: "demo-s3-archive".into(),
+                location: "us-east-1".into(),
+                storage_class: "STANDARD".into(),
+                created_at: "2025-08-15T08:30:00Z".into(),
+                labels: std::collections::BTreeMap::new(),
+                posture: BucketPosture {
+                    public_access_prevention: PublicAccessPrevention::Enforced,
+                    uniform_access: Some(true),
+                    versioning_enabled: Some(true),
+                    encryption_kind: EncryptionKind::CustomerManaged {
+                        key_id: "arn:aws:kms:us-east-1:123456789012:key/demo-key".into(),
+                    },
+                    lifecycle_rules: 2,
+                    retention_locked: Some(false),
+                    soft_delete_seconds: None,
+                },
+            },
+            findings: Vec::new(),
+        },
+    ];
+    app.storage.bucket_table.select(Some(0));
+    app
+}
+
+#[test]
+fn storage_buckets_snapshot() {
+    let mut app = storage_app();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn storage_objects_with_preview_snapshot() {
+    use kctl_cloud::storage::{ObjectListingPage, ObjectPreview, StorageObject};
+
+    let mut app = storage_app();
+    let bucket = app.storage.buckets[0].clone();
+    app.storage.enter_bucket(&bucket);
+    app.storage.apply_objects_page(
+        ObjectListingPage {
+            prefixes: vec!["logs/".into(), "releases/".into()],
+            objects: vec![
+                StorageObject {
+                    bucket: "demo-prod-assets".into(),
+                    key: "config.json".into(),
+                    size: 128,
+                    updated: "2026-01-15T10:20:00Z".into(),
+                    content_type: "application/json".into(),
+                    etag: Some("etag-1".into()),
+                    generation: Some("1001".into()),
+                    storage_class: Some("STANDARD".into()),
+                },
+                StorageObject {
+                    bucket: "demo-prod-assets".into(),
+                    key: "logo.png".into(),
+                    size: 4096,
+                    updated: "2026-01-14T09:00:00Z".into(),
+                    content_type: "image/png".into(),
+                    etag: Some("etag-2".into()),
+                    generation: Some("1002".into()),
+                    storage_class: Some("STANDARD".into()),
+                },
+            ],
+            next_page_token: Some("page-2".into()),
+            truncated: true,
+        },
+        false,
+    );
+    app.storage.objects_table.select(Some(2)); // config.json
+    app.storage.selected_objects.insert("config.json".into());
+    app.storage
+        .preview
+        .begin_load(bucket.key(), "config.json".into());
+    app.storage.preview.loading = false;
+    app.storage.preview.preview = Some(ObjectPreview {
+        bucket: "demo-prod-assets".into(),
+        key: "config.json".into(),
+        content_type: "application/json".into(),
+        total_size: Some(128),
+        bytes: br#"{"env": "prod", "region": "us-central1", "replicas": 3}"#.to_vec(),
+        truncated: false,
+        is_binary: false,
+    });
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn storage_posture_snapshot() {
+    use kctl_tui::app::StorageTab;
+
+    let mut app = storage_app();
+    app.storage.tab = StorageTab::Posture;
+    app.storage.posture_table.select(Some(0));
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn storage_harden_modal_snapshot() {
+    use kctl_tui::app::{Modal, StorageHardenForm};
+
+    let mut app = storage_app();
+    let bucket = app.storage.buckets[0].clone();
+    app.modal = Modal::StorageHarden(Box::new(StorageHardenForm::new(bucket)));
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn storage_upload_modal_snapshot() {
+    use kctl_tui::app::{Modal, StorageUploadForm};
+
+    let mut app = storage_app();
+    let bucket = app.storage.buckets[0].clone();
+    app.modal = Modal::StorageUpload(Box::new(StorageUploadForm::new(bucket, "releases/")));
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn storage_download_modal_snapshot() {
+    use kctl_tui::app::{Modal, StorageDownloadForm};
+
+    let mut app = storage_app();
+    let bucket = app.storage.buckets[0].clone();
+    app.modal = Modal::StorageDownload(Box::new(StorageDownloadForm::new(
+        bucket,
+        "config.json".into(),
+        128,
+    )));
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn storage_delete_diff_modal_snapshot() {
+    use kctl_resources::storage::{StorageMutation, StorageMutationPlan};
+    use kctl_resources::{ChangeDisposition, FieldDiff, PlannedChange, ResourceId};
+    use kctl_tui::app::{AnyMutation, AnyTargets, Modal, StorageApplyPayload};
+
+    let mut app = storage_app();
+    let changes = vec![PlannedChange {
+        resource_id: ResourceId {
+            provider: None,
+            service: "gcp.storage".into(),
+            project: "demo-app-prod".into(),
+            location: "US".into(),
+            name: "demo-prod-assets/config.json".into(),
+            full_name: "gs://demo-prod-assets/config.json".into(),
+        },
+        action: "delete_object".into(),
+        disposition: ChangeDisposition::WillChange,
+        fields: vec![FieldDiff {
+            field: "object".into(),
+            before: "config.json (128 B)".into(),
+            after: "(deleted)".into(),
+        }],
+    }];
+    let plan = StorageMutationPlan {
+        changes: changes.clone(),
+        mutations: vec![StorageMutation::DeleteObject {
+            bucket: "demo-prod-assets".into(),
+            object: "config.json".into(),
+            if_generation_match: None,
+        }],
+        warnings: vec!["Bucket versioning is disabled; deletion is permanent".into()],
+    };
+    app.modal = Modal::Diff {
+        plan: changes,
+        mutation: AnyMutation::Storage {
+            title: "Delete 1 object from demo-prod-assets".into(),
+            payload: StorageApplyPayload::Gcs {
+                plan,
+                kms_patches: Vec::new(),
+            },
+        },
+        targets: AnyTargets::Storage(vec!["demo-prod-assets/config.json".into()]),
+        need_typed_confirm: true,
+        confirm: tui_input::Input::default(),
+    };
+    insta::assert_snapshot!(draw(&mut app));
+}

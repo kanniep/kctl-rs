@@ -8,8 +8,10 @@
 pub mod cloud;
 pub mod iam;
 pub mod secrets;
+pub mod storage;
 pub use iam::*;
 pub use secrets::*;
+pub use storage::*;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -24,7 +26,6 @@ use kctl_core::config::infer_mode;
 use kctl_core::scope::{HierarchyNode, NodeKind, ScopeSpec, ScopeTree};
 use kctl_gcp::logging::LogEntry;
 use kctl_gcp::lro::OperationEvent;
-use kctl_gcp::storage::{Bucket, GcsListing};
 use kctl_gcp::trace::TraceDetail;
 use kctl_resources::cloudrun::{self, CloudRunAdapter, NatSummary, RunMutation, RunResource};
 use kctl_resources::explain::{self, Facts, Finding};
@@ -233,6 +234,8 @@ pub struct App {
     pub iam: iam::IamState,
     /// Secret Manager view state (Secrets, Versions, Hygiene + masked reveal).
     pub secrets: secrets::SecretsState,
+    /// Multi-scope, multi-cloud Storage view state (GCS + AWS S3).
+    pub storage: storage::StorageState,
 }
 
 /// Zero-allocation case-insensitive comparison matching `a.to_lowercase().cmp(&b.to_lowercase())`.
@@ -367,6 +370,7 @@ impl App {
             cloud: cloud::CloudState::default(),
             iam: iam::IamState::default(),
             secrets: secrets::SecretsState::default(),
+            storage: storage::StorageState::default(),
         }
     }
 
@@ -1042,46 +1046,212 @@ impl App {
                     state.loading = false;
                 }
             }
-            AppEvent::GcsBuckets {
+            AppEvent::StorageBucketsLoaded {
                 generation,
                 buckets,
+                warnings,
+                error,
             } => {
-                if let Modal::Gcs(state) = &mut self.modal
-                    && state.generation == generation
-                {
-                    state.buckets = buckets;
-                    state.loading = false;
-                    state.selected = 0;
-                    state.scroll = 0;
+                if generation != self.generation {
+                    return;
+                }
+                self.loading = false;
+                self.storage.loading = false;
+                for w in &warnings {
+                    self.push_log(format!("[warning] storage: {w}"));
+                }
+                self.storage.warnings = warnings;
+                if let Some(err) = error {
+                    self.storage.error = Some(err.clone());
+                    self.status = format!("storage error: {err}");
+                    self.push_log(format!("[error] storage: {err}"));
+                } else {
+                    let count = buckets.len();
+                    let warn_count = self.storage.warnings.len();
+                    self.storage.error = None;
+                    self.storage.buckets = buckets;
+                    self.storage.clamp_selections(&self.filter_text);
+                    let (crit, high, med, low) = self.storage.severity_counts();
+                    let findings = crit + high + med + low;
+                    self.status = if warn_count > 0 {
+                        format!("{count} buckets · {findings} findings · {warn_count} warnings")
+                    } else {
+                        format!("{count} buckets · {findings} findings")
+                    };
                 }
             }
-            AppEvent::GcsObjects {
+            AppEvent::StorageObjectsPageLoaded {
+                generation,
+                request_id,
+                bucket_key,
+                prefix,
+                append,
+                result,
+            } => {
+                if generation != self.generation
+                    || request_id != self.storage.request_seq
+                    || self.storage.active_bucket_key.as_deref() != Some(bucket_key.as_str())
+                    || self.storage.prefix != prefix
+                {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let has_more = page.next_page_token.is_some();
+                        self.storage.apply_objects_page(page, append);
+                        self.storage.clamp_selections(&self.filter_text);
+                        let p_count = self.storage.prefixes.len();
+                        let o_count = self.storage.objects.len();
+                        self.status = if has_more {
+                            format!(
+                                "{p_count} prefixes, {o_count} objects loaded (press n for next page)"
+                            )
+                        } else {
+                            format!("{p_count} prefixes, {o_count} objects")
+                        };
+                    }
+                    Err(e) => {
+                        self.storage.objects_loading = false;
+                        self.storage.objects_error = Some(e.clone());
+                        self.status = format!("list objects failed: {e}");
+                        self.push_log(format!("[error] storage list: {e}"));
+                    }
+                }
+            }
+            AppEvent::StoragePreviewLoaded {
+                generation,
+                request_id,
+                bucket_key,
+                key,
+                result,
+            } => {
+                if generation != self.generation
+                    || request_id != self.storage.request_seq
+                    || !self.storage.preview.open
+                    || self.storage.preview.bucket_key != bucket_key
+                    || self.storage.preview.key != key
+                {
+                    return;
+                }
+                self.storage.preview.loading = false;
+                match result {
+                    Ok(preview) => {
+                        let is_bin = preview.is_binary;
+                        let len = preview.bytes.len();
+                        let trunc = preview.truncated;
+                        self.storage.preview.hex_mode = is_bin;
+                        self.storage.preview.error = None;
+                        self.storage.preview.preview = Some(preview);
+                        self.storage.preview.scroll = 0;
+                        self.status = format!(
+                            "preview {key}: {}{}",
+                            storage::format_bytes(len as u64),
+                            if trunc { " (truncated to 64 KiB)" } else { "" }
+                        );
+                    }
+                    Err(e) => {
+                        self.storage.preview.error = Some(e.clone());
+                        self.status = format!("preview failed: {e}");
+                        self.push_log(format!("[error] storage preview: {e}"));
+                    }
+                }
+            }
+            AppEvent::StorageDownloadDone {
                 generation,
                 bucket,
-                prefix,
-                listing,
+                key,
+                dest,
+                result,
             } => {
-                if let Modal::Gcs(state) = &mut self.modal
-                    && state.generation == generation
-                {
-                    state.bucket = bucket;
-                    state.prefix = prefix;
-                    state.listing = Some(listing);
-                    state.loading = false;
-                    state.selected = 0;
-                    state.scroll = 0;
-                    state.note = None;
+                if generation != self.generation {
+                    return;
+                }
+                self.storage.downloading = None;
+                match result {
+                    Ok(bytes) => {
+                        let msg = format!(
+                            "downloaded {bucket}/{key} ({}) → {dest}",
+                            storage::format_bytes(bytes)
+                        );
+                        self.push_log(format!("[storage] {msg}"));
+                        self.status = msg;
+                    }
+                    Err(e) => {
+                        let msg = format!("download {bucket}/{key} failed: {e}");
+                        self.push_log(format!("[error] {msg}"));
+                        self.status = msg;
+                    }
                 }
             }
-            AppEvent::GcsDownload { generation, result } => {
-                if let Modal::Gcs(state) = &mut self.modal
-                    && state.generation == generation
-                {
-                    state.loading = false;
-                    state.note = Some(match result {
-                        Ok(path) => format!("downloaded → {path}"),
-                        Err(e) => format!("download failed: {e}"),
-                    });
+            AppEvent::StoragePlanReady {
+                generation,
+                title,
+                result,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.loading = false;
+                match result {
+                    Ok((plan, payload, need_typed_confirm, _destroy_msg)) => {
+                        let target_labels: Vec<String> =
+                            plan.iter().map(|c| c.resource_id.name.clone()).collect();
+                        if plan.is_empty() {
+                            self.status = format!("{title}: no changes required");
+                        } else {
+                            self.modal = Modal::Diff {
+                                plan,
+                                mutation: AnyMutation::Storage {
+                                    title: title.clone(),
+                                    payload,
+                                },
+                                targets: AnyTargets::Storage(target_labels),
+                                need_typed_confirm,
+                                confirm: Input::default(),
+                            };
+                            self.status = format!("{title}: review dry-run diff");
+                        }
+                    }
+                    Err(e) => {
+                        self.status = format!("{title} plan failed: {e}");
+                        self.push_log(format!("[error] storage plan: {e}"));
+                    }
+                }
+            }
+            AppEvent::StorageApplyDone {
+                generation,
+                title,
+                result,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.loading = false;
+                match result {
+                    Ok(summary) => {
+                        for m in &summary.messages {
+                            self.push_log(format!("[storage] {m}"));
+                        }
+                        for f in &summary.failed {
+                            self.push_log(format!("[error] storage apply: {f}"));
+                        }
+                        if summary.failed.is_empty() {
+                            self.status = format!(
+                                "{title}: applied {} (skipped {}) — press r to refresh",
+                                summary.applied, summary.skipped
+                            );
+                        } else {
+                            self.status = format!(
+                                "{title}: applied {}, {} failed (see [o] logs)",
+                                summary.applied,
+                                summary.failed.len()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.status = format!("{title} failed: {e}");
+                        self.push_log(format!("[error] storage apply: {e}"));
+                    }
                 }
             }
             AppEvent::LogsLoaded {
@@ -1647,8 +1817,29 @@ impl App {
                         kctl_resources::secrets::SecretMutation::DestroyVersion { .. }
                     ))
             );
+            let is_storage_delete = matches!(
+                &mutation,
+                AnyMutation::Storage {
+                    payload: StorageApplyPayload::Gcs { plan, .. },
+                    ..
+                } if plan.mutations.iter().any(|op| matches!(
+                    op,
+                    kctl_resources::storage::StorageMutation::DeleteObject { .. }
+                ))
+            ) || matches!(
+                &mutation,
+                AnyMutation::Storage {
+                    payload: StorageApplyPayload::S3 { plan },
+                    ..
+                } if plan.mutations.iter().any(|op| matches!(
+                    op,
+                    kctl_aws::services::s3::S3Mutation::DeleteObject { .. }
+                ))
+            );
             self.status = if is_secret_destroy {
                 "permanent destruction — type apply to confirm".into()
+            } else if is_storage_delete {
+                "permanent deletion — type apply to confirm".into()
             } else {
                 "multi-project pro mutation — type apply to confirm".into()
             };
@@ -2547,13 +2738,11 @@ impl App {
                     }
                 }
             }
-            Command::Gcs => {
-                self.modal = Modal::Gcs(Box::new(GcsState {
-                    generation: self.generation,
-                    loading: true,
-                    ..Default::default()
-                }));
-                Action::LoadGcsBuckets
+            Command::StorageProvider(provider) => {
+                self.storage.provider_filter = provider;
+                self.storage.error = None;
+                self.storage.clamp_selections(&self.filter_text);
+                Action::SwitchView(ViewKind::Storage)
             }
             Command::Agent => {
                 self.open_agent();
@@ -2664,6 +2853,12 @@ impl App {
                 name: "Secrets",
                 summary: "Secret Manager inventory, versions, hygiene audit",
                 action: WelcomeAction::Service(ViewKind::Secrets),
+            },
+            WelcomeItem {
+                shortcut: '8',
+                name: "Storage",
+                summary: "GCS & S3 buckets, paginated objects, preview & posture",
+                action: WelcomeAction::Service(ViewKind::Storage),
             },
         ]
     }
@@ -3385,42 +3580,52 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(
-            app.execute_command(Command::Gcs),
-            Action::LoadGcsBuckets
+            app.execute_command(Command::StorageProvider(StorageProviderFilter::Gcp)),
+            Action::SwitchView(ViewKind::Storage)
         ));
-        assert!(matches!(app.modal, Modal::Gcs(_)));
+        assert_eq!(app.storage.provider_filter, StorageProviderFilter::Gcp);
         let g = app.generation;
-        app.apply(AppEvent::GcsBuckets {
-            generation: g,
-            buckets: vec![Bucket {
-                name: "b1".into(),
-                location: "US".into(),
-                storage_class: "STANDARD".into(),
-                time_created: String::new(),
-            }],
+        let bucket = UnifiedBucket::from_storage_bucket(kctl_cloud::storage::StorageBucket {
+            provider: kctl_cloud::CloudProvider::Gcp,
+            name: "b1".into(),
+            account: "p".into(),
+            location: "US".into(),
+            storage_class: "STANDARD".into(),
+            created_at: String::new(),
+            labels: BTreeMap::new(),
+            posture: kctl_cloud::storage::BucketPosture::default(),
         });
-        app.apply(AppEvent::GcsObjects {
+        app.apply(AppEvent::StorageBucketsLoaded {
             generation: g,
-            bucket: "b1".into(),
+            buckets: vec![bucket.clone()],
+            warnings: vec![],
+            error: None,
+        });
+        assert_eq!(app.storage.buckets.len(), 1);
+        app.storage.enter_bucket(&bucket);
+        let req_id = app.storage.next_request_id();
+        app.apply(AppEvent::StorageObjectsPageLoaded {
+            generation: g,
+            request_id: req_id,
+            bucket_key: bucket.key(),
             prefix: String::new(),
-            listing: GcsListing {
+            append: false,
+            result: Ok(kctl_cloud::storage::ObjectListingPage {
                 prefixes: vec!["logs/".into()],
                 objects: vec![],
-            },
+                next_page_token: None,
+                truncated: false,
+            }),
         });
-        app.apply(AppEvent::GcsDownload {
+        assert_eq!(app.storage.prefixes, vec!["logs/"]);
+        app.apply(AppEvent::StorageDownloadDone {
             generation: g,
-            result: Ok("/tmp/x".into()),
+            bucket: "b1".into(),
+            key: "a.txt".into(),
+            dest: "/tmp/a.txt".into(),
+            result: Ok(42),
         });
-        if let Modal::Gcs(s) = &app.modal {
-            assert!(!s.loading);
-            assert_eq!(s.buckets.len(), 1);
-            assert!(s.listing.is_some());
-            assert_eq!(s.bucket, "b1");
-            assert!(s.note.as_deref().unwrap().contains("downloaded"));
-        } else {
-            panic!("expected gcs modal");
-        }
+        assert!(app.status.contains("downloaded"));
     }
 
     fn run_app(projects: &[&str]) -> App {

@@ -288,7 +288,7 @@ async fn discover_rows(
                 .await
                 .map(|b| (b.items.into_iter().map(Row::Cai).collect(), b.warnings))
         }
-        ViewKind::Iam | ViewKind::Secrets => Ok((vec![], vec![])),
+        ViewKind::Iam | ViewKind::Secrets | ViewKind::Storage => Ok((vec![], vec![])),
         _ => {
             let service = view.service().expect("sql/redis/alloydb view");
             let adapter = MaintenanceAdapter::new(service);
@@ -955,103 +955,829 @@ pub fn spawn_investigate(
 }
 
 /// Spawn a trace drill: span waterfall + logs correlated by trace id.
-/// Spawn a GCS bucket listing for a project.
-pub fn spawn_gcs_buckets(
-    client: Arc<GcpClient>,
-    project: String,
+/// Spawn unified multi-cloud storage bucket discovery (GCS + AWS S3).
+///
+/// Per-project/per-provider errors (e.g. 403/404, disabled API, missing AWS
+/// credentials) are surfaced as non-fatal warnings and never abort sibling
+/// discovery.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_discover(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    aws_default_region: String,
+    aws_init_warning: Option<String>,
+    spec: Option<ScopeSpec>,
+    mode_map: BTreeMap<String, String>,
+    cached: Option<ScopeTree>,
+    provider: crate::app::StorageProviderFilter,
     generation: u64,
     tx: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        let buckets = kctl_gcp::storage::list_buckets(
-            &client,
-            &kctl_gcp::storage::storage_api_base(),
-            &project,
-        )
-        .await
-        .unwrap_or_default();
+        use crate::app::{StorageProviderFilter, UnifiedBucket};
+        use kctl_cloud::CloudScopeTree;
+        use kctl_resources::storage::{GcsStorageAdapter, StorageFilter};
+
+        let mut buckets: Vec<UnifiedBucket> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut hard_errors: Vec<String> = Vec::new();
+
+        let include_gcp = matches!(
+            provider,
+            StorageProviderFilter::All | StorageProviderFilter::Gcp
+        );
+        let include_aws = matches!(
+            provider,
+            StorageProviderFilter::All | StorageProviderFilter::Aws
+        );
+
+        let tx_scope = tx.clone();
+        let gcs_fut = async move {
+            if !include_gcp {
+                return Ok::<(Vec<UnifiedBucket>, Vec<String>), String>((Vec::new(), Vec::new()));
+            }
+            let tree = if let Some(t) = cached {
+                let _ = tx_scope
+                    .send(AppEvent::ScopeResolved {
+                        generation,
+                        tree: t.clone(),
+                    })
+                    .await;
+                t
+            } else if let Some(s) = spec {
+                match ScopeResolver::new(&gcp_client).resolve(&s, &mode_map).await {
+                    Ok(t) => {
+                        let _ = tx_scope
+                            .send(AppEvent::ScopeResolved {
+                                generation,
+                                tree: t.clone(),
+                            })
+                            .await;
+                        t
+                    }
+                    Err(e) => return Err(format!("gcp.storage scope: {e}")),
+                }
+            } else {
+                return Ok((
+                    Vec::new(),
+                    vec!["gcp.storage: no active GCP scope (press s to pick scope)".to_string()],
+                ));
+            };
+            if tree.projects.is_empty() {
+                return Ok((
+                    Vec::new(),
+                    vec!["gcp.storage: no projects in active scope".to_string()],
+                ));
+            }
+            let adapter = GcsStorageAdapter::new(gcp_client);
+            match adapter
+                .discover_buckets(&tree, &StorageFilter::default(), None)
+                .await
+            {
+                Ok(batch) => {
+                    let rows = batch
+                        .items
+                        .into_iter()
+                        .map(|d| UnifiedBucket {
+                            bucket: d.bucket,
+                            findings: d.findings,
+                        })
+                        .collect();
+                    let warns = batch.warnings;
+                    Ok((rows, warns))
+                }
+                Err(e) => Err(format!("gcp.storage: {e}")),
+            }
+        };
+
+        let s3_fut = async {
+            if !include_aws {
+                return Ok::<(Vec<UnifiedBucket>, Vec<String>), String>((Vec::new(), Vec::new()));
+            }
+            let Some(aws) = aws_client else {
+                let msg = aws_init_warning.unwrap_or_else(|| {
+                    "aws.s3: AWS credentials/profile not configured".to_string()
+                });
+                return if provider == StorageProviderFilter::Aws {
+                    Err(msg)
+                } else {
+                    Ok((Vec::new(), vec![msg]))
+                };
+            };
+            let region = if aws_default_region.is_empty() {
+                "us-east-1".to_string()
+            } else {
+                aws_default_region
+            };
+            let adapter = kctl_aws::services::s3::S3StorageAdapter::new(aws, region);
+            match adapter.discover_buckets(&CloudScopeTree::default()).await {
+                Ok(res) => {
+                    let rows = res
+                        .rows
+                        .into_iter()
+                        .map(|r| UnifiedBucket {
+                            bucket: r.bucket,
+                            findings: r.findings,
+                        })
+                        .collect();
+                    Ok((rows, res.warnings))
+                }
+                Err(e) => {
+                    let msg = format!("aws.s3: {e}");
+                    if provider == StorageProviderFilter::Aws {
+                        Err(msg)
+                    } else {
+                        Ok((Vec::new(), vec![msg]))
+                    }
+                }
+            }
+        };
+
+        let (gcs_res, s3_res) = tokio::join!(gcs_fut, s3_fut);
         if cancel.is_cancelled() {
             return;
         }
+        match gcs_res {
+            Ok((mut rows, mut warns)) => {
+                buckets.append(&mut rows);
+                warnings.append(&mut warns);
+            }
+            Err(e) => {
+                warnings.push(e.clone());
+                hard_errors.push(e);
+            }
+        }
+        match s3_res {
+            Ok((mut rows, mut warns)) => {
+                buckets.append(&mut rows);
+                warnings.append(&mut warns);
+            }
+            Err(e) => {
+                warnings.push(e.clone());
+                hard_errors.push(e);
+            }
+        }
+
+        buckets.sort_by(|a, b| {
+            a.bucket
+                .provider
+                .id()
+                .cmp(b.bucket.provider.id())
+                .then_with(|| a.bucket.account.cmp(&b.bucket.account))
+                .then_with(|| a.bucket.name.cmp(&b.bucket.name))
+        });
+
+        let error = if buckets.is_empty() && !hard_errors.is_empty() {
+            Some(hard_errors.join("; "))
+        } else {
+            None
+        };
+
         let _ = tx
-            .send(AppEvent::GcsBuckets {
+            .send(AppEvent::StorageBucketsLoaded {
                 generation,
                 buckets,
+                warnings,
+                error,
             })
             .await;
     });
 }
 
-/// Spawn one folder level of a GCS bucket.
-pub fn spawn_gcs_objects(
-    client: Arc<GcpClient>,
-    bucket: String,
+/// Spawn one paginated, delimiter-aware object listing page (GCS or S3).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_objects_page(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    bucket: crate::app::UnifiedBucket,
     prefix: String,
+    page_token: Option<String>,
+    append: bool,
     generation: u64,
+    request_id: u64,
     tx: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        let listing = kctl_gcp::storage::list_objects(
-            &client,
-            &kctl_gcp::storage::storage_api_base(),
-            &bucket,
-            &prefix,
-        )
-        .await
-        .unwrap_or_default();
+        const PAGE_SIZE: u32 = 200;
+        let bucket_key = bucket.key();
+        let name = bucket.bucket.name;
+        let account = bucket.bucket.account;
+        let location = bucket.bucket.location;
+        let result = match bucket.bucket.provider {
+            kctl_cloud::CloudProvider::Gcp => {
+                let adapter = kctl_resources::storage::GcsStorageAdapter::new(gcp_client);
+                adapter
+                    .list_objects_page(&name, &prefix, page_token.as_deref(), PAGE_SIZE)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            kctl_cloud::CloudProvider::Aws => match aws_client {
+                Some(aws) => {
+                    let region = if location.is_empty() {
+                        "us-east-1"
+                    } else {
+                        location.as_str()
+                    };
+                    let acct = if account.is_empty() {
+                        None
+                    } else {
+                        Some(account.as_str())
+                    };
+                    kctl_aws::services::s3::list_objects_v2(
+                        &aws,
+                        region,
+                        &name,
+                        &prefix,
+                        page_token.as_deref(),
+                        PAGE_SIZE,
+                        acct,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                }
+                None => Err("AWS client unavailable".to_string()),
+            },
+            other => Err(format!("storage provider {other} not yet supported")),
+        };
         if cancel.is_cancelled() {
             return;
         }
         let _ = tx
-            .send(AppEvent::GcsObjects {
+            .send(AppEvent::StorageObjectsPageLoaded {
                 generation,
-                bucket,
+                request_id,
+                bucket_key,
                 prefix,
-                listing,
+                append,
+                result,
             })
             .await;
     });
 }
 
-/// Download a GCS object to the local downloads dir.
-pub fn spawn_gcs_download(
-    client: Arc<GcpClient>,
-    bucket: String,
-    object: String,
+/// Spawn a bounded 64 KiB ranged object preview (secret-redacted for text).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_preview(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    bucket: crate::app::UnifiedBucket,
+    key: String,
+    generation: u64,
+    request_id: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let max_bytes = crate::app::STORAGE_PREVIEW_MAX_BYTES as u64;
+        let bucket_key = bucket.key();
+        let name = bucket.bucket.name;
+        let account = bucket.bucket.account;
+        let location = bucket.bucket.location;
+        let result = match bucket.bucket.provider {
+            kctl_cloud::CloudProvider::Gcp => {
+                let adapter = kctl_resources::storage::GcsStorageAdapter::new(gcp_client);
+                adapter
+                    .preview_object_redacted(&name, &key, max_bytes)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            kctl_cloud::CloudProvider::Aws => match aws_client {
+                Some(aws) => {
+                    let region = if location.is_empty() {
+                        "us-east-1"
+                    } else {
+                        location.as_str()
+                    };
+                    let acct = if account.is_empty() {
+                        None
+                    } else {
+                        Some(account.as_str())
+                    };
+                    match kctl_aws::services::s3::preview_object(
+                        &aws, region, &name, &key, max_bytes, acct,
+                    )
+                    .await
+                    {
+                        Ok(mut preview) => {
+                            if !preview.is_binary && !preview.bytes.is_empty() {
+                                let text = String::from_utf8_lossy(&preview.bytes);
+                                let redacted = kctl_core::redact::redact_text(&text);
+                                preview.bytes = redacted.into_bytes();
+                            }
+                            Ok(preview)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                None => Err("AWS client unavailable".to_string()),
+            },
+            other => Err(format!("storage provider {other} not yet supported")),
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::StoragePreviewLoaded {
+                generation,
+                request_id,
+                bucket_key,
+                key,
+                result,
+            })
+            .await;
+    });
+}
+
+/// Spawn a streaming `tokio::fs` object download (never buffers full object in RAM).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_download(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    bucket: crate::app::UnifiedBucket,
+    key: String,
+    dest_path: String,
     generation: u64,
     tx: mpsc::Sender<AppEvent>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        let result = async {
-            let bytes = kctl_gcp::storage::download_object(
-                &client,
-                &kctl_gcp::storage::storage_api_base(),
-                &bucket,
-                &object,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let dir = std::env::var("KCTL_DOWNLOAD_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| std::env::temp_dir().join("kctl-downloads"));
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|e| e.to_string())?;
-            let fname = object.rsplit('/').next().unwrap_or("object");
-            let path = dir.join(fname);
-            tokio::fs::write(&path, &bytes)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok::<String, String>(path.display().to_string())
-        }
-        .await;
+        let dest = std::path::PathBuf::from(&dest_path);
+        let name = bucket.bucket.name;
+        let account = bucket.bucket.account;
+        let location = bucket.bucket.location;
+        let result = match bucket.bucket.provider {
+            kctl_cloud::CloudProvider::Gcp => {
+                let adapter = kctl_resources::storage::GcsStorageAdapter::new(gcp_client);
+                adapter
+                    .download_object_to_file(&name, &key, &dest)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            kctl_cloud::CloudProvider::Aws => match aws_client {
+                Some(aws) => {
+                    let region = if location.is_empty() {
+                        "us-east-1"
+                    } else {
+                        location.as_str()
+                    };
+                    let acct = if account.is_empty() {
+                        None
+                    } else {
+                        Some(account.as_str())
+                    };
+                    kctl_aws::services::s3::download_object_to_file(
+                        &aws, region, &name, &key, &dest, acct,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                }
+                None => Err("AWS client unavailable".to_string()),
+            },
+            other => Err(format!("storage provider {other} not yet supported")),
+        };
         if cancel.is_cancelled() {
             return;
         }
-        let _ = tx.send(AppEvent::GcsDownload { generation, result }).await;
+        let _ = tx
+            .send(AppEvent::StorageDownloadDone {
+                generation,
+                bucket: name,
+                key,
+                dest: dest_path,
+                result,
+            })
+            .await;
+    });
+}
+
+/// Spawn a dry-run object upload plan (zero write HTTP requests).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_plan_upload(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    bucket: crate::app::UnifiedBucket,
+    local_path: String,
+    object_key: String,
+    content_type: Option<String>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        use crate::app::StorageApplyPayload;
+
+        let name = bucket.bucket.name;
+        let account = bucket.bucket.account;
+        let location = bucket.bucket.location;
+        let title = format!("Upload {name}/{object_key}");
+        let local_path = std::path::PathBuf::from(local_path);
+        let result = match bucket.bucket.provider {
+            kctl_cloud::CloudProvider::Gcp => {
+                let adapter = kctl_resources::storage::GcsStorageAdapter::new(gcp_client);
+                let muts = vec![kctl_resources::storage::StorageMutation::UploadObject {
+                    bucket: name,
+                    object: object_key,
+                    local_path,
+                    content_type,
+                }];
+                adapter
+                    .plan_storage_mutations(&muts)
+                    .await
+                    .map(|plan| {
+                        let changes = plan.changes.clone();
+                        (
+                            changes,
+                            StorageApplyPayload::Gcs {
+                                plan,
+                                kms_patches: Vec::new(),
+                            },
+                            false,
+                            None,
+                        )
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            kctl_cloud::CloudProvider::Aws => match aws_client {
+                Some(aws) => {
+                    let region = if location.is_empty() {
+                        "us-east-1".to_string()
+                    } else {
+                        location
+                    };
+                    let acct = if account.is_empty() {
+                        None
+                    } else {
+                        Some(account)
+                    };
+                    let adapter = kctl_aws::services::s3::S3StorageAdapter::new(aws, &region);
+                    let muts = vec![kctl_aws::services::s3::S3Mutation::UploadObject {
+                        account: acct,
+                        region,
+                        bucket: name,
+                        key: object_key,
+                        local_path,
+                        content_type,
+                    }];
+                    adapter
+                        .plan_s3_mutations(&muts)
+                        .await
+                        .map(|plan| {
+                            let changes = plan.changes.clone();
+                            (changes, StorageApplyPayload::S3 { plan }, false, None)
+                        })
+                        .map_err(|e| e.to_string())
+                }
+                None => Err("AWS client unavailable".to_string()),
+            },
+            other => Err(format!("storage provider {other} not yet supported")),
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::StoragePlanReady {
+                generation,
+                title,
+                result,
+            })
+            .await;
+    });
+}
+
+/// Spawn a dry-run object delete plan for one or more keys (zero write HTTP requests).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_plan_delete(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    bucket: crate::app::UnifiedBucket,
+    keys: Vec<String>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        use crate::app::StorageApplyPayload;
+
+        let name = bucket.bucket.name;
+        let account = bucket.bucket.account;
+        let location = bucket.bucket.location;
+        let title = if keys.len() == 1 {
+            format!("Delete {name}/{}", keys[0])
+        } else {
+            format!("Delete {} objects in {name}", keys.len())
+        };
+        let destroy_msg = Some("Permanent object deletion — type apply to confirm".to_string());
+        let result = match bucket.bucket.provider {
+            kctl_cloud::CloudProvider::Gcp => {
+                let adapter = kctl_resources::storage::GcsStorageAdapter::new(gcp_client);
+                let muts: Vec<_> = keys
+                    .into_iter()
+                    .map(
+                        |key| kctl_resources::storage::StorageMutation::DeleteObject {
+                            bucket: name.clone(),
+                            object: key,
+                            if_generation_match: None,
+                        },
+                    )
+                    .collect();
+                adapter
+                    .plan_storage_mutations(&muts)
+                    .await
+                    .map(|plan| {
+                        let changes = plan.changes.clone();
+                        (
+                            changes,
+                            StorageApplyPayload::Gcs {
+                                plan,
+                                kms_patches: Vec::new(),
+                            },
+                            true,
+                            destroy_msg,
+                        )
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            kctl_cloud::CloudProvider::Aws => match aws_client {
+                Some(aws) => {
+                    let region = if location.is_empty() {
+                        "us-east-1".to_string()
+                    } else {
+                        location
+                    };
+                    let acct = if account.is_empty() {
+                        None
+                    } else {
+                        Some(account)
+                    };
+                    let adapter = kctl_aws::services::s3::S3StorageAdapter::new(aws, &region);
+                    let muts: Vec<_> = keys
+                        .into_iter()
+                        .map(|key| kctl_aws::services::s3::S3Mutation::DeleteObject {
+                            account: acct.clone(),
+                            region: region.clone(),
+                            bucket: name.clone(),
+                            key,
+                        })
+                        .collect();
+                    adapter
+                        .plan_s3_mutations(&muts)
+                        .await
+                        .map(|plan| {
+                            let changes = plan.changes.clone();
+                            (changes, StorageApplyPayload::S3 { plan }, true, destroy_msg)
+                        })
+                        .map_err(|e| e.to_string())
+                }
+                None => Err("AWS client unavailable".to_string()),
+            },
+            other => Err(format!("storage provider {other} not yet supported")),
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::StoragePlanReady {
+                generation,
+                title,
+                result,
+            })
+            .await;
+    });
+}
+
+/// Spawn a dry-run bucket hardening plan (zero write HTTP requests).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_plan_harden(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    bucket: crate::app::UnifiedBucket,
+    spec: kctl_cloud::storage::BucketHardeningSpec,
+    kms_key: Option<String>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        use crate::app::StorageApplyPayload;
+
+        let name = bucket.bucket.name;
+        let account = bucket.bucket.account;
+        let location = bucket.bucket.location;
+        let title = format!("Harden bucket {name}");
+        let result = match bucket.bucket.provider {
+            kctl_cloud::CloudProvider::Gcp => {
+                let adapter = kctl_resources::storage::GcsStorageAdapter::new(gcp_client.clone());
+                let muts = vec![kctl_resources::storage::StorageMutation::HardenBucket {
+                    bucket: name.clone(),
+                    project: if account.is_empty() {
+                        None
+                    } else {
+                        Some(account.clone())
+                    },
+                    spec,
+                }];
+                match adapter.plan_storage_mutations(&muts).await {
+                    Ok(mut plan) => {
+                        let mut kms_patches = Vec::new();
+                        if let Some(target_kms) =
+                            kms_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            let before_kms = match kctl_gcp::storage::get_bucket_detailed(
+                                &gcp_client,
+                                &kctl_gcp::storage::storage_api_base(),
+                                &name,
+                            )
+                            .await
+                            {
+                                Ok(rb) => match rb.posture.encryption_kind {
+                                    kctl_cloud::storage::EncryptionKind::CustomerManaged {
+                                        key_id,
+                                    } => key_id,
+                                    _ => "google-managed".to_string(),
+                                },
+                                Err(_) => "unknown".to_string(),
+                            };
+                            if before_kms != target_kms {
+                                kms_patches.push((
+                                    account.clone(),
+                                    name.clone(),
+                                    target_kms.to_string(),
+                                ));
+                                if let Some(ch) = plan.changes.first_mut() {
+                                    ch.disposition = kctl_resources::ChangeDisposition::WillChange;
+                                    ch.fields.push(kctl_resources::FieldDiff {
+                                        field: "encryption.defaultKmsKeyName".into(),
+                                        before: before_kms,
+                                        after: target_kms.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        let changes = plan.changes.clone();
+                        Ok((
+                            changes,
+                            StorageApplyPayload::Gcs { plan, kms_patches },
+                            false,
+                            None,
+                        ))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            kctl_cloud::CloudProvider::Aws => match aws_client {
+                Some(aws) => {
+                    let region = if location.is_empty() {
+                        "us-east-1".to_string()
+                    } else {
+                        location
+                    };
+                    let acct = if account.is_empty() {
+                        None
+                    } else {
+                        Some(account)
+                    };
+                    let adapter = kctl_aws::services::s3::S3StorageAdapter::new(aws, &region);
+                    let muts = vec![kctl_aws::services::s3::S3Mutation::HardenBucket {
+                        account: acct,
+                        region,
+                        bucket: name,
+                        spec,
+                    }];
+                    adapter
+                        .plan_s3_mutations(&muts)
+                        .await
+                        .map(|plan| {
+                            let changes = plan.changes.clone();
+                            (changes, StorageApplyPayload::S3 { plan }, false, None)
+                        })
+                        .map_err(|e| e.to_string())
+                }
+                None => Err("AWS client unavailable".to_string()),
+            },
+            other => Err(format!("storage provider {other} not yet supported")),
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::StoragePlanReady {
+                generation,
+                title,
+                result,
+            })
+            .await;
+    });
+}
+
+/// Apply a confirmed dry-run storage mutation plan (GCS or S3).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_storage_apply(
+    gcp_client: Arc<GcpClient>,
+    aws_client: Option<Arc<kctl_aws::AwsClient>>,
+    title: String,
+    payload: crate::app::StorageApplyPayload,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        use crate::app::{StorageApplyPayload, StorageApplySummary};
+
+        let opts = ApplyOptions {
+            dry_run: false,
+            concurrency: 4,
+            ..ApplyOptions::default()
+        };
+        let result = match payload {
+            StorageApplyPayload::Gcs { plan, kms_patches } => {
+                let adapter = kctl_resources::storage::GcsStorageAdapter::new(gcp_client.clone());
+                let mut sum = match adapter.apply_storage_mutations(&plan, opts).await {
+                    Ok(rep) => {
+                        let applied = rep.counts.get("applied").copied().unwrap_or(0);
+                        let skipped = rep.counts.get("unchanged").copied().unwrap_or(0)
+                            + rep.counts.get("skipped").copied().unwrap_or(0);
+                        let failed_count = rep.counts.get("failed").copied().unwrap_or(0);
+                        let mut failed = Vec::new();
+                        if failed_count > 0 {
+                            failed.push(format!("{failed_count} GCS mutation(s) failed"));
+                        }
+                        StorageApplySummary {
+                            applied,
+                            skipped,
+                            failed,
+                            messages: rep.warnings,
+                        }
+                    }
+                    Err(e) => StorageApplySummary {
+                        applied: 0,
+                        skipped: 0,
+                        failed: vec![e.to_string()],
+                        messages: Vec::new(),
+                    },
+                };
+                for (_project, bucket, kms_key) in kms_patches {
+                    let patch = serde_json::json!({
+                        "encryption": { "defaultKmsKeyName": kms_key }
+                    });
+                    match kctl_gcp::storage::patch_bucket(
+                        &gcp_client,
+                        &kctl_gcp::storage::storage_api_base(),
+                        &bucket,
+                        &patch,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            if sum.applied == 0 {
+                                sum.applied = 1;
+                            }
+                            sum.messages.push(format!("{bucket}: CMEK updated"));
+                        }
+                        Err(e) => {
+                            sum.failed.push(format!("{bucket} CMEK patch: {e}"));
+                        }
+                    }
+                }
+                Ok(sum)
+            }
+            StorageApplyPayload::S3 { plan } => match aws_client {
+                Some(aws) => {
+                    let adapter = kctl_aws::services::s3::S3StorageAdapter::new(aws, "us-east-1");
+                    match adapter.apply_s3_mutations(&plan, opts).await {
+                        Ok(rep) => {
+                            let applied = rep.counts.get("applied").copied().unwrap_or(0);
+                            let skipped = rep.counts.get("unchanged").copied().unwrap_or(0)
+                                + rep.counts.get("skipped").copied().unwrap_or(0);
+                            let failed_count = rep.counts.get("failed").copied().unwrap_or(0);
+                            let mut failed = Vec::new();
+                            if failed_count > 0 {
+                                failed.push(format!("{failed_count} S3 mutation(s) failed"));
+                            }
+                            Ok(StorageApplySummary {
+                                applied,
+                                skipped,
+                                failed,
+                                messages: rep.warnings,
+                            })
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                None => Err("AWS client unavailable".to_string()),
+            },
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::StorageApplyDone {
+                generation,
+                title,
+                result,
+            })
+            .await;
     });
 }
 

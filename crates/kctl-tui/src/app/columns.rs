@@ -156,6 +156,19 @@ const SECRETS_ALL_COLUMNS: &[Column] = &[
     extra("etag", "ETAG", Width::Fixed(16)),
 ];
 
+const STORAGE_ALL_COLUMNS: &[Column] = &[
+    col("provider", "PROVIDER", Width::Fixed(8), true),
+    col("name", "BUCKET", Width::Min(24), true),
+    col("scope", "SCOPE", Width::Fixed(20), true),
+    col("location", "LOCATION", Width::Fixed(14), true),
+    col("class", "CLASS", Width::Fixed(12), true),
+    col("pap", "PAP", Width::Fixed(10), true),
+    col("ubla", "UBLA", Width::Fixed(6), true),
+    col("versioning", "VER", Width::Fixed(5), true),
+    col("encryption", "ENCRYPTION", Width::Fixed(14), true),
+    col("findings", "FINDINGS", Width::Fixed(10), true),
+];
+
 /// Full catalog of selectable columns for a view.
 pub fn all_columns(view: ViewKind) -> Vec<Column> {
     match view {
@@ -166,6 +179,7 @@ pub fn all_columns(view: ViewKind) -> Vec<Column> {
         ViewKind::Cai => CAI_ALL_COLUMNS.to_vec(),
         ViewKind::Iam => IAM_ALL_COLUMNS.to_vec(),
         ViewKind::Secrets => SECRETS_ALL_COLUMNS.to_vec(),
+        ViewKind::Storage => STORAGE_ALL_COLUMNS.to_vec(),
     }
 }
 

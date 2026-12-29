@@ -110,7 +110,7 @@ pub(super) fn render_welcome(f: &mut Frame, area: Rect, app: &mut App) {
 
     if show_hints {
         let hints = Line::from(
-            " 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · 6 IAM · 7 Secrets · P picker · : cmd · ? help ",
+            " 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · 6 IAM · 7 Secrets · 8 Storage · P picker · : cmd · ? help ",
         )
         .dim();
         f.render_widget(Paragraph::new(hints), rows[3]);

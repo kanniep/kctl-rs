@@ -216,6 +216,7 @@ pub enum ViewKind {
     Cai,
     Iam,
     Secrets,
+    Storage,
 }
 
 impl ViewKind {
@@ -228,8 +229,11 @@ impl ViewKind {
             "alloydb" => Ok(Self::AlloyDb),
             "iam" | "iam-view" => Ok(Self::Iam),
             "secrets" | "sm" | "secret" => Ok(Self::Secrets),
+            "storage" | "buckets" | "gcs" | "s3" => Ok(Self::Storage),
             other => {
-                anyhow::bail!("unknown view {other:?} (cai|run|sql|redis|alloydb|iam|secrets)")
+                anyhow::bail!(
+                    "unknown view {other:?} (cai|run|sql|redis|alloydb|iam|secrets|storage)"
+                )
             }
         }
     }
@@ -243,6 +247,7 @@ impl ViewKind {
             Self::AlloyDb => "AlloyDB",
             Self::Iam => "IAM",
             Self::Secrets => "Secrets",
+            Self::Storage => "Storage",
         }
     }
 
@@ -256,6 +261,7 @@ impl ViewKind {
             Self::AlloyDb => "alloydb",
             Self::Iam => "iam",
             Self::Secrets => "secrets",
+            Self::Storage => "storage",
         }
     }
 
@@ -567,19 +573,51 @@ pub enum AppEvent {
         message: String,
     },
     Log(String),
-    GcsBuckets {
+    StorageBucketsLoaded {
         generation: u64,
-        buckets: Vec<Bucket>,
+        buckets: Vec<UnifiedBucket>,
+        warnings: Vec<String>,
+        error: Option<String>,
     },
-    GcsObjects {
+    StorageObjectsPageLoaded {
+        generation: u64,
+        request_id: u64,
+        bucket_key: String,
+        prefix: String,
+        append: bool,
+        result: Result<kctl_cloud::storage::ObjectListingPage, String>,
+    },
+    StoragePreviewLoaded {
+        generation: u64,
+        request_id: u64,
+        bucket_key: String,
+        key: String,
+        result: Result<kctl_cloud::storage::ObjectPreview, String>,
+    },
+    StorageDownloadDone {
         generation: u64,
         bucket: String,
-        prefix: String,
-        listing: GcsListing,
+        key: String,
+        dest: String,
+        result: Result<u64, String>,
     },
-    GcsDownload {
+    StoragePlanReady {
         generation: u64,
-        result: Result<String, String>,
+        title: String,
+        result: Result<
+            (
+                Vec<PlannedChange>,
+                StorageApplyPayload,
+                bool,
+                Option<String>,
+            ),
+            String,
+        >,
+    },
+    StorageApplyDone {
+        generation: u64,
+        title: String,
+        result: Result<StorageApplySummary, String>,
     },
     AccessibleScopesLoaded {
         generation: u64,
@@ -654,8 +692,8 @@ pub enum Command {
     Bookmark(String),
     /// Jump to a saved bookmark scope (`:go <name>`).
     Go(String),
-    /// Open the Cloud Storage browser (`:gcs`).
-    Gcs,
+    /// Switch to the multi-scope Storage view filtered to a specific provider (`:gcs` / `:s3`).
+    StorageProvider(StorageProviderFilter),
     /// Open the tool-calling agent modal (`:agent`).
     Agent,
     /// Open the interactive accessible-scope picker modal (`:scopes` / `:scope`).
@@ -715,17 +753,49 @@ pub enum Action {
     SaveLayouts(std::collections::BTreeMap<String, Vec<String>>),
     /// Persist named scope bookmarks to config (name -> scope string).
     SaveBookmarks(std::collections::BTreeMap<String, String>),
-    /// Load buckets for the GCS browser.
-    LoadGcsBuckets,
-    /// Load one folder level of a bucket.
-    LoadGcsObjects {
-        bucket: String,
+    /// Load one page of prefixes and objects inside a bucket (GCS or S3).
+    StorageListObjects {
+        bucket: UnifiedBucket,
         prefix: String,
+        page_token: Option<String>,
+        append: bool,
+        generation: u64,
+        request_id: u64,
     },
-    /// Download an object to the local downloads dir.
-    DownloadGcs {
-        bucket: String,
-        object: String,
+    /// Fetch a bounded (64 KiB) binary-safe preview of an object.
+    StoragePreviewObject {
+        bucket: UnifiedBucket,
+        key: String,
+        generation: u64,
+        request_id: u64,
+    },
+    /// Stream-download an object to a local file asynchronously (`tokio::fs`).
+    StorageDownloadObject {
+        bucket: UnifiedBucket,
+        key: String,
+        dest_path: String,
+        generation: u64,
+    },
+    /// Read a local file asynchronously and compute a dry-run upload plan.
+    StoragePlanUpload {
+        bucket: UnifiedBucket,
+        object_key: String,
+        local_path: String,
+        content_type: Option<String>,
+        generation: u64,
+    },
+    /// Compute a dry-run delete plan for one or more object keys.
+    StoragePlanDelete {
+        bucket: UnifiedBucket,
+        keys: Vec<String>,
+        generation: u64,
+    },
+    /// Compute a dry-run bucket hardening plan (PAP / UBLA / versioning / optional KMS).
+    StoragePlanHarden {
+        bucket: UnifiedBucket,
+        spec: kctl_cloud::storage::BucketHardeningSpec,
+        kms_key_name: Option<String>,
+        generation: u64,
     },
     /// Load accessible folders and projects for the scope picker modal.
     LoadAccessibleScopes,
@@ -783,14 +853,20 @@ pub enum Action {
         path: String,
         generation: u64,
     },
+    /// Refresh unified multi-cloud storage buckets (works even in AWS-only mode).
+    RefreshStorage,
 }
 
-/// A confirmed mutation: maintenance (SQL/Redis/AlloyDB), Cloud Run, or Secret Manager.
+/// A confirmed mutation: maintenance (SQL/Redis/AlloyDB), Cloud Run, Secret Manager, or Storage.
 #[derive(Debug, Clone)]
 pub enum AnyMutation {
     Ma(MaMutation),
     Run(RunMutation),
     Secret(kctl_resources::secrets::SecretMutationPlan),
+    Storage {
+        title: String,
+        payload: StorageApplyPayload,
+    },
 }
 
 /// Mutation targets paired with their mutation family.
@@ -799,6 +875,7 @@ pub enum AnyTargets {
     Ma(Vec<MaResource>),
     Run(Vec<RunResource>),
     Secret(Vec<String>),
+    Storage(Vec<String>),
 }
 
 impl AnyTargets {
@@ -807,6 +884,7 @@ impl AnyTargets {
             Self::Ma(v) => v.len(),
             Self::Run(v) => v.len(),
             Self::Secret(v) => v.len(),
+            Self::Storage(v) => v.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -817,6 +895,7 @@ impl AnyTargets {
             Self::Ma(v) => v.iter().map(|t| t.project.as_str()).collect(),
             Self::Run(v) => v.iter().map(|t| t.project.as_str()).collect(),
             Self::Secret(v) => v.iter().map(String::as_str).collect(),
+            Self::Storage(v) => v.iter().map(String::as_str).collect(),
         }
     }
     /// Multi-project pro-mode mutations require typing "apply" to confirm.
@@ -838,21 +917,6 @@ pub struct OpState {
     pub status: Option<String>,
     pub elapsed_ms: u64,
     pub error: Option<String>,
-}
-
-/// Cloud Storage browser state: bucket list, then folder-aware object listing.
-#[derive(Debug, Clone, Default)]
-pub struct GcsState {
-    pub generation: u64,
-    pub buckets: Vec<Bucket>,
-    /// `None` = bucket list; `Some` = objects in `bucket` under `prefix`.
-    pub listing: Option<GcsListing>,
-    pub bucket: String,
-    pub prefix: String,
-    pub selected: usize,
-    pub scroll: usize,
-    pub loading: bool,
-    pub note: Option<String>,
 }
 
 /// Action modal: input form -> dry-run diff preview -> explicit confirm.
@@ -878,7 +942,12 @@ pub enum Modal {
     Investigate(Box<InvestigateState>),
     Explain(Box<ExplainState>),
     Xray(Box<XrayState>),
-    Gcs(Box<GcsState>),
+    /// Guided Storage object upload form (produces dry-run Modal::Diff).
+    StorageUpload(Box<StorageUploadForm>),
+    /// Guided Storage bucket hardening form (produces dry-run Modal::Diff).
+    StorageHarden(Box<StorageHardenForm>),
+    /// Guided Storage streaming async download form.
+    StorageDownload(Box<StorageDownloadForm>),
     Agent(Box<AgentState>),
     ScopePicker(Box<ScopePickerState>),
     /// Interactive column selector for the active view (`C` / `:cols`).

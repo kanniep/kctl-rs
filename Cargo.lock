@@ -1930,6 +1930,7 @@ dependencies = [
  "insta",
  "jiff",
  "kctl-ai",
+ "kctl-aws",
  "kctl-cloud",
  "kctl-core",
  "kctl-gcp",

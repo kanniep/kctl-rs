@@ -27,6 +27,7 @@ mod logo;
 mod logs;
 mod modals;
 mod secrets;
+mod storage;
 mod table;
 mod welcome;
 use detail::render_detail;
@@ -35,9 +36,8 @@ use help::render_help;
 use iam::render_iam;
 use logs::render_logs;
 use modals::{
-    render_agent, render_column_picker, render_diff, render_explain, render_form, render_gcs,
-    render_iam_diff, render_iam_form, render_iam_result, render_nat, render_scope_picker,
-    render_xray,
+    render_agent, render_column_picker, render_diff, render_explain, render_form, render_iam_diff,
+    render_iam_form, render_iam_result, render_nat, render_scope_picker, render_xray,
 };
 use table::render_table;
 use welcome::render_welcome;
@@ -88,6 +88,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
         app.table_geom = TableGeom::default();
     } else if app.view == ViewKind::Secrets {
         secrets::render_secrets(f, content, app);
+        app.pane_layout = PaneLayout::default();
+        app.table_geom = TableGeom::default();
+    } else if app.view == ViewKind::Storage {
+        storage::render_storage(f, content, app);
         app.pane_layout = PaneLayout::default();
         app.table_geom = TableGeom::default();
     } else if app.screen_mode == ScreenMode::Full {
@@ -192,14 +196,26 @@ pub fn render(f: &mut Frame, app: &mut App) {
             confirm,
             targets,
         } => {
-            let destroy_warning = matches!(
-                mutation,
+            let destroy_warning = match mutation {
                 crate::app::AnyMutation::Secret(p)
-                    if p.operations.iter().any(|op| matches!(
-                        op,
-                        kctl_resources::secrets::SecretMutation::DestroyVersion { .. }
-                    ))
-            );
+                    if p.operations.iter().any(|op| {
+                        matches!(
+                            op,
+                            kctl_resources::secrets::SecretMutation::DestroyVersion { .. }
+                        )
+                    }) =>
+                {
+                    Some(
+                        " ⚠ PERMANENT DESTRUCTION: destroyed secret versions cannot be recovered — type apply to confirm:",
+                    )
+                }
+                crate::app::AnyMutation::Storage { payload, .. } if payload.is_destructive() => {
+                    Some(
+                        " ⚠ DESTRUCTIVE OBJECT DELETE: deleted objects cannot be recovered without bucket versioning — type apply to confirm:",
+                    )
+                }
+                _ => None,
+            };
             diff_btns = render_diff(
                 f,
                 area,
@@ -217,7 +233,15 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::Investigate(state) => render_investigate(f, area, state, &app.theme),
         Modal::Explain(state) => render_explain(f, area, state, &app.theme),
         Modal::Xray(state) => render_xray(f, area, state, &app.theme),
-        Modal::Gcs(state) => render_gcs(f, area, state, &app.theme),
+        Modal::StorageUpload(form) => {
+            storage::render_storage_upload_modal(f, area, form, &app.theme)
+        }
+        Modal::StorageHarden(form) => {
+            storage::render_storage_harden_modal(f, area, form, &app.theme)
+        }
+        Modal::StorageDownload(form) => {
+            storage::render_storage_download_modal(f, area, form, &app.theme)
+        }
         Modal::Agent(state) => render_agent(f, area, state, app.spinner, &app.theme),
         Modal::ScopePicker(state) => render_scope_picker(f, area, state, &app.theme),
         Modal::ColumnPicker(state) => render_column_picker(f, area, state, &app.theme),
@@ -263,6 +287,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
         ViewKind::Cai,
         ViewKind::Iam,
         ViewKind::Secrets,
+        ViewKind::Storage,
     ]
     .into_iter()
     .map(|v| {
@@ -274,6 +299,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
             ViewKind::Cai => "CAI",
             ViewKind::Iam => "IAM",
             ViewKind::Secrets => "Secrets",
+            ViewKind::Storage => "Storage",
         };
         (format!(" {short} "), v)
     })
@@ -618,6 +644,18 @@ fn render_hints(f: &mut Frame, area: Rect, app: &App) {
             }
             crate::app::SecretsTab::Hygiene => {
                 " [Tab/1-3] tab [j/k] move [Enter/d] meta [v] versions [/] filter [S] sort [u] policy [o] log [?] help"
+            }
+        }
+    } else if app.view == ViewKind::Storage {
+        match app.storage.tab {
+            crate::app::StorageTab::Buckets => {
+                " [Tab/1-3] tab [j/k] move [Enter] objects [p] provider [/] filter [u] up [h] harden [r] refresh [?] help"
+            }
+            crate::app::StorageTab::Objects => {
+                " [Tab/1-3] tab [j/k] move [Enter] open/preview [Backspace] up [n] more [x] hex/txt [d] dl [u] up [D] del"
+            }
+            crate::app::StorageTab::Posture => {
+                " [Tab/1-3] tab [j/k] move [Enter] bucket [s] sev [h] harden [p] provider [/] filter [r] refresh [?] help"
             }
         }
     } else if app.view == ViewKind::Run {

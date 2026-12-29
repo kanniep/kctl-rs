@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::popup;
 use crate::app::{
-    AgentEntry, FormKind, GcsState, SPINNER, ScopePickerKind, ScopePickerState, XrayKind, XrayState,
+    AgentEntry, FormKind, SPINNER, ScopePickerKind, ScopePickerState, XrayKind, XrayState,
 };
 use crate::theme::Palette;
 use kctl_resources::{ChangeDisposition, NatSummary};
@@ -100,89 +100,6 @@ pub(super) fn render_scope_picker(
     f.render_widget(p, chunks[1]);
 }
 
-pub(super) fn render_gcs(f: &mut Frame, area: Rect, state: &GcsState, theme: &Palette) {
-    let rect = popup(area, 80, 90);
-    f.render_widget(Clear, rect);
-    let title = if state.listing.is_none() {
-        " Cloud Storage — Enter open, j/k move, Esc close ".to_string()
-    } else {
-        format!(
-            " {}/{} — Enter open, Backspace up, d download, Esc close ",
-            state.bucket, state.prefix
-        )
-    };
-    let block = Block::bordered()
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title).bold());
-    let inner = block.inner(rect);
-    f.render_widget(block, rect);
-
-    let style_for = |idx: usize, color: ratatui::style::Color| -> Style {
-        if idx == state.selected {
-            Style::default().fg(color).add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default().fg(color)
-        }
-    };
-    let mut lines: Vec<Line> = Vec::new();
-    let mut idx = 0usize;
-    match &state.listing {
-        None => {
-            for b in &state.buckets {
-                lines.push(Line::from(Span::styled(
-                    format!("{}  {}  {}", b.name, b.location, b.storage_class),
-                    style_for(idx, theme.accent),
-                )));
-                idx += 1;
-            }
-        }
-        Some(l) => {
-            for p in &l.prefixes {
-                lines.push(Line::from(Span::styled(
-                    format!("[+] {p}"),
-                    style_for(idx, theme.info),
-                )));
-                idx += 1;
-            }
-            for o in &l.objects {
-                lines.push(Line::from(Span::styled(
-                    format!("{}  {} B  {}", o.name, o.size, o.updated),
-                    style_for(idx, theme.fg),
-                )));
-                idx += 1;
-            }
-        }
-    }
-    if state.loading {
-        lines.push(Line::from(Span::styled(
-            "loading…",
-            Style::default().fg(theme.info),
-        )));
-    }
-    if let Some(note) = &state.note {
-        lines.push(Line::from(Span::styled(
-            note.clone(),
-            Style::default().fg(theme.info),
-        )));
-    }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "(empty)",
-            Style::default().fg(theme.info),
-        )));
-    }
-    let height = inner.height as usize;
-    let scroll = if height > 0 && state.selected >= height {
-        (state.selected - height + 1) as u16
-    } else {
-        0
-    };
-    let p = Paragraph::new(lines)
-        .scroll((scroll, 0))
-        .wrap(Wrap { trim: false });
-    f.render_widget(p, inner);
-}
-
 pub(super) fn render_form(
     f: &mut Frame,
     area: Rect,
@@ -229,7 +146,7 @@ pub(super) fn render_diff(
     area: Rect,
     plan: &[kctl_resources::PlannedChange],
     need_typed_confirm: bool,
-    destroy_warning: bool,
+    destroy_warning: Option<&str>,
     confirm_value: &str,
     target_count: usize,
     fullscreen: bool,
@@ -296,11 +213,8 @@ pub(super) fn render_diff(
         .border_style(Style::default().fg(theme.accent))
         .title(Line::from(" Dry-run diff preview ").bold());
     if need_typed_confirm {
-        let prompt = if destroy_warning {
-            " ⚠ PERMANENT DESTRUCTION: destroyed secret versions cannot be recovered — type apply to confirm:"
-        } else {
-            " ⚠ multi-project pro-mode mutation — type apply to confirm:"
-        };
+        let prompt = destroy_warning
+            .unwrap_or(" ⚠ multi-project pro-mode mutation — type apply to confirm:");
         lines.push(Line::from(Span::styled(
             prompt,
             Style::default()
