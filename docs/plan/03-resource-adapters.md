@@ -180,3 +180,24 @@ Multi-scope IAM exploration, principal access analysis, custom-role management, 
   - `IAM_BROAD_ADMIN_GRANT` (Medium): unconditional admin grants outside org scope.
   - `IAM_STALE_SA_KEY` (Medium): user-managed service-account keys older than 90 days.
   - `IAM_EXPIRED_CONDITION` (Info): expired or near-expiry (<=7 days) conditional grants.
+
+## 8. Domain 7: Secret Manager Governance, Hygiene Audit & Safe Mutations (`:secrets` / `kctl gcp secrets`)
+
+Multi-scope Secret Manager inventory, deterministic hygiene auditing, and typed dry-run mutation planning across `Organization | Folder | Project` scopes:
+
+- **Metadata-Only Default (`SecretAdapter::discover` / `discover_at`):**
+  - Resolves all projects from `ScopeTree` and fans out Secret Manager v1 `list_secrets` (and optional `list_versions`) under a bounded concurrency semaphore.
+  - **Hard security invariant:** Discovery, listing, hygiene auditing, and mutation planning are strictly metadata-only and **NEVER** call `:access` (`access_secret_version`).
+  - Non-fatal resilience: HTTP `403`/`404` or disabled Secret Manager API on individual projects is recorded as a non-fatal warning so sibling projects still complete.
+  - Filters: `name_contains`, `project`, `labels`, `cmek`, `only_with_findings`, plus configurable `SecretAuditConfig`. Endpoint override for tests/emulators: `KCTL_SECRETMANAGER_ENDPOINT`.
+- **Deterministic Hygiene Rules (`audit_secret_hygiene` / `explain_secret`):**
+  - `SECRET_EXPIRED` (High): `expireTime` is in the past.
+  - `SECRET_NO_ENABLED_VERSIONS` (High): secret has zero `ENABLED` versions.
+  - `SECRET_VERSION_SPRAWL` (Medium): `ENABLED` version count exceeds `max_enabled_versions` (default `3`).
+  - `SECRET_EXPIRING_SOON` (Medium): `expireTime` falls within `expiry_warn_days` (default `30`).
+  - `SECRET_MISSING_ROTATION` (Low): neither `rotationPeriod` nor `expireTime` is configured.
+  - `SECRET_GOOGLE_MANAGED_ENCRYPTION` (Info): secret uses Google-managed encryption rather than Cloud KMS CMEK.
+- **Typed Dry-Run `SecretMutationPlan` & Zero Payload Logging:**
+  - Supports `DisableVersion`, `EnableVersion`, `DestroyVersion`, `AddVersion`, and `UpdatePolicy` (`expireTime`, `rotationPeriod`, and label add/update/remove patches).
+  - `plan_secret_mutations` computes `WillChange` / `Unchanged` / `NotApplicable` `PlannedChange` diffs without writing; `apply_secret_mutations` defaults to `dry_run: true` (0 writes) and executes only when explicitly applied.
+  - **Zero payload logging:** `SecretPayload` redacts its `Debug` output to `"[REDACTED]"`, `SecretMutation` intentionally omits `Serialize`, and `AddVersion` diffs represent new payloads solely by their SHA-256 fingerprint and byte length (`sha256:<hex> (<N> bytes)`) — raw secret bytes never enter logs, diffs, or JSON reports.

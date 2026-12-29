@@ -29,7 +29,7 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 #[test]
 fn registry_classifies_read_and_mutating_tools() {
     let tools = gcp_tools();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 28);
 
     let mutating: Vec<&str> = tools
         .iter()
@@ -43,12 +43,54 @@ fn registry_classifies_read_and_mutating_tools() {
             "plan_cloudrun_mutation",
             "plan_maintenance_mutation",
             "plan_iam_mutation",
-            "plan_role_permission_update"
+            "plan_role_permission_update",
+            "plan_secret_mutation"
         ]
     );
 
-    let alerts = tools.iter().find(|t| t.name == "list_alerts").unwrap();
-    assert!(!alerts.mutating);
+    for read_name in [
+        "list_alerts",
+        "list_secrets",
+        "inspect_secret",
+        "audit_secrets",
+    ] {
+        let def = tools.iter().find(|t| t.name == read_name).unwrap();
+        assert!(!def.mutating, "{read_name} must be non-mutating");
+    }
+}
+
+#[test]
+fn security_invariant_no_secret_payload_tool_and_prompt_enforces_boundary() {
+    let tools = gcp_tools();
+    let forbidden_substrings = [
+        "access_secret",
+        "reveal_secret",
+        "read_secret_value",
+        "get_secret_value",
+        "secret_payload",
+    ];
+    for tool in &tools {
+        let lower = tool.name.to_ascii_lowercase();
+        for forbidden in forbidden_substrings {
+            assert!(
+                !lower.contains(forbidden),
+                "registered AI tool {:?} violates no-secret-payload invariant (matched {:?})",
+                tool.name,
+                forbidden
+            );
+        }
+    }
+
+    let prompt = build_system_prompt(&AgentContext::default());
+    let prompt_lower = prompt.to_ascii_lowercase();
+    assert!(prompt.contains("list_secrets"));
+    assert!(prompt.contains("inspect_secret"));
+    assert!(prompt.contains("audit_secrets"));
+    assert!(prompt.contains("plan_secret_mutation"));
+    assert!(
+        prompt_lower.contains("secret payload values are intentionally inaccessible"),
+        "system prompt must explicitly state secret payloads are inaccessible to the agent"
+    );
 }
 
 #[test]
@@ -68,7 +110,7 @@ fn system_prompt_embeds_redacted_context_without_branding() {
     assert!(prompt.contains("cloudrun_service demo-proj/us-central1/checkout"));
     assert!(prompt.contains("[REDACTED]"));
     assert!(prompt.contains("plan_iam_mutation"));
-    assert!(prompt.contains("IAM plan tools return dry-run plan JSON only"));
+    assert!(prompt.contains("IAM and Secret Manager plan tools return dry-run plan JSON only"));
     assert!(!prompt.contains("ya29.a0AfBcD1234567890"));
 }
 
@@ -578,5 +620,255 @@ async fn iam_read_tools_and_dry_run_plan_tools_never_write() {
         requests
             .iter()
             .all(|r| { r.method.as_str() != "POST" || r.url.path().ends_with(":getIamPolicy") })
+    );
+}
+
+#[tokio::test]
+async fn secret_manager_tools_are_metadata_only_and_dry_run_never_writes() {
+    let _guard = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    unsafe {
+        std::env::set_var("KCTL_SECRETMANAGER_ENDPOINT", server.uri());
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/secrets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "secrets": [
+                {
+                    "name": "projects/p1/secrets/db-pass",
+                    "createTime": "2025-01-01T00:00:00Z",
+                    "labels": {"env": "prod", "team": "platform"},
+                    "replication": {"automatic": {}},
+                    "etag": "e-db"
+                },
+                {
+                    "name": "projects/p1/secrets/api-key",
+                    "createTime": "2025-02-01T00:00:00Z",
+                    "labels": {"env": "dev"},
+                    "replication": {
+                        "automatic": {
+                            "customerManagedEncryption": {
+                                "kmsKeyName": "projects/p1/locations/global/keyRings/r/cryptoKeys/k"
+                            }
+                        }
+                    },
+                    "expireTime": "2020-01-01T00:00:00Z",
+                    "etag": "e-api"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/secrets/db-pass"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "projects/p1/secrets/db-pass",
+            "createTime": "2025-01-01T00:00:00Z",
+            "labels": {"env": "prod", "team": "platform"},
+            "replication": {"automatic": {}},
+            "etag": "e-db"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/secrets/db-pass/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "versions": [
+                {"name": "projects/p1/secrets/db-pass/versions/1", "state": "ENABLED", "createTime": "2025-01-01T00:00:00Z"},
+                {"name": "projects/p1/secrets/db-pass/versions/2", "state": "ENABLED", "createTime": "2025-01-02T00:00:00Z"},
+                {"name": "projects/p1/secrets/db-pass/versions/3", "state": "ENABLED", "createTime": "2025-01-03T00:00:00Z"},
+                {"name": "projects/p1/secrets/db-pass/versions/4", "state": "ENABLED", "createTime": "2025-01-04T00:00:00Z"},
+                {"name": "projects/p1/secrets/db-pass/versions/5", "state": "DISABLED", "createTime": "2025-01-05T00:00:00Z"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/secrets/api-key/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "versions": [
+                {"name": "projects/p1/secrets/api-key/versions/1", "state": "DISABLED", "createTime": "2025-02-01T00:00:00Z"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/secrets/db-pass/versions/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "projects/p1/secrets/db-pass/versions/2",
+            "state": "ENABLED",
+            "createTime": "2025-01-02T00:00:00Z",
+            "etag": "v2"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/p1/secrets/db-pass/versions/5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "projects/p1/secrets/db-pass/versions/5",
+            "state": "DISABLED",
+            "createTime": "2025-01-05T00:00:00Z",
+            "etag": "v5"
+        })))
+        .mount(&server)
+        .await;
+
+    let ctx = AgentContext::default().with_default_project("p1");
+    let exec = GcpTools::with_context(client().await, ctx);
+
+    // 1. list_secrets with scope + label + include_versions
+    let listed = exec
+        .execute(&call(
+            "list_secrets",
+            json!({"scope": "projects/p1", "label": "env=prod", "include_versions": true, "limit": 10}),
+        ))
+        .await;
+    assert!(!listed.blocked);
+    let listed_v: Value = serde_json::from_str(&listed.output).unwrap();
+    assert_eq!(listed_v["total"], 1);
+    assert_eq!(listed_v["items"][0]["id"], "db-pass");
+    assert_eq!(listed_v["items"][0]["version_counts"]["enabled"], 4);
+    assert_eq!(listed_v["items"][0]["version_counts"]["disabled"], 1);
+    assert!(listed_v["items"][0]["finding_count"].as_u64().unwrap() >= 1);
+
+    // 2. inspect_secret
+    let inspected = exec
+        .execute(&call(
+            "inspect_secret",
+            json!({"project": "p1", "secret_id": "db-pass"}),
+        ))
+        .await;
+    assert!(!inspected.blocked);
+    let insp_v: Value = serde_json::from_str(&inspected.output).unwrap();
+    assert_eq!(insp_v["metadata"]["id"], "db-pass");
+    assert_eq!(insp_v["version_counts"]["enabled"], 4);
+    assert_eq!(insp_v["versions"].as_array().unwrap().len(), 5);
+    assert!(insp_v["findings"].to_string().contains("version_sprawl"));
+
+    // 3. audit_secrets with severity filtering
+    let audited = exec
+        .execute(&call(
+            "audit_secrets",
+            json!({"scope": "p1", "max_enabled_versions": 3, "min_severity": "medium", "limit": 20}),
+        ))
+        .await;
+    assert!(!audited.blocked);
+    let aud_v: Value = serde_json::from_str(&audited.output).unwrap();
+    assert_eq!(aud_v["scanned_count"], 2);
+    assert_eq!(aud_v["severity_counts"]["high"], 2); // api-key: expired + no_enabled_versions
+    assert_eq!(aud_v["severity_counts"]["medium"], 1); // db-pass: version_sprawl
+    assert_eq!(aud_v["severity_counts"]["low"], 0);
+    assert_eq!(aud_v["severity_counts"]["info"], 0);
+    assert_eq!(aud_v["findings"][0]["severity"], "high");
+
+    // 4a. plan_secret_mutation: disable_version
+    let disable_plan = exec
+        .execute(&call(
+            "plan_secret_mutation",
+            json!({"action": "disable_version", "project": "p1", "secret_id": "db-pass", "version_id": "2"}),
+        ))
+        .await;
+    assert!(disable_plan.blocked);
+    let dis_v: Value = serde_json::from_str(&disable_plan.output).unwrap();
+    assert_eq!(dis_v["dry_run"], true);
+    assert_eq!(dis_v["applied"], false);
+    assert_eq!(dis_v["staged"], false);
+    assert_eq!(
+        dis_v["cli_command"],
+        "kctl gcp secrets disable-version -p p1 db-pass --version 2 --apply"
+    );
+    assert_eq!(dis_v["plan"]["changes"][0]["disposition"], "will_change");
+
+    // 4b. plan_secret_mutation: enable_version
+    let enable_plan = exec
+        .execute(&call(
+            "plan_secret_mutation",
+            json!({"action": "enable_version", "project": "p1", "secret_id": "db-pass", "version_id": "5"}),
+        ))
+        .await;
+    assert!(enable_plan.blocked);
+    let en_v: Value = serde_json::from_str(&enable_plan.output).unwrap();
+    assert_eq!(en_v["dry_run"], true);
+    assert_eq!(
+        en_v["cli_command"],
+        "kctl gcp secrets enable-version -p p1 db-pass --version 5 --apply"
+    );
+    assert_eq!(en_v["plan"]["changes"][0]["disposition"], "will_change");
+
+    // 4c. plan_secret_mutation: destroy_version
+    let destroy_plan = exec
+        .execute(&call(
+            "plan_secret_mutation",
+            json!({"action": "destroy_version", "project": "p1", "secret_id": "db-pass", "version_id": "2"}),
+        ))
+        .await;
+    assert!(destroy_plan.blocked);
+    let dest_v: Value = serde_json::from_str(&destroy_plan.output).unwrap();
+    assert_eq!(
+        dest_v["cli_command"],
+        "kctl gcp secrets destroy-version -p p1 db-pass --version 2 --apply"
+    );
+    assert_eq!(dest_v["plan"]["changes"][0]["disposition"], "will_change");
+
+    // 4d. plan_secret_mutation: update_policy
+    let policy_plan = exec
+        .execute(&call(
+            "plan_secret_mutation",
+            json!({
+                "action": "update_policy",
+                "project": "p1",
+                "secret_id": "db-pass",
+                "rotation_period": "2592000s",
+                "labels": {"owner": "sre"}
+            }),
+        ))
+        .await;
+    assert!(policy_plan.blocked);
+    let pol_v: Value = serde_json::from_str(&policy_plan.output).unwrap();
+    assert_eq!(pol_v["dry_run"], true);
+    assert_eq!(pol_v["applied"], false);
+    assert!(
+        pol_v["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("kctl gcp secrets update-policy -p p1 db-pass")
+    );
+    assert!(pol_v["cli_command"].as_str().unwrap().ends_with("--apply"));
+    assert_eq!(pol_v["plan"]["changes"][0]["disposition"], "will_change");
+
+    // 4e. plan_secret_mutation MUST reject add_version
+    let add_ver = exec
+        .execute(&call(
+            "plan_secret_mutation",
+            json!({"action": "add_version", "project": "p1", "secret_id": "db-pass"}),
+        ))
+        .await;
+    assert!(
+        add_ver
+            .output
+            .contains("add_version is forbidden in kctl-ai")
+    );
+
+    // Never stage proposals and NEVER issue any non-GET write or :access request!
+    assert!(exec.take_proposals().is_empty());
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(!requests.is_empty());
+    assert!(
+        requests.iter().all(|r| r.method.as_str() == "GET"),
+        "expected 0 write requests, got: {:?}",
+        requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.url.path()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        requests.iter().all(|r| !r.url.path().contains(":access")),
+        "kctl-ai must never call :access on Secret Manager"
     );
 }

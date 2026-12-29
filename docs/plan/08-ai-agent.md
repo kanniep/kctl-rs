@@ -9,7 +9,7 @@
 1. **Zero Organization Branding**: System prompts, tool schemas, error messages, and fixtures contain zero organization names, domains, or project prefixes. Runtime context (`scope_label`, resolved `ScopeTree`, `project_mode_map`, active view, and focused resource) is injected dynamically from the user's local session.
 2. **Safe by Default (Dry-Run Proposal Staging)**:
    - Read tools execute live against GCP REST APIs under `GcpClient`'s bounded concurrency semaphore.
-   - Mutating tools (`scale_service`, `plan_cloudrun_mutation`, `plan_maintenance_mutation`, `plan_iam_mutation`, `plan_role_permission_update`) **never dispatch REST writes**. Cloud Run and maintenance tools compute a typed `MutationPlan` (`before -> after` field diff per target) and stage a `StagedProposal`; IAM plan tools return dry-run plan JSON only (`dry_run: true`, `applied: false`, `staged: false`) and never stage or apply writes. All 5 mutating tools surface `ToolOutcome::blocked`.
+   - Mutating tools (`scale_service`, `plan_cloudrun_mutation`, `plan_maintenance_mutation`, `plan_iam_mutation`, `plan_role_permission_update`, `plan_secret_mutation`) **never dispatch REST writes**. Cloud Run and maintenance tools compute a typed `MutationPlan` (`before -> after` field diff per target) and stage a `StagedProposal`; IAM and Secret Manager plan tools return dry-run plan JSON only (`dry_run: true`, `applied: false`, `staged: false`) and never stage or apply writes. All 6 mutating tools surface `ToolOutcome::blocked`.
    - In the TUI (`:agent`), staged proposals appear in a live banner; pressing `Ctrl-P` (or `/review`) hands the staged `MutationPlan` directly into `Modal::Diff`, enforcing standard confirmation rules (including typed `apply` confirmation for multi-project `pro` mutations and `--readonly` blocking).
    - In the CLI (`kctl gcp agent`), staged proposals are emitted in the dry-run summary (or `proposals[]` under `--json`).
 3. **TUI / Domain Separation & Async Purity**:
@@ -19,6 +19,10 @@
    - Outbound system context, tool outputs, and tool errors pass through `kctl_core::redact` before entering LLM message history.
    - `list_cloudrun` and `inspect_cloudrun` scrub raw revision container templates so environment variable values never enter model context.
    - `cap_tool_output` enforces a 24 KiB per-tool JSON ceiling (halving array items or emitting a UTF-8-safe preview with `truncated: true`) so large fleet discoveries never blow the context window.
+5. **Hard No-Payload-Access Security Boundary (Secret Manager)**:
+   - `kctl-ai` **NEVER** registers any tool that calls `access_secret_version` or returns secret payload bytes/strings (verified by a dedicated security unit test checking all registered tool names and the system prompt).
+   - `plan_secret_mutation` strictly rejects `add_version` plaintext payloads and never calls `apply_secret_mutations` with `dry_run: false`; it returns the typed dry-run diff plus the exact `kctl gcp secrets ... --apply` CLI command for manual operator execution.
+   - The system prompt explicitly states that secret payload values are intentionally inaccessible to the AI agent and directs operators to `kctl gcp secrets` or `:secrets` for local masked access.
 
 ---
 
@@ -55,7 +59,7 @@ All keys are settable via `kctl config set defaults.ai.<key> <value>` (`backend=
 
 ---
 
-## 3. Parallel Agent Loop & 24-Tool Multi-Scope Suite
+## 3. Parallel Agent Loop & 28-Tool Multi-Scope Suite
 
 - **Concurrent Tool Execution**: When the model emits multiple tool calls in a single turn (e.g. querying alerts, logs, error groups, and Cloud Run services simultaneously), `run_agent` executes them concurrently via `futures::future::join_all` while preserving deterministic result ordering.
 - **Self-Repair & Loop Breaker**: Malformed JSON tool arguments return structured `ToolError` feedback to the model instead of aborting the run; repeated identical `(tool_name, canonical_args)` calls append a loop-breaker hint nudging synthesis.
@@ -67,6 +71,8 @@ All keys are settable via `kctl config set defaults.ai.<key> <value>` (`backend=
   - *IAM Governance & Audits (read-only)*: `search_iam_policies` (multi-scope binding search with principal/role/permission and risk filters + summary counts), `analyze_iam_access` (principal access dossier: direct/inherited bindings, hierarchy, effective permissions, SA keys, deterministic risk findings), `list_service_accounts` (scope SA inventory with stale-key flags), `list_iam_roles` (predefined/org/project custom roles), `describe_iam_role` (role detail + optional `compare_to` permission diff)
   - *Dry-Run Proposal Staging*: `scale_service`, `plan_cloudrun_mutation`, `plan_maintenance_mutation`
   - *IAM Dry-Run Planning (never applies or stages)*: `plan_iam_mutation` (`grant` / `revoke` / `sync_roles`, optional time-bound condition / `expires_in_hours`, target expansion mode) and `plan_role_permission_update` (`create` / `update` / `delete` / `undelete` custom roles), both returning typed before/after plan JSON with `dry_run: true`, `applied: false`, `staged: false` and zero REST writes
+  - *Secret Manager Governance & Hygiene Audits (metadata-only; NEVER accesses payloads)*: `list_secrets` (multi-scope Org/Folder/Project discovery with `scope`, `name_contains`, `label`, `include_versions`, `limit`, returning metadata + version counts + finding counts), `inspect_secret` (single secret metadata + versions + hygiene findings), `audit_secrets` (multi-scope hygiene audit returning prioritized `SecretHygieneFinding`s with configurable `max_enabled_versions`, `expiry_warn_days`, `min_severity`, `limit`)
+  - *Secret Manager Dry-Run Planning (never applies, never stages, never accepts `add_version` payloads)*: `plan_secret_mutation` (`disable_version` / `enable_version` / `destroy_version` / `update_policy`), returning typed before/after `SecretMutationPlan` diff JSON (`dry_run: true`, `applied: false`, `staged: false`) plus the exact `kctl gcp secrets ... --apply` CLI command for manual operator review
 
 ---
 

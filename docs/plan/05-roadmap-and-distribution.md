@@ -56,6 +56,11 @@
 - [x] CLI/TUI surface: `:iam` view (key 6, Bindings/Principals/Roles tabs, dossier, scope tree + pill bar, bulk modals, diff confirm) and `kctl gcp iam list|who-has|grant|revoke|sync-roles|roles|sa --target-mode` (dry-run default, `--apply` required for writes, `--json`).
 - **Acceptance Gate:** wiremock IAM engine gates (CAI + CRM fallback, policy/role planning and apply, etag retry, SA keys), deterministic explain-rule tests, and AI tool tests asserting zero write requests from IAM plan tools; workspace `fmt --check`, `clippy -D warnings`, and `cargo test --workspace` green.
 
+### Milestone 6 — Secret Manager Governance, Hygiene Audit & Safe Mutations — IN PROGRESS
+- [x] Foundation `kctl-gcp::secrets` + `SecretAdapter` (`kctl-resources::secrets`): metadata-only multi-scope discovery (non-fatal 403/404 warnings, `KCTL_SECRETMANAGER_ENDPOINT`), deterministic hygiene audit (`SECRET_EXPIRED`, `SECRET_NO_ENABLED_VERSIONS`, `SECRET_VERSION_SPRAWL`, `SECRET_EXPIRING_SOON`, `SECRET_MISSING_ROTATION`, `SECRET_GOOGLE_MANAGED_ENCRYPTION`), and typed dry-run `SecretMutationPlan` with SHA-256 payload fingerprints and zero payload logging.
+- [x] AI agent (`kctl-ai`): 4 metadata/hygiene/dry-run-only tools (`list_secrets`, `inspect_secret`, `audit_secrets`, `plan_secret_mutation`) with an enforced no-payload-access security boundary (no `access_secret`/`reveal_secret` tool, `add_version` rejected, zero write calls).
+- [ ] CLI & TUI surface: `kctl gcp secrets` subcommands and `:secrets` TUI view with explicit masked reveal UX and dry-run diff confirmation.
+
 ---
 
 ## 2. Phase 2+ Expansion Roadmap (Post-Phase 1)

@@ -74,11 +74,17 @@
 | **IAM** | `g` / `x` / `s` | **Bulk Grant** / **Bulk Revoke** / **Sync Roles** modals across selected scope targets (optional condition/expiry; dry-run diff + etag-conflict handling) |
 | **IAM** | `c` / `e` / `d` | **Custom Role Create** / **Edit Permissions** / **Delete/Undelete** modals with before/after permission diff |
 | **IAM** | `Enter` / `a` | **Principal Dossier** modal (direct vs inherited bindings, hierarchy tree, permissions, SA keys, risk findings) / **Analyze Principal** input |
+| **Secrets** | `Enter` / `v` | **Secret Metadata & Versions Inspector** (metadata, version states, hygiene findings) / **Explicit Masked Reveal** (opt-in local payload fetch, masked by default, never logged) |
+| **Secrets** | `d` / `e` / `D` / `p` | **Disable Version** / **Enable Version** / **Destroy Version** / **Update Policy** (expiry, rotation, labels) via dry-run diff confirmation modal |
 
 **IAM View (`:iam`, key `6`):**
 - **Three tabs:** **Bindings** (flattened policy rows with principal/role/scope/condition columns and filter pills for public/primitive/conditional/deleted), **Principals** (aggregated principal summaries + risk badges; `Enter` opens the Principal Access Dossier), and **Roles** (predefined/org/project custom roles; `Enter` shows detail and optional role diff).
 - **Scope Tree + Pill Bar:** the left Scope Hierarchy stays live for rescoping; a compact pill bar above the table shows active Org/Folder/Project targets, target expansion mode (`direct` vs `expand-projects`), and active risk/filter pills.
 - **Bulk Modals:** Grant, Revoke, Sync Roles, and custom-role Create/Update/Delete/Undelete open over selected rows/targets; all are dry-run by default and route through the shared diff confirmation modal (including typed `apply` for multi-project `pro` scopes).
+
+**Secret Manager View (`:secrets`):**
+- **Metadata-First Table:** Lists secrets across the active Org/Folder/Project scope with version counts (`enabled/disabled/destroyed`), encryption mode (CMEK vs Google-managed), rotation/expiry status, and hygiene severity badges — never fetches payloads during discovery.
+- **Masked Reveal UX:** Inspecting a secret shows metadata, version states, and hygiene findings. Viewing a version's payload requires an explicit operator reveal action, renders masked by default with short-lived reveal toggle, clears on close, and never writes secret bytes to logs or AI context.
 
 **Mandatory Two-Step Confirmation in TUI:**
 1. Pressing any action key (`w`, `u`, `r`, `s`, `l`, `g`, `x`, `c`, `e`, `d`) opens an input form -> immediately computes the adapter plan (`plan_mutation` / `plan_policy_mutations` / `plan_role_mutations`).
@@ -100,7 +106,7 @@ Every TUI feature has a 1:1 non-interactive CLI counterpart sharing the same `Sc
 
 ```bash
 # Launch k9s-style TUI explorer (default on TTY)
-kctl [--org <id> | --folder <id,...> | -p <proj,...>] [--view cai|run|sql|redis|alloydb|iam]
+kctl [--org <id> | --folder <id,...> | -p <proj,...>] [--view cai|run|sql|redis|alloydb|iam|secrets]
 kctl tui [--org <id> | --folder <id,...> | -p <proj,...>] [--view ...]
 
 # Universal multi-scope GCP resource exploration (CAI)
@@ -140,6 +146,17 @@ kctl gcp iam revoke    <SCOPE_FLAGS> --member <member,...> --role <role,...> [--
 kctl gcp iam sync-roles <SCOPE_FLAGS> --member <member> --roles <role,...> [--target-mode direct|expand-projects] [--apply] [--json]
 kctl gcp iam roles     <list|describe|create|update|delete|undelete> <SCOPE_FLAGS> [--parent predefined|organizations/<id>|projects/<id>] [--role-name <name>] [--compare-to <role>] [--role-id <id>] [--title <t>] [--description <d>] [--stage <stage>] [--permissions <perm,...>] [--add-permissions <perm,...>] [--remove-permissions <perm,...>] [--set-permissions <perm,...>] [--include-predefined] [--show-deleted] [--apply] [--json]
 kctl gcp iam sa        <SCOPE_FLAGS> [--include-keys] [--json]
+
+# Secret Manager multi-scope metadata discovery, hygiene audit & safe mutations (dry-run default; --apply required for writes)
+kctl gcp secrets list            <SCOPE_FLAGS> [--name <substr>] [--label <k=v>] [--cmek | --google-managed] [--only-with-findings] [--include-versions] [--json]
+kctl gcp secrets inspect         -p <proj> <secret-id> [--json]
+kctl gcp secrets audit           <SCOPE_FLAGS> [--max-enabled-versions <n>] [--expiry-warn-days <d>] [--min-severity <high|medium|low|info>] [--json]
+kctl gcp secrets access          -p <proj> <secret-id> [--version <id|latest>] [--reveal]   # Explicit local operator access only (masked by default; never logged)
+kctl gcp secrets add-version     -p <proj> <secret-id> (--data-file <path> | --stdin) [--apply] [--json]  # Diff shows SHA-256 fingerprint + byte length only
+kctl gcp secrets disable-version -p <proj> <secret-id> --version <id> [--apply] [--json]
+kctl gcp secrets enable-version  -p <proj> <secret-id> --version <id> [--apply] [--json]
+kctl gcp secrets destroy-version -p <proj> <secret-id> --version <id> [--apply] [--json]
+kctl gcp secrets update-policy   -p <proj> <secret-id> [--expire-time <rfc3339> | --clear-expire-time] [--rotation-period <dur> | --clear-rotation-period] [--label <k=v>...] [--remove-label <k>...] [--apply] [--json]
 
 # Configuration, profiles, completions & atomic single-binary update
 kctl config init | show [--json] | set <key> <value> | use-profile <name>
