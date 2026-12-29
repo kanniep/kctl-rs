@@ -16,4 +16,5 @@ pub mod obs;
 pub mod resources;
 pub mod run;
 pub mod secrets;
+pub mod storage;
 pub mod update;

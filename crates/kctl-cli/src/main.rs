@@ -46,16 +46,21 @@ enum GcpCliCommand {
         #[command(subcommand)]
         cmd: commands::secrets::SecretsCommand,
     },
+    /// Cloud Storage buckets, object browsing, streaming transfers, posture audit, and dry-run mutations.
+    Storage {
+        #[command(subcommand)]
+        cmd: commands::storage::StorageCommand,
+    },
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// GCP operations (resources, run, sql, redis, alloydb, iam, secrets, ...).
+    /// GCP operations (resources, run, sql, redis, alloydb, iam, secrets, storage, ...).
     Gcp {
         #[command(subcommand)]
         cmd: GcpCliCommand,
     },
-    /// AWS operations (resources, ec2, rds).
+    /// AWS operations (resources, ec2, rds, s3).
     #[cfg(feature = "aws")]
     Aws {
         #[command(subcommand)]
@@ -274,6 +279,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Gcp { cmd }) => match cmd {
             GcpCliCommand::Secrets { cmd } => {
                 commands::secrets::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            GcpCliCommand::Storage { cmd } => {
+                commands::storage::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
                 Ok(ExitCode::SUCCESS)
             }
             GcpCliCommand::Core(cmd) => match cmd {
