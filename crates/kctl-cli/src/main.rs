@@ -301,6 +301,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .await?;
                 Ok(ExitCode::SUCCESS)
             }
+            GcpCommand::Iam { cmd } => {
+                commands::iam::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
+                Ok(ExitCode::SUCCESS)
+            }
             GcpCommand::Run { cmd } => {
                 commands::run::run(cmd, cli.quota_project.as_deref(), cli.readonly).await?;
                 Ok(ExitCode::SUCCESS)

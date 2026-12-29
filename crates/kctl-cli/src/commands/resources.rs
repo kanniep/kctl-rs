@@ -39,6 +39,11 @@ pub enum GcpCommand {
         #[command(subcommand)]
         cmd: crate::commands::ma::MaCommand,
     },
+    /// IAM bindings, principal access dossiers, roles and service accounts.
+    Iam {
+        #[command(subcommand)]
+        cmd: crate::commands::iam::IamCommand,
+    },
     /// Cloud Run Services & Jobs: scaling, ingress/egress, labels, NAT audit.
     Run {
         #[command(subcommand)]

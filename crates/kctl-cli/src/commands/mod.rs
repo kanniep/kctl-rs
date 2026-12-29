@@ -9,6 +9,7 @@ pub mod config_cmd;
 pub mod explain;
 #[cfg(feature = "hwc")]
 pub mod hwc;
+pub mod iam;
 pub mod investigate;
 pub mod ma;
 pub mod obs;
