@@ -2,6 +2,7 @@
 
 pub mod ec2;
 pub mod rds;
+pub mod s3;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ pub const RE2_VIEW: ViewSpec = ViewSpec {
     capabilities: ViewCapabilities::read_only(),
 };
 
-pub const AWS_VIEWS: &[ViewSpec] = &[RE2_VIEW, ec2::EC2_VIEW, rds::RDS_VIEW];
+pub const AWS_VIEWS: &[ViewSpec] = &[RE2_VIEW, ec2::EC2_VIEW, rds::RDS_VIEW, s3::S3_VIEW];
 
 #[derive(Debug, Clone)]
 pub struct AwsFleetRow(pub ResourceLocator);
@@ -212,6 +213,25 @@ impl ProviderBackend for AwsBackend {
                             .collect(),
                     })
                 }
+                "s3" | "buckets" | "storage" => {
+                    let adapter = s3::S3StorageAdapter::new(
+                        Arc::clone(&self.client),
+                        self.default_regions
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("us-east-1"),
+                    );
+                    let res = adapter.discover_buckets(scope).await?;
+                    Ok(ViewDiscoveryBatch {
+                        rows: res
+                            .rows
+                            .into_iter()
+                            .map(|r| Box::new(r) as Box<dyn TabularRow>)
+                            .collect(),
+                        scanned_targets: res.scanned_targets,
+                        warnings: res.warnings,
+                    })
+                }
                 other => Err(CloudError::transport(
                     CloudProvider::Aws,
                     format!("unknown AWS view {other:?}"),
@@ -260,7 +280,8 @@ mod tests {
             AwsClient::from_parts(http, auth)
                 .with_retry_schedule(RetrySchedule::fast_for_tests(1))
                 .with_endpoint_override("ec2", uri)
-                .with_endpoint_override("rds", uri),
+                .with_endpoint_override("rds", uri)
+                .with_endpoint_override("s3", uri),
         );
         AwsBackend::new(client, "us-east-1", vec!["us-east-1".into()])
     }
@@ -315,7 +336,7 @@ mod tests {
         let backend = test_backend(&server.uri());
         assert_eq!(backend.provider(), CloudProvider::Aws);
         assert_eq!(backend.default_view_key(), "ec2");
-        assert_eq!(backend.views().len(), 3);
+        assert_eq!(backend.views().len(), 4);
         let _ = backend.client();
 
         let tree = backend
@@ -338,7 +359,22 @@ mod tests {
         let rds_batch = backend.discover_view("rds", &tree).await.unwrap();
         assert_eq!(rds_batch.rows.len(), 1);
 
-        let unknown = backend.discover_view("s3", &tree).await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<ListAllMyBucketsResult><Buckets><Bucket><Name>demo-s3</Name><CreationDate>2026-01-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/demo-s3"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let s3_batch = backend.discover_view("s3", &tree).await.unwrap();
+        assert_eq!(s3_batch.rows.len(), 1);
+
+        let unknown = backend.discover_view("unknown-view", &tree).await;
         assert!(unknown.is_err());
 
         let id = ResourceId::for_provider(

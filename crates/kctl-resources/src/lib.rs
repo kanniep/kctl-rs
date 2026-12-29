@@ -18,6 +18,7 @@ pub mod observability;
 pub mod plan;
 pub mod pulse;
 pub mod secrets;
+pub mod storage;
 
 pub use adapter::{DiscoveryBatch, DiscoveryEvent, ResourceAdapter, ResourceSummary};
 pub use cai::{CaiAdapter, CaiAsset, CaiFilter, rewrite_project_in_name};
@@ -43,4 +44,8 @@ pub use secrets::{
     SecretAdapter, SecretAuditConfig, SecretDiscoveryBatch, SecretFilter, SecretHygieneFinding,
     SecretHygieneKind, SecretHygieneSeverity, SecretInventoryItem, SecretMutation,
     SecretMutationPlan, audit_secret_hygiene, explain_secret, payload_fingerprint,
+};
+pub use storage::{
+    DiscoveredBucket, GcsStorageAdapter, StorageFilter, StorageMutation, StorageMutationPlan,
+    explain_bucket,
 };

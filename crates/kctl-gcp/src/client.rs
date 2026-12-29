@@ -405,6 +405,171 @@ impl GcpClient {
         unreachable!("retry loop always returns")
     }
 
+    /// Like [`Self::request_bytes`] but returns the live [`reqwest::Response`] so
+    /// callers can inspect headers/status (e.g. 206 Partial Content, 416 Range Not
+    /// Satisfiable) and stream chunks without buffering large objects in RAM.
+    pub async fn request_stream(
+        &self,
+        method: Method,
+        url: &str,
+        opts: RequestOpts,
+        extra_headers: &[(String, String)],
+        accept_statuses: &[u16],
+    ) -> Result<reqwest::Response, GcpApiError> {
+        let mut force_refresh = false;
+        let mut refreshed = false;
+        let mut dropped_quota = false;
+        for attempt in 0..=self.max_retries {
+            let token = self
+                .tokens
+                .token(force_refresh)
+                .await
+                .map_err(|e| GcpApiError::transport(format!("auth: {e}")))?;
+            force_refresh = false;
+            let permit = self
+                .request_sem
+                .acquire()
+                .await
+                .expect("client semaphore closed");
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(token)
+                .timeout(opts.timeout.unwrap_or(DEFAULT_READ_TIMEOUT));
+            if !opts.params.is_empty() {
+                req = req.query(&opts.params);
+            }
+            for (k, v) in extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let sent_quota = self.quota_project().map(str::to_string);
+            if let Some(qp) = &sent_quota {
+                req = req.header("x-goog-user-project", qp);
+            }
+            let started = std::time::Instant::now();
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => return Err(GcpApiError::transport(format!("{method} {url}: {e}"))),
+            };
+            let status = resp.status().as_u16();
+            self.record_audit(&method, url, status, started.elapsed().as_millis() as u64);
+            if (200..300).contains(&status) || accept_statuses.contains(&status) {
+                return Ok(resp);
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if status == 401 && !refreshed {
+                refreshed = true;
+                force_refresh = true;
+                continue;
+            }
+            if sent_quota.is_some() && !dropped_quota && is_quota_project_denied(status, &text) {
+                dropped_quota = true;
+                self.quota_disabled.store(true, Ordering::Relaxed);
+                continue;
+            }
+            if RETRYABLE_STATUSES.contains(&status) && attempt < self.max_retries {
+                let err = GcpApiError::from_body(status, &text, sent_quota.clone());
+                let delay = self.retry_delay(attempt, &err);
+                drop(permit);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(GcpApiError::from_body(status, &text, sent_quota));
+        }
+        unreachable!("retry loop always returns")
+    }
+
+    /// Stream a local file as an HTTP request body (never buffers the file in RAM)
+    /// and parse the JSON response. Re-opens the file if auth refresh or retry occurs.
+    pub async fn upload_file(
+        &self,
+        method: Method,
+        url: &str,
+        opts: RequestOpts,
+        file_path: &std::path::Path,
+        content_type: &str,
+    ) -> Result<Value, GcpApiError> {
+        let meta = tokio::fs::metadata(file_path).await.map_err(|e| {
+            GcpApiError::transport(format!("cannot stat {}: {e}", file_path.display()))
+        })?;
+        let content_len = meta.len();
+
+        let mut force_refresh = false;
+        let mut refreshed = false;
+        let mut dropped_quota = false;
+        for attempt in 0..=self.max_retries {
+            let token = self
+                .tokens
+                .token(force_refresh)
+                .await
+                .map_err(|e| GcpApiError::transport(format!("auth: {e}")))?;
+            force_refresh = false;
+            let file = tokio::fs::File::open(file_path).await.map_err(|e| {
+                GcpApiError::transport(format!("cannot open {}: {e}", file_path.display()))
+            })?;
+            let permit = self
+                .request_sem
+                .acquire()
+                .await
+                .expect("client semaphore closed");
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(token)
+                .header("content-type", content_type)
+                .header("content-length", content_len)
+                .timeout(opts.timeout.unwrap_or(Duration::from_secs(300)))
+                .body(file_body_stream(file));
+            if !opts.params.is_empty() {
+                req = req.query(&opts.params);
+            }
+            let sent_quota = self.quota_project().map(str::to_string);
+            if let Some(qp) = &sent_quota {
+                req = req.header("x-goog-user-project", qp);
+            }
+            let started = std::time::Instant::now();
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => return Err(GcpApiError::transport(format!("{method} {url}: {e}"))),
+            };
+            let status = resp.status().as_u16();
+            self.record_audit(&method, url, status, started.elapsed().as_millis() as u64);
+            if (200..300).contains(&status) {
+                let text = resp.text().await.unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Ok(Value::Null);
+                }
+                return serde_json::from_str(&text).map_err(|e| GcpApiError {
+                    status,
+                    reason: None,
+                    message: format!("invalid JSON response from {url}: {e}"),
+                    details: vec![],
+                    quota_project: sent_quota,
+                });
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if status == 401 && !refreshed {
+                refreshed = true;
+                force_refresh = true;
+                continue;
+            }
+            if sent_quota.is_some() && !dropped_quota && is_quota_project_denied(status, &text) {
+                dropped_quota = true;
+                self.quota_disabled.store(true, Ordering::Relaxed);
+                continue;
+            }
+            if RETRYABLE_STATUSES.contains(&status) && attempt < self.max_retries {
+                let err = GcpApiError::from_body(status, &text, sent_quota.clone());
+                let delay = self.retry_delay(attempt, &err);
+                drop(permit);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(GcpApiError::from_body(status, &text, sent_quota));
+        }
+        unreachable!("retry loop always returns")
+    }
+
     fn retry_delay(&self, attempt: usize, err: &GcpApiError) -> Duration {
         if let Some(d) = retry_info_delay(&err.details) {
             return d;
@@ -519,6 +684,22 @@ impl GcpClient {
 }
 
 /// ±25% jitter without pulling a RNG dependency (nanosecond-seeded).
+/// Stream a [`tokio::fs::File`] in fixed 64 KiB chunks without buffering the full file.
+fn file_body_stream(file: tokio::fs::File) -> reqwest::Body {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let stream = futures::stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let n = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await?;
+        if n == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((buf, f)))
+        }
+    });
+    reqwest::Body::wrap_stream(stream)
+}
+
 fn jitter(base: Duration) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

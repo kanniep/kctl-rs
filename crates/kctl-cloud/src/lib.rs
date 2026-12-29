@@ -29,6 +29,7 @@ pub mod operation;
 pub mod plan;
 pub mod provider;
 pub mod scope;
+pub mod storage;
 pub mod view;
 
 #[cfg(feature = "transport")]
@@ -52,6 +53,13 @@ pub use provider::CloudProvider;
 pub use scope::{
     AccountNode, CloudHierarchyNode, CloudNodeKind, CloudScopeQuery, CloudScopeTree,
     CloudScopeWarning, FleetScope, ScanTarget, ScopeRoot, ScopeUri,
+};
+pub use storage::{
+    BucketHardeningSpec, BucketPosture, DEFAULT_PREVIEW_MAX_BYTES, EncryptionKind, FINDING_NO_CMEK,
+    FINDING_PUBLIC_ACCESS_NOT_ENFORCED, FINDING_UNIFORM_ACCESS_DISABLED,
+    FINDING_VERSIONING_DISABLED, ObjectListingPage, ObjectPreview, PublicAccessPrevention,
+    StorageBucket, StorageFinding, StorageObject, StorageSeverity, audit_bucket_posture,
+    is_likely_binary, parse_content_range_total,
 };
 pub use view::{
     BoxFuture, ColumnSpec, ColumnWidth, DiscoveryProgress, ProviderBackend, SortVal, TabularRow,
