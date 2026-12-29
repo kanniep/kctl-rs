@@ -215,6 +215,7 @@ pub enum ViewKind {
     AlloyDb,
     Cai,
     Iam,
+    Secrets,
 }
 
 impl ViewKind {
@@ -226,7 +227,10 @@ impl ViewKind {
             "redis" | "memorystore" => Ok(Self::Redis),
             "alloydb" => Ok(Self::AlloyDb),
             "iam" | "iam-view" => Ok(Self::Iam),
-            other => anyhow::bail!("unknown view {other:?} (cai|run|sql|redis|alloydb|iam)"),
+            "secrets" | "sm" | "secret" => Ok(Self::Secrets),
+            other => {
+                anyhow::bail!("unknown view {other:?} (cai|run|sql|redis|alloydb|iam|secrets)")
+            }
         }
     }
 
@@ -238,6 +242,7 @@ impl ViewKind {
             Self::Redis => "Memorystore Redis",
             Self::AlloyDb => "AlloyDB",
             Self::Iam => "IAM",
+            Self::Secrets => "Secrets",
         }
     }
 
@@ -250,6 +255,7 @@ impl ViewKind {
             Self::Redis => "redis",
             Self::AlloyDb => "alloydb",
             Self::Iam => "iam",
+            Self::Secrets => "secrets",
         }
     }
 
@@ -610,6 +616,29 @@ pub enum AppEvent {
         title: String,
         result: Result<BatchMutationReport, String>,
     },
+    SecretsLoaded {
+        generation: u64,
+        items: Vec<kctl_resources::secrets::SecretInventoryItem>,
+        warnings: Vec<String>,
+        error: Option<String>,
+    },
+    SecretVersionsLoaded {
+        generation: u64,
+        project: String,
+        secret_id: String,
+        result: Result<Vec<kctl_gcp::secrets::SecretVersionRecord>, String>,
+    },
+    SecretPayloadLoaded {
+        generation: u64,
+        project: String,
+        secret_id: String,
+        version_id: String,
+        result: Result<kctl_gcp::secrets::SecretPayload, String>,
+    },
+    SecretsPlanReady {
+        generation: u64,
+        result: Result<kctl_resources::secrets::SecretMutationPlan, String>,
+    },
 }
 
 /// Parsed :command palette input.
@@ -729,13 +758,39 @@ pub enum Action {
         plan: IamPlanKind,
         generation: u64,
     },
+    /// Refresh versions metadata for one secret (strictly metadata-only).
+    SecretLoadVersions {
+        project: String,
+        secret_id: String,
+        generation: u64,
+    },
+    /// Explicitly access one secret version payload (ONLY on explicit user hotkey).
+    SecretAccess {
+        project: String,
+        secret_id: String,
+        version_id: String,
+        generation: u64,
+    },
+    /// Compute dry-run SecretMutationPlan for typed secret operations.
+    SecretsPlan {
+        ops: Vec<kctl_resources::secrets::SecretMutation>,
+        generation: u64,
+    },
+    /// Read a local file asynchronously and compute an AddVersion dry-run plan.
+    SecretsPlanAddVersionFile {
+        project: String,
+        secret_id: String,
+        path: String,
+        generation: u64,
+    },
 }
 
-/// A confirmed mutation, either maintenance (SQL/Redis/AlloyDB) or Cloud Run.
+/// A confirmed mutation: maintenance (SQL/Redis/AlloyDB), Cloud Run, or Secret Manager.
 #[derive(Debug, Clone)]
 pub enum AnyMutation {
     Ma(MaMutation),
     Run(RunMutation),
+    Secret(kctl_resources::secrets::SecretMutationPlan),
 }
 
 /// Mutation targets paired with their mutation family.
@@ -743,6 +798,7 @@ pub enum AnyMutation {
 pub enum AnyTargets {
     Ma(Vec<MaResource>),
     Run(Vec<RunResource>),
+    Secret(Vec<String>),
 }
 
 impl AnyTargets {
@@ -750,6 +806,7 @@ impl AnyTargets {
         match self {
             Self::Ma(v) => v.len(),
             Self::Run(v) => v.len(),
+            Self::Secret(v) => v.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -759,6 +816,7 @@ impl AnyTargets {
         match self {
             Self::Ma(v) => v.iter().map(|t| t.project.as_str()).collect(),
             Self::Run(v) => v.iter().map(|t| t.project.as_str()).collect(),
+            Self::Secret(v) => v.iter().map(String::as_str).collect(),
         }
     }
     /// Multi-project pro-mode mutations require typing "apply" to confirm.
@@ -833,6 +891,12 @@ pub enum Modal {
     IamDossier(Box<IamDossierState>),
     /// IAM batch mutation result summary.
     IamResult(Box<IamResultState>),
+    /// Explicit masked Secret Manager payload reveal modal (auto-clears on Esc/nav/switch).
+    SecretReveal(Box<SecretRevealState>),
+    /// Strictly metadata-only YAML detail modal for a secret.
+    SecretDetail(Box<SecretDetailState>),
+    /// Guided Secret Manager mutation form (AddVersion from file / UpdatePolicy).
+    SecretForm(Box<SecretFormState>),
 }
 
 /// State for the interactive column-selector modal (`C` / `:cols`).

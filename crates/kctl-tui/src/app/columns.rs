@@ -139,6 +139,23 @@ const IAM_ALL_COLUMNS: &[Column] = &[
     extra("flags", "FLAGS", Width::Fixed(18)),
 ];
 
+const SECRETS_ALL_COLUMNS: &[Column] = &[
+    col("project", "PROJECT", Width::Fixed(18), false),
+    col("secret_id", "SECRET", Width::Min(20), false),
+    col("replication", "REPLICATION", Width::Fixed(15), true),
+    col("cmek", "CMEK", Width::Fixed(8), false),
+    col("versions", "VERSIONS", Width::Fixed(10), false),
+    col(
+        "expiry_rotation",
+        "EXPIRY / ROTATION",
+        Width::Fixed(18),
+        true,
+    ),
+    col("findings", "FINDINGS", Width::Fixed(12), false),
+    extra("labels", "LABELS", Width::Fixed(22)),
+    extra("etag", "ETAG", Width::Fixed(16)),
+];
+
 /// Full catalog of selectable columns for a view.
 pub fn all_columns(view: ViewKind) -> Vec<Column> {
     match view {
@@ -148,6 +165,7 @@ pub fn all_columns(view: ViewKind) -> Vec<Column> {
         ViewKind::AlloyDb => ALLOYDB_ALL_COLUMNS.to_vec(),
         ViewKind::Cai => CAI_ALL_COLUMNS.to_vec(),
         ViewKind::Iam => IAM_ALL_COLUMNS.to_vec(),
+        ViewKind::Secrets => SECRETS_ALL_COLUMNS.to_vec(),
     }
 }
 

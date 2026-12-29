@@ -8,7 +8,8 @@ use tui_input::backend::crossterm::EventHandler;
 
 use crate::app::{
     Action, App, ColDrag, Focus, FormKind, IamFormKind, IamTab, InputMode, Modal, ResizeDrag,
-    ScreenMode, ViewKind, parse_command,
+    ScreenMode, SecretDetailState, SecretFormKind, SecretFormState, SecretRevealState, SecretsTab,
+    ViewKind, parse_add_version_path, parse_command, parse_policy_update_form,
 };
 use kctl_resources::maintenance::MaMutation;
 
@@ -384,14 +385,15 @@ fn handle_welcome_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('P') => return app.open_scope_picker(),
         KeyCode::Char('?') => app.help_open = true,
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char(c @ '1'..='6') => {
+        KeyCode::Char(c @ '1'..='7') => {
             let view = match c {
                 '1' => ViewKind::Run,
                 '2' => ViewKind::Sql,
                 '3' => ViewKind::Redis,
                 '4' => ViewKind::AlloyDb,
                 '5' => ViewKind::Cai,
-                _ => ViewKind::Iam,
+                '6' => ViewKind::Iam,
+                _ => ViewKind::Secrets,
             };
             return Action::SwitchView(view);
         }
@@ -590,6 +592,73 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             return Action::Nothing;
         }
+        Modal::SecretReveal(state) => {
+            match key.code {
+                // Esc / q immediately remask & zeroize/drop the SecretPayload.
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.clear_secret_payload();
+                    app.status = "secret payload cleared & remasked".into();
+                }
+                KeyCode::Char('x') | KeyCode::Char('v') => {
+                    state.toggle_reveal();
+                    let label = if state.is_revealed() {
+                        "secret plaintext REVEALED — press x/v to mask or Esc to clear"
+                    } else {
+                        "secret payload masked"
+                    };
+                    app.status = label.into();
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    state.scroll = state.scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    state.scroll = state.scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => state.scroll = state.scroll.saturating_add(10),
+                KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
+                _ => {}
+            }
+            return Action::Nothing;
+        }
+        Modal::SecretDetail(state) => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.modal = Modal::None;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    state.scroll = state.scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    state.scroll = state.scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => state.scroll = state.scroll.saturating_add(10),
+                KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
+                KeyCode::Char('g') | KeyCode::Home => state.scroll = 0,
+                _ => {}
+            }
+            return Action::Nothing;
+        }
+        Modal::SecretForm(state) => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.modal = Modal::None;
+                    app.status = "cancelled".into();
+                }
+                KeyCode::Tab | KeyCode::Down => state.next_field(),
+                KeyCode::BackTab | KeyCode::Up => state.prev_field(),
+                KeyCode::Enter => {
+                    let kind = state.kind.clone();
+                    let values = state.values();
+                    return submit_secret_form(app, kind, &values);
+                }
+                _ => {
+                    if let Some(field) = state.fields.get_mut(state.active) {
+                        field.input.handle_event(&Event::Key(key));
+                    }
+                }
+            }
+            return Action::Nothing;
+        }
         Modal::None => {}
     }
 
@@ -603,6 +672,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                         app.filter_text.clear();
                         app.input.reset();
                         app.recompute_filtered();
+                        if app.view == ViewKind::Secrets {
+                            app.clear_secret_payload();
+                            app.secrets.set_filter(String::new());
+                        }
                     }
                     app.suggestions.clear();
                     app.input_mode = InputMode::Normal;
@@ -634,6 +707,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                     if app.input_mode == InputMode::Filter {
                         app.filter_text = app.input.value().to_string();
                         app.recompute_filtered();
+                        if app.view == ViewKind::Secrets {
+                            app.clear_secret_payload();
+                            app.secrets.set_filter(app.filter_text.clone());
+                        }
                     } else {
                         app.refresh_suggestions();
                     }
@@ -663,6 +740,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if app.view == ViewKind::Iam
         && matches!(app.modal, Modal::None)
         && let Some(action) = handle_iam_key(app, key)
+    {
+        return action;
+    }
+
+    // Secrets view: dedicated keys (sub-tabs, metadata inspect, explicit masked reveal, mutations).
+    if app.view == ViewKind::Secrets
+        && matches!(app.modal, Modal::None)
+        && let Some(action) = handle_secrets_key(app, key)
     {
         return action;
     }
@@ -776,6 +861,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('4') => return Action::SwitchView(ViewKind::AlloyDb),
         KeyCode::Char('5') => return Action::SwitchView(ViewKind::Cai),
         KeyCode::Char('6') => return Action::SwitchView(ViewKind::Iam),
+        KeyCode::Char('7') => return Action::SwitchView(ViewKind::Secrets),
         KeyCode::Char('j') | KeyCode::Down => nav(app, 1),
         KeyCode::Char('k') | KeyCode::Up => nav(app, -1),
         KeyCode::Left | KeyCode::Char('h') if app.focus == Focus::Tree => {
@@ -841,6 +927,355 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
 
 /// IAM view keys. Returns `None` to fall through to the global keymap
 /// (reload, command palette, filter, help, drawer, zoom, view switches).
+/// Submit a guided Secret Manager form and emit a dry-run planning action.
+fn submit_secret_form(app: &mut App, kind: SecretFormKind, values: &[String]) -> Action {
+    if app.readonly {
+        app.modal = Modal::None;
+        app.status = "read-only mode — mutations disabled".into();
+        return Action::Nothing;
+    }
+    match kind {
+        SecretFormKind::AddVersion { project, secret_id } => {
+            let raw = values.first().map(String::as_str).unwrap_or("");
+            match parse_add_version_path(raw) {
+                Ok(path) => {
+                    app.modal = Modal::None;
+                    app.loading = true;
+                    app.status = format!("reading {path} & planning AddVersion…");
+                    Action::SecretsPlanAddVersionFile {
+                        project,
+                        secret_id,
+                        path,
+                        generation: app.generation,
+                    }
+                }
+                Err(e) => {
+                    app.status = e;
+                    Action::Nothing
+                }
+            }
+        }
+        SecretFormKind::UpdatePolicy { project, secret_id } => {
+            match parse_policy_update_form(&project, &secret_id, values) {
+                Ok(op) => {
+                    app.modal = Modal::None;
+                    app.loading = true;
+                    app.status = format!("planning policy update for {project}/{secret_id}…");
+                    Action::SecretsPlan {
+                        ops: vec![op],
+                        generation: app.generation,
+                    }
+                }
+                Err(e) => {
+                    app.status = e;
+                    Action::Nothing
+                }
+            }
+        }
+    }
+}
+
+/// Keymap for the multi-scope `:secrets` view.
+///
+/// SECURITY: Never triggers `access_secret_version` automatically during
+/// navigation or inspection. Payload fetch happens ONLY on explicit `r` / `Enter`
+/// inside the Versions tab. Any navigation, tab switch, or Esc immediately
+/// calls `app.clear_secret_payload()`.
+fn handle_secrets_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    use kctl_resources::secrets::SecretMutation;
+
+    match key.code {
+        // Sub-tab switching: Tab / BackTab / [ / ] / 1 / 2 / 3.
+        KeyCode::Tab | KeyCode::Char(']') => {
+            app.clear_secret_payload();
+            let next = app.secrets.tab.next();
+            app.secrets.switch_tab(next);
+            app.status = format!("secrets tab: {}", next.label());
+            Some(Action::Nothing)
+        }
+        KeyCode::BackTab | KeyCode::Char('[') => {
+            app.clear_secret_payload();
+            let prev = app.secrets.tab.prev();
+            app.secrets.switch_tab(prev);
+            app.status = format!("secrets tab: {}", prev.label());
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('1') => {
+            app.clear_secret_payload();
+            app.secrets.switch_tab(SecretsTab::Secrets);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('2') => {
+            app.clear_secret_payload();
+            app.secrets.switch_tab(SecretsTab::Versions);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('3') => {
+            app.clear_secret_payload();
+            app.secrets.switch_tab(SecretsTab::Hygiene);
+            Some(Action::Nothing)
+        }
+        // Navigation (immediately clears any revealed payload).
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.clear_secret_payload();
+            if app.focus == Focus::Tree && app.tree_visible {
+                nav(app, 1);
+            } else {
+                app.secrets.move_selection(1);
+            }
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.clear_secret_payload();
+            if app.focus == Focus::Tree && app.tree_visible {
+                nav(app, -1);
+            } else {
+                app.secrets.move_selection(-1);
+            }
+            Some(Action::Nothing)
+        }
+        KeyCode::PageDown => {
+            app.clear_secret_payload();
+            app.secrets.move_selection(10);
+            Some(Action::Nothing)
+        }
+        KeyCode::PageUp => {
+            app.clear_secret_payload();
+            app.secrets.move_selection(-10);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('g') | KeyCode::Home => {
+            app.clear_secret_payload();
+            app.secrets.jump_selection(false);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('G') | KeyCode::End => {
+            app.clear_secret_payload();
+            app.secrets.jump_selection(true);
+            Some(Action::Nothing)
+        }
+        // Cycle sort order.
+        KeyCode::Char('S') => {
+            app.clear_secret_payload();
+            app.secrets.cycle_sort();
+            app.status = format!("sort: {}", app.secrets.sort_label());
+            Some(Action::Nothing)
+        }
+        // Jump from Secrets/Hygiene to Versions tab for the selected secret.
+        KeyCode::Char('v') if app.secrets.tab != SecretsTab::Versions => {
+            app.clear_secret_payload();
+            if app.secrets.tab == SecretsTab::Hygiene
+                && let Some(row) = app.secrets.selected_hygiene_row()
+            {
+                app.secrets.active_secret_idx = Some(row.secret_idx);
+            }
+            app.secrets.switch_tab(SecretsTab::Versions);
+            Some(Action::Nothing)
+        }
+        // Strictly metadata-only YAML detail modal (NEVER fetches payload).
+        KeyCode::Char('d') => {
+            app.clear_secret_payload();
+            if let Some(item) = app.secrets.context_secret_item() {
+                let detail = SecretDetailState::from_item(item);
+                app.modal = Modal::SecretDetail(Box::new(detail));
+            } else {
+                app.status = "no secret selected".into();
+            }
+            Some(Action::Nothing)
+        }
+        // Enter: metadata YAML on Secrets/Hygiene; explicit masked reveal on Versions.
+        KeyCode::Enter => {
+            if app.focus == Focus::Tree && app.tree_visible {
+                return None; // Let global tree scoping handler run.
+            }
+            match app.secrets.tab {
+                SecretsTab::Secrets | SecretsTab::Hygiene => {
+                    app.clear_secret_payload();
+                    if let Some(item) = app.secrets.context_secret_item() {
+                        let detail = SecretDetailState::from_item(item);
+                        app.modal = Modal::SecretDetail(Box::new(detail));
+                    } else {
+                        app.status = "no secret selected".into();
+                    }
+                    Some(Action::Nothing)
+                }
+                SecretsTab::Versions => Some(trigger_secret_reveal(app)),
+            }
+        }
+        // Explicit payload reveal hotkey on Versions tab (NEVER called automatically).
+        KeyCode::Char('r') => {
+            if app.secrets.tab == SecretsTab::Versions {
+                Some(trigger_secret_reveal(app))
+            } else if let Some(item) = app.secrets.context_secret_item() {
+                let project = item.secret.project.clone();
+                let secret_id = item.secret.secret_id.clone();
+                app.secrets.loading_versions = true;
+                app.status = format!("refreshing versions metadata for {project}/{secret_id}…");
+                Some(Action::SecretLoadVersions {
+                    project,
+                    secret_id,
+                    generation: app.generation,
+                })
+            } else {
+                Some(Action::Nothing)
+            }
+        }
+        // Guided mutation: DisableVersion (D).
+        KeyCode::Char('D') => {
+            if app.readonly {
+                app.status = "read-only mode — mutations disabled".into();
+                return Some(Action::Nothing);
+            }
+            let Some((item, ver)) = app.secrets.selected_version_record() else {
+                app.status = "switch to Versions tab (2) and select a version to disable".into();
+                return Some(Action::Nothing);
+            };
+            let project = item.secret.project.clone();
+            let secret_id = item.secret.secret_id.clone();
+            let version_id = ver.version_id.clone();
+            let etag = ver.etag.clone();
+            app.loading = true;
+            app.status = format!("planning DisableVersion {project}/{secret_id}@{version_id}…");
+            Some(Action::SecretsPlan {
+                ops: vec![SecretMutation::DisableVersion {
+                    project,
+                    secret_id,
+                    version_id,
+                    etag,
+                }],
+                generation: app.generation,
+            })
+        }
+        // Guided mutation: EnableVersion (E).
+        KeyCode::Char('E') => {
+            if app.readonly {
+                app.status = "read-only mode — mutations disabled".into();
+                return Some(Action::Nothing);
+            }
+            let Some((item, ver)) = app.secrets.selected_version_record() else {
+                app.status = "switch to Versions tab (2) and select a version to enable".into();
+                return Some(Action::Nothing);
+            };
+            let project = item.secret.project.clone();
+            let secret_id = item.secret.secret_id.clone();
+            let version_id = ver.version_id.clone();
+            let etag = ver.etag.clone();
+            app.loading = true;
+            app.status = format!("planning EnableVersion {project}/{secret_id}@{version_id}…");
+            Some(Action::SecretsPlan {
+                ops: vec![SecretMutation::EnableVersion {
+                    project,
+                    secret_id,
+                    version_id,
+                    etag,
+                }],
+                generation: app.generation,
+            })
+        }
+        // Guided mutation: DestroyVersion (X) — irreversible, requires typed "apply" in Modal::Diff.
+        KeyCode::Char('X') => {
+            if app.readonly {
+                app.status = "read-only mode — mutations disabled".into();
+                return Some(Action::Nothing);
+            }
+            let Some((item, ver)) = app.secrets.selected_version_record() else {
+                app.status = "switch to Versions tab (2) and select a version to destroy".into();
+                return Some(Action::Nothing);
+            };
+            let project = item.secret.project.clone();
+            let secret_id = item.secret.secret_id.clone();
+            let version_id = ver.version_id.clone();
+            let etag = ver.etag.clone();
+            app.loading = true;
+            app.status =
+                format!("planning PERMANENT DestroyVersion {project}/{secret_id}@{version_id}…");
+            Some(Action::SecretsPlan {
+                ops: vec![SecretMutation::DestroyVersion {
+                    project,
+                    secret_id,
+                    version_id,
+                    etag,
+                }],
+                generation: app.generation,
+            })
+        }
+        // Guided mutation: AddVersion from local file path (a).
+        KeyCode::Char('a') => {
+            if app.readonly {
+                app.status = "read-only mode — mutations disabled".into();
+                return Some(Action::Nothing);
+            }
+            let Some(item) = app.secrets.context_secret_item() else {
+                app.status = "select a secret before adding a version".into();
+                return Some(Action::Nothing);
+            };
+            let form = SecretFormState::add_version(
+                item.secret.project.clone(),
+                item.secret.secret_id.clone(),
+            );
+            app.modal = Modal::SecretForm(Box::new(form));
+            Some(Action::Nothing)
+        }
+        // Guided mutation: UpdatePolicy (u) — expiry / rotation / labels.
+        KeyCode::Char('u') => {
+            if app.readonly {
+                app.status = "read-only mode — mutations disabled".into();
+                return Some(Action::Nothing);
+            }
+            let Some(item) = app.secrets.context_secret_item() else {
+                app.status = "select a secret before updating policy".into();
+                return Some(Action::Nothing);
+            };
+            let form = SecretFormState::update_policy(&item.secret);
+            app.modal = Modal::SecretForm(Box::new(form));
+            Some(Action::Nothing)
+        }
+        // Esc: clear payload, return focus from tree, or clear filter.
+        KeyCode::Esc => {
+            app.clear_secret_payload();
+            if app.focus == Focus::Tree {
+                app.focus = Focus::Table;
+            } else if !app.filter_text.is_empty() || !app.secrets.filter.is_empty() {
+                app.filter_text.clear();
+                app.secrets.set_filter(String::new());
+                app.status = "filter cleared".into();
+            }
+            Some(Action::Nothing)
+        }
+        _ => None,
+    }
+}
+
+/// Open masked `Modal::SecretReveal` and emit `Action::SecretAccess` for the
+/// currently selected version.
+fn trigger_secret_reveal(app: &mut App) -> Action {
+    let Some((item, ver)) = app.secrets.selected_version_record() else {
+        app.status = "no secret version selected".into();
+        return Action::Nothing;
+    };
+    if matches!(ver.state, kctl_gcp::secrets::SecretVersionState::Destroyed) {
+        app.status = format!(
+            "version {} is DESTROYED and cannot be accessed",
+            ver.version_id
+        );
+        return Action::Nothing;
+    }
+    let project = item.secret.project.clone();
+    let secret_id = item.secret.secret_id.clone();
+    let version_id = ver.version_id.clone();
+    app.clear_secret_payload();
+    let modal =
+        SecretRevealState::new_loading(project.clone(), secret_id.clone(), version_id.clone());
+    app.modal = Modal::SecretReveal(Box::new(modal));
+    app.status = format!("accessing {project}/{secret_id}@{version_id} (will display masked)…");
+    Action::SecretAccess {
+        project,
+        secret_id,
+        version_id,
+        generation: app.generation,
+    }
+}
+
 fn handle_iam_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Tab => {
@@ -2808,5 +3243,331 @@ mod tests {
         let close_action = press(&mut app, KeyCode::Esc);
         assert!(matches!(close_action, Action::CancelAgent));
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    fn secrets_app() -> App {
+        use kctl_gcp::secrets::{SecretRecord, SecretVersionRecord, SecretVersionState};
+        use kctl_resources::secrets::{
+            SecretHygieneFinding, SecretHygieneKind, SecretHygieneSeverity, SecretInventoryItem,
+        };
+        use std::collections::BTreeMap;
+
+        let mut app = App::new(
+            "demo".into(),
+            "quota-demo".into(),
+            BTreeMap::new(),
+            ViewKind::Secrets,
+        );
+        let items = vec![
+            SecretInventoryItem {
+                secret: SecretRecord {
+                    name: "projects/demo-app-prod/secrets/db-password".into(),
+                    project: "demo-app-prod".into(),
+                    secret_id: "db-password".into(),
+                    create_time: Some("2026-01-10T08:00:00Z".into()),
+                    labels: BTreeMap::from([("env".into(), "prod".into())]),
+                    replication_summary: "user-managed(us-central1)".into(),
+                    cmek_keys: vec![
+                        "projects/demo-kms/locations/us-central1/keyRings/ring/cryptoKeys/db"
+                            .into(),
+                    ],
+                    expire_time: Some("2027-06-01T00:00:00Z".into()),
+                    rotation_period: Some("2592000s".into()),
+                    ..Default::default()
+                },
+                versions: vec![
+                    SecretVersionRecord {
+                        name: "projects/demo-app-prod/secrets/db-password/versions/2".into(),
+                        version_id: "2".into(),
+                        state: SecretVersionState::Enabled,
+                        create_time: Some("2026-02-01T10:00:00Z".into()),
+                        etag: Some("etag-2".into()),
+                        ..Default::default()
+                    },
+                    SecretVersionRecord {
+                        name: "projects/demo-app-prod/secrets/db-password/versions/1".into(),
+                        version_id: "1".into(),
+                        state: SecretVersionState::Disabled,
+                        create_time: Some("2026-01-10T08:00:00Z".into()),
+                        etag: Some("etag-1".into()),
+                        ..Default::default()
+                    },
+                ],
+                enabled_count: 1,
+                disabled_count: 1,
+                destroyed_count: 0,
+                findings: vec![],
+            },
+            SecretInventoryItem {
+                secret: SecretRecord {
+                    name: "projects/demo-ops-dev/secrets/api-token".into(),
+                    project: "demo-ops-dev".into(),
+                    secret_id: "api-token".into(),
+                    create_time: Some("2025-11-01T08:00:00Z".into()),
+                    replication_summary: "automatic".into(),
+                    ..Default::default()
+                },
+                versions: vec![SecretVersionRecord {
+                    name: "projects/demo-ops-dev/secrets/api-token/versions/1".into(),
+                    version_id: "1".into(),
+                    state: SecretVersionState::Destroyed,
+                    create_time: Some("2025-11-01T08:00:00Z".into()),
+                    destroy_time: Some("2026-01-01T00:00:00Z".into()),
+                    ..Default::default()
+                }],
+                enabled_count: 0,
+                disabled_count: 0,
+                destroyed_count: 1,
+                findings: vec![SecretHygieneFinding {
+                    kind: SecretHygieneKind::NoEnabledVersions,
+                    severity: SecretHygieneSeverity::High,
+                    title: "No enabled versions".into(),
+                    detail: "Secret has 0 ENABLED versions".into(),
+                    recommendation: "Add a new version or delete unused secret".into(),
+                }],
+            },
+        ];
+        app.secrets.set_items(items, vec![]);
+        app
+    }
+
+    #[test]
+    fn secrets_hotkey_7_and_command_aliases() {
+        let mut app = run_app();
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('7')),
+            Action::SwitchView(ViewKind::Secrets)
+        ));
+        assert_eq!(ViewKind::parse("secrets").ok(), Some(ViewKind::Secrets));
+        assert_eq!(ViewKind::parse("sm").ok(), Some(ViewKind::Secrets));
+        assert_eq!(ViewKind::parse("secret").ok(), Some(ViewKind::Secrets));
+    }
+
+    #[test]
+    fn secrets_browsing_is_strictly_metadata_only() {
+        let mut app = secrets_app();
+        // Navigating Secrets, Hygiene, opening metadata detail NEVER emits SecretAccess.
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('j')),
+            Action::Nothing
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('k')),
+            Action::Nothing
+        ));
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Nothing));
+        assert!(matches!(app.modal, Modal::SecretDetail(_)));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+
+        // Switching tabs via Tab / 1 / 2 / 3 / [ / ] never auto-fetches payloads.
+        assert!(matches!(press(&mut app, KeyCode::Tab), Action::Nothing));
+        assert_eq!(app.secrets.tab, SecretsTab::Versions);
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('j')),
+            Action::Nothing
+        ));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('3')),
+            Action::Nothing
+        ));
+        assert_eq!(app.secrets.tab, SecretsTab::Hygiene);
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('1')),
+            Action::Nothing
+        ));
+        assert_eq!(app.secrets.tab, SecretsTab::Secrets);
+    }
+
+    #[test]
+    fn secrets_explicit_reveal_masked_by_default_and_auto_zeroizes() {
+        use crate::app::AppEvent;
+        use kctl_gcp::secrets::SecretPayload;
+
+        let mut app = secrets_app();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.secrets.tab, SecretsTab::Versions);
+
+        // Explicit r on Versions emits Action::SecretAccess and opens loading masked modal.
+        let act = press(&mut app, KeyCode::Char('r'));
+        assert!(matches!(
+            act,
+            Action::SecretAccess {
+                ref project,
+                ref secret_id,
+                ref version_id,
+                ..
+            } if project == "demo-app-prod" && secret_id == "db-password" && version_id == "2"
+        ));
+        assert!(matches!(app.modal, Modal::SecretReveal(_)));
+
+        // Delivering payload keeps it MASKED by default.
+        let generation = app.generation;
+        app.apply(AppEvent::SecretPayloadLoaded {
+            generation,
+            project: "demo-app-prod".into(),
+            secret_id: "db-password".into(),
+            version_id: "2".into(),
+            result: Ok(SecretPayload::new(b"super-secret-demo-value".to_vec())),
+        });
+        if let Modal::SecretReveal(ref state) = app.modal {
+            assert!(!state.is_revealed());
+            assert!(state.has_payload());
+            assert_eq!(state.byte_len(), Some(23));
+            assert!(state.revealed_lines().is_empty());
+        } else {
+            panic!("expected SecretReveal modal");
+        }
+
+        // Explicit x toggles plaintext visibility; v re-masks.
+        press(&mut app, KeyCode::Char('x'));
+        if let Modal::SecretReveal(ref state) = app.modal {
+            assert!(state.is_revealed());
+            assert_eq!(state.revealed_lines(), vec!["super-secret-demo-value"]);
+        } else {
+            panic!("expected SecretReveal modal");
+        }
+        press(&mut app, KeyCode::Char('v'));
+        if let Modal::SecretReveal(ref state) = app.modal {
+            assert!(!state.is_revealed());
+            assert!(state.revealed_lines().is_empty());
+        } else {
+            panic!("expected SecretReveal modal");
+        }
+
+        // Reveal again then press Esc: immediately closes & zeroizes/drops SecretPayload.
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains("cleared"));
+
+        // Destroyed versions cannot be accessed.
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('j')); // api-token (only DESTROYED v1)
+        press(&mut app, KeyCode::Char('2'));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('r')),
+            Action::Nothing
+        ));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.contains("DESTROYED"));
+    }
+
+    #[test]
+    fn secrets_readonly_blocks_all_mutations() {
+        let mut app = secrets_app();
+        app.readonly = true;
+        press(&mut app, KeyCode::Char('2'));
+        for ch in ['D', 'E', 'X', 'a', 'u'] {
+            let act = press(&mut app, KeyCode::Char(ch));
+            assert!(
+                matches!(act, Action::Nothing),
+                "key {ch} must be blocked in readonly"
+            );
+            assert!(matches!(app.modal, Modal::None));
+            assert!(app.status.contains("read-only"));
+        }
+    }
+
+    #[test]
+    fn secrets_guided_mutations_and_destroy_typed_confirm() {
+        use crate::app::AppEvent;
+        use kctl_resources::secrets::{SecretMutation, SecretMutationPlan};
+        use kctl_resources::{ChangeDisposition, FieldDiff, PlannedChange, ResourceId};
+
+        let mut app = secrets_app();
+        press(&mut app, KeyCode::Char('2'));
+
+        // D -> DisableVersion plan
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('D')),
+            Action::SecretsPlan { ops, .. }
+                if matches!(ops.as_slice(), [SecretMutation::DisableVersion { version_id, .. }] if version_id == "2")
+        ));
+
+        // E -> EnableVersion plan
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('E')),
+            Action::SecretsPlan { ops, .. }
+                if matches!(ops.as_slice(), [SecretMutation::EnableVersion { version_id, .. }] if version_id == "2")
+        ));
+
+        // X -> DestroyVersion plan; delivering plan opens Modal::Diff with need_typed_confirm = true.
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('X')),
+            Action::SecretsPlan { ops, .. }
+                if matches!(ops.as_slice(), [SecretMutation::DestroyVersion { version_id, .. }] if version_id == "2")
+        ));
+        let generation = app.generation;
+        app.apply(AppEvent::SecretsPlanReady {
+            generation,
+            result: Ok(SecretMutationPlan {
+                changes: vec![PlannedChange {
+                    resource_id: ResourceId {
+                        provider: None,
+                        service: "secrets".into(),
+                        project: "demo-app-prod".into(),
+                        location: "global".into(),
+                        name: "db-password@2".into(),
+                        full_name: "projects/demo-app-prod/secrets/db-password/versions/2".into(),
+                    },
+                    action: "destroy_version".into(),
+                    disposition: ChangeDisposition::WillChange,
+                    fields: vec![FieldDiff {
+                        field: "state".into(),
+                        before: "ENABLED".into(),
+                        after: "DESTROYED (PERMANENT)".into(),
+                    }],
+                }],
+                operations: vec![SecretMutation::DestroyVersion {
+                    project: "demo-app-prod".into(),
+                    secret_id: "db-password".into(),
+                    version_id: "2".into(),
+                    etag: None,
+                }],
+            }),
+        });
+        assert!(matches!(
+            app.modal,
+            Modal::Diff {
+                need_typed_confirm: true,
+                ..
+            }
+        ));
+        // Enter before typing "apply" does NOT dispatch Apply.
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Nothing));
+        // Type "apply" then Enter -> dispatches Action::Apply!
+        for c in "apply".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Action::Apply { .. }
+        ));
+
+        // a -> AddVersion form -> submit file path -> Action::SecretsPlanAddVersionFile.
+        press(&mut app, KeyCode::Char('a'));
+        assert!(matches!(app.modal, Modal::SecretForm(_)));
+        for c in "/tmp/demo-secret.bin".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Action::SecretsPlanAddVersionFile { path, .. } if path == "/tmp/demo-secret.bin"
+        ));
+
+        // u -> UpdatePolicy form -> submit -> Action::SecretsPlan([UpdatePolicy]).
+        press(&mut app, KeyCode::Char('u'));
+        assert!(matches!(app.modal, Modal::SecretForm(_)));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        for c in "team=platform".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Action::SecretsPlan { ops, .. }
+                if matches!(ops.as_slice(), [SecretMutation::UpdatePolicy { .. }])
+        ));
     }
 }

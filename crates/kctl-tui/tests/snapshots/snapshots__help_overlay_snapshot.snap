@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI  IAM 3 resources         "
+" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/…│ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets 3 resources "
 "┌ Scope [t] ─────────────────┐┌ CAI Resources — /: - · auto-compact ───────────────────────────────────────────────────┐"
 "│▼ org/1                     ││  SEL  TYPE                    │NAME                                         │STATE     │"
 "│  ▶ Production              ││▶ [ ]  run/Service             ┊api                                          ┊ACTIVE    │"
@@ -10,8 +10,8 @@ expression: draw(&mut app)
 "│                 ┌ Keybindings — Esc to close ──────────────────────────────────────────────────────┐      ┊READY     │"
 "│                 │Views                                                                             │      ┊          │"
 "│                 │1 Cloud Run   2 Cloud SQL   3 Memorystore Redis                                   │      ┊          │"
-"│                 │4 AlloyDB   5 CAI resources   6 IAM                                               │      ┊          │"
-"│                 │:cai / :run / :sql / :redis / :alloydb / :iam                                     │      ┊          │"
+"│                 │4 AlloyDB   5 CAI resources   6 IAM   7 Secrets                                   │      ┊          │"
+"│                 │:cai / :run / :sql / :redis / :alloydb / :iam / :secrets (:sm)                    │      ┊          │"
 "│                 │: palette - Tab completes, Up/Down select, Enter runs                             │      ┊          │"
 "│                 │C / :cols interactive column picker (saves to config.toml)                        │      ┊          │"
 "│                 │:layout name,min,status reorder/hide columns (:layout default resets)             │      ┊          │"

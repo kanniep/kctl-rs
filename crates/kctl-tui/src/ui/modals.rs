@@ -229,6 +229,7 @@ pub(super) fn render_diff(
     area: Rect,
     plan: &[kctl_resources::PlannedChange],
     need_typed_confirm: bool,
+    destroy_warning: bool,
     confirm_value: &str,
     target_count: usize,
     fullscreen: bool,
@@ -295,8 +296,13 @@ pub(super) fn render_diff(
         .border_style(Style::default().fg(theme.accent))
         .title(Line::from(" Dry-run diff preview ").bold());
     if need_typed_confirm {
+        let prompt = if destroy_warning {
+            " ⚠ PERMANENT DESTRUCTION: destroyed secret versions cannot be recovered — type apply to confirm:"
+        } else {
+            " ⚠ multi-project pro-mode mutation — type apply to confirm:"
+        };
         lines.push(Line::from(Span::styled(
-            " ⚠ multi-project pro-mode mutation — type apply to confirm:",
+            prompt,
             Style::default()
                 .fg(theme.error)
                 .add_modifier(Modifier::BOLD),

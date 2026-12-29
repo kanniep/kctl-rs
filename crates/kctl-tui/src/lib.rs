@@ -315,6 +315,7 @@ fn reload_current(
     force: bool,
 ) {
     let Some(spec) = app.spec.clone() else { return };
+    app.clear_secret_payload();
     cancel.cancel();
     *cancel = CancellationToken::new();
     app.set_scope(spec.clone());
@@ -325,6 +326,20 @@ fn reload_current(
     };
     if app.view == ViewKind::Iam {
         worker::spawn_iam_load(
+            client.clone(),
+            spec,
+            mode_map.clone(),
+            cached,
+            app.generation,
+            tx.clone(),
+            cancel.child_token(),
+        );
+        return;
+    }
+    if app.view == ViewKind::Secrets {
+        app.secrets.loading = true;
+        app.secrets.error = None;
+        worker::spawn_secrets_load(
             client.clone(),
             spec,
             mode_map.clone(),
@@ -621,6 +636,7 @@ where
                 reload_current(app, client, mode_map, tx, cancel, false);
             }
             Action::SwitchView(view) => {
+                app.clear_secret_payload();
                 if app.view != view {
                     app.view_history.push(app.view);
                     if app.view_history.len() > 32 {
@@ -638,6 +654,7 @@ where
                 }
             }
             Action::PrevView => {
+                app.clear_secret_payload();
                 if let Some(prev) = app.view_history.pop() {
                     app.view = prev;
                     if app.spec.is_some() && !app.restore_cached_view(prev) {
@@ -666,6 +683,15 @@ where
                         client.clone(),
                         t,
                         m,
+                        app.generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
+                }
+                (AnyMutation::Secret(plan), AnyTargets::Secret(_)) => {
+                    worker::spawn_secrets_apply(
+                        client.clone(),
+                        plan,
                         app.generation,
                         tx.clone(),
                         cancel.child_token(),
@@ -1050,6 +1076,61 @@ where
                     cancel.child_token(),
                 ),
             },
+            Action::SecretLoadVersions {
+                project,
+                secret_id,
+                generation,
+            } => {
+                worker::spawn_secret_versions_load(
+                    client.clone(),
+                    project,
+                    secret_id,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::SecretAccess {
+                project,
+                secret_id,
+                version_id,
+                generation,
+            } => {
+                worker::spawn_secret_access(
+                    client.clone(),
+                    project,
+                    secret_id,
+                    version_id,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::SecretsPlan { ops, generation } => {
+                worker::spawn_secrets_plan(
+                    client.clone(),
+                    ops,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::SecretsPlanAddVersionFile {
+                project,
+                secret_id,
+                path,
+                generation,
+            } => {
+                worker::spawn_secrets_plan_add_version_file(
+                    client.clone(),
+                    project,
+                    secret_id,
+                    path,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
             Action::Nothing => {}
         }
         if app.should_quit {

@@ -13,9 +13,11 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
     match head {
         "q" | "quit" | "exit" => Ok(Command::Quit),
         "cai" | "resources" | "assets" => Ok(Command::View(ViewKind::Cai)),
-        "run" | "sql" | "redis" | "alloydb" | "iam" | "iam-view" => ViewKind::parse(head)
-            .map(Command::View)
-            .map_err(|e| e.to_string()),
+        "run" | "sql" | "redis" | "alloydb" | "iam" | "iam-view" | "secrets" | "sm" | "secret" => {
+            ViewKind::parse(head)
+                .map(Command::View)
+                .map_err(|e| e.to_string())
+        }
         "scope" => {
             if rest.is_empty() {
                 Ok(Command::ScopePicker)
@@ -77,6 +79,11 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("redis", "Memorystore Redis", false),
     ("alloydb", "AlloyDB clusters", false),
     ("iam", "IAM principals, bindings, roles", false),
+    (
+        "secrets",
+        "Secret Manager secrets, versions, hygiene",
+        false,
+    ),
     ("scope", "auto | org/<id> | folder/<id> | proj/<id>", true),
     ("scopes", "pick accessible folders/projects", false),
     ("cols", "pick visible columns for current view", false),
@@ -93,6 +100,8 @@ const COMMANDS: &[(&str, &str, bool)] = &[
 const ALIASES: &[(&str, &str)] = &[
     ("resources", "cai"),
     ("assets", "cai"),
+    ("sm", "secrets"),
+    ("secret", "secrets"),
     ("q", "quit"),
     ("exit", "quit"),
 ];
@@ -348,10 +357,12 @@ mod suggestion_tests {
     #[test]
     fn empty_lists_all_commands() {
         let t = texts("");
-        assert_eq!(t.len(), 16);
+        assert_eq!(t.len(), 17);
         assert!(t.iter().any(|x| x == "cloud "));
         assert!(t.iter().any(|x| x == "cols"));
-        for c in ["cai", "run", "sql", "redis", "alloydb", "iam", "quit"] {
+        for c in [
+            "cai", "run", "sql", "redis", "alloydb", "iam", "secrets", "quit",
+        ] {
             assert!(t.iter().any(|x| x == c), "missing {c}");
         }
         assert!(t.iter().any(|x| x == "scope "));

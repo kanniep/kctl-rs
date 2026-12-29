@@ -7,7 +7,9 @@
 
 pub mod cloud;
 pub mod iam;
+pub mod secrets;
 pub use iam::*;
+pub use secrets::*;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -229,6 +231,8 @@ pub struct App {
     pub cloud: cloud::CloudState,
     /// IAM view state (tabs, scope target tree, guided mutation state).
     pub iam: iam::IamState,
+    /// Secret Manager view state (Secrets, Versions, Hygiene + masked reveal).
+    pub secrets: secrets::SecretsState,
 }
 
 /// Zero-allocation case-insensitive comparison matching `a.to_lowercase().cmp(&b.to_lowercase())`.
@@ -362,6 +366,19 @@ impl App {
             agent_session: None,
             cloud: cloud::CloudState::default(),
             iam: iam::IamState::default(),
+            secrets: secrets::SecretsState::default(),
+        }
+    }
+
+    /// Immediately remask and zeroize/drop any revealed secret payload across
+    /// both `self.secrets` and `self.modal`.
+    pub fn clear_secret_payload(&mut self) {
+        self.secrets.clear_reveal();
+        if matches!(self.modal, Modal::SecretReveal(_))
+            && let Modal::SecretReveal(mut reveal) = std::mem::replace(&mut self.modal, Modal::None)
+        {
+            reveal.remask_and_clear();
+            drop(reveal);
         }
     }
 
@@ -703,6 +720,148 @@ impl App {
                         self.modal = Modal::None;
                         self.status = format!("apply error: {e}");
                         self.push_log(format!("[error] iam apply: {e}"));
+                    }
+                }
+            }
+            AppEvent::SecretsLoaded {
+                generation,
+                items,
+                warnings,
+                error,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.loading = false;
+                self.clear_secret_payload();
+                for w in &warnings {
+                    self.push_log(format!("[warning] {w}"));
+                }
+                if let Some(err) = error {
+                    self.secrets.loading = false;
+                    self.secrets.error = Some(err.clone());
+                    self.status = format!("secrets error: {err}");
+                    self.push_log(format!("[error] secrets: {err}"));
+                } else {
+                    let count = items.len();
+                    let warn_count = warnings.len();
+                    self.secrets.set_items(items, warnings);
+                    let findings = self.secrets.hygiene.len();
+                    self.status = if warn_count > 0 {
+                        format!(
+                            "{count} secrets · {findings} findings · {warn_count} warnings (metadata only)"
+                        )
+                    } else {
+                        format!("{count} secrets · {findings} findings (metadata only)")
+                    };
+                }
+            }
+            AppEvent::SecretVersionsLoaded {
+                generation,
+                project,
+                secret_id,
+                result,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.secrets.loading_versions = false;
+                self.clear_secret_payload();
+                match result {
+                    Ok(versions) => {
+                        let count = versions.len();
+                        let now = secrets::utc_now_rfc3339();
+                        self.secrets
+                            .set_versions_for(&project, &secret_id, versions, &now);
+                        self.status = format!("loaded {count} versions for {project}/{secret_id}");
+                    }
+                    Err(e) => {
+                        self.status = format!("versions error: {e}");
+                        self.push_log(format!("[error] secret versions: {e}"));
+                    }
+                }
+            }
+            AppEvent::SecretPayloadLoaded {
+                generation,
+                project,
+                secret_id,
+                version_id,
+                result,
+            } => {
+                if generation != self.generation {
+                    // Drop payload immediately without exposing it.
+                    drop(result);
+                    return;
+                }
+                if let Modal::SecretReveal(state) = &mut self.modal
+                    && state.project == project
+                    && state.secret_id == secret_id
+                    && state.version_id == version_id
+                {
+                    match result {
+                        Ok(payload) => {
+                            let len = payload.len();
+                            state.set_payload(payload);
+                            self.status = format!(
+                                "loaded {len}B payload (masked) for {project}/{secret_id}@{version_id} — [x/v] reveal, [Esc] clear"
+                            );
+                        }
+                        Err(e) => {
+                            state.set_error(e.clone());
+                            self.status = format!("secret access error: {e}");
+                            self.push_log(format!("[error] secret access: {e}"));
+                        }
+                    }
+                } else {
+                    // Modal was closed or user navigated away: drop & zeroize immediately.
+                    drop(result);
+                }
+            }
+            AppEvent::SecretsPlanReady { generation, result } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.loading = false;
+                match result {
+                    Ok(plan) => {
+                        let projects: Vec<String> = plan
+                            .changes
+                            .iter()
+                            .map(|c| c.resource_id.project.clone())
+                            .collect();
+                        let targets = AnyTargets::Secret(projects);
+                        let has_destroy = plan.operations.iter().any(|op| {
+                            matches!(
+                                op,
+                                kctl_resources::secrets::SecretMutation::DestroyVersion { .. }
+                            )
+                        });
+                        let need_typed_confirm =
+                            has_destroy || targets.needs_typed_confirm(&self.mode_map);
+                        let will_change = plan
+                            .changes
+                            .iter()
+                            .filter(|c| matches!(c.disposition, ChangeDisposition::WillChange))
+                            .count();
+                        let changes = plan.changes.clone();
+                        self.modal = Modal::Diff {
+                            plan: changes,
+                            mutation: AnyMutation::Secret(plan),
+                            targets,
+                            need_typed_confirm,
+                            confirm: Input::default(),
+                        };
+                        self.status = if has_destroy {
+                            format!(
+                                "dry-run ready ({will_change} destroy) — permanent destruction, type apply to confirm"
+                            )
+                        } else {
+                            format!("dry-run ready ({will_change} to change) — Enter to apply")
+                        };
+                    }
+                    Err(e) => {
+                        self.status = format!("secret plan failed: {e}");
+                        self.push_log(format!("[error] secret plan: {e}"));
                     }
                 }
             }
@@ -1480,7 +1639,19 @@ impl App {
             _ => return Action::Nothing,
         };
         if need_typed && confirm_value.trim() != "apply" {
-            self.status = "multi-project pro mutation — type apply to confirm".into();
+            let is_secret_destroy = matches!(
+                &mutation,
+                AnyMutation::Secret(plan)
+                    if plan.operations.iter().any(|op| matches!(
+                        op,
+                        kctl_resources::secrets::SecretMutation::DestroyVersion { .. }
+                    ))
+            );
+            self.status = if is_secret_destroy {
+                "permanent destruction — type apply to confirm".into()
+            } else {
+                "multi-project pro mutation — type apply to confirm".into()
+            };
             return Action::Nothing;
         }
         if will_change == 0 {
@@ -2487,6 +2658,12 @@ impl App {
                 name: "IAM",
                 summary: "principals, bindings, custom roles, access dossier",
                 action: WelcomeAction::Service(ViewKind::Iam),
+            },
+            WelcomeItem {
+                shortcut: '7',
+                name: "Secrets",
+                summary: "Secret Manager inventory, versions, hygiene audit",
+                action: WelcomeAction::Service(ViewKind::Secrets),
             },
         ]
     }

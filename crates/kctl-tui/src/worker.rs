@@ -288,7 +288,7 @@ async fn discover_rows(
                 .await
                 .map(|b| (b.items.into_iter().map(Row::Cai).collect(), b.warnings))
         }
-        ViewKind::Iam => Ok((vec![], vec![])),
+        ViewKind::Iam | ViewKind::Secrets => Ok((vec![], vec![])),
         _ => {
             let service = view.service().expect("sql/redis/alloydb view");
             let adapter = MaintenanceAdapter::new(service);
@@ -1128,6 +1128,330 @@ pub fn spawn_drill_group_logs(
     });
 }
 
+/// Resolve scope and discover Secret Manager inventory + versions (metadata only).
+///
+/// SECURITY: Strictly metadata-only — NEVER calls `access_secret_version`.
+pub fn spawn_secrets_load(
+    client: Arc<GcpClient>,
+    spec: ScopeSpec,
+    mode_map: BTreeMap<String, String>,
+    cached: Option<ScopeTree>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let tree = if let Some(t) = cached {
+            let _ = tx
+                .send(AppEvent::ScopeResolved {
+                    generation,
+                    tree: t.clone(),
+                })
+                .await;
+            t
+        } else {
+            let resolved = ScopeResolver::new(&client)
+                .resolve_with_progress(&spec, &mode_map, None)
+                .await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            match resolved {
+                Ok(t) => {
+                    let _ = tx
+                        .send(AppEvent::ScopeResolved {
+                            generation,
+                            tree: t.clone(),
+                        })
+                        .await;
+                    t
+                }
+                Err(e) => {
+                    let message = format!("secrets scope: {e}");
+                    let _ = tx
+                        .send(AppEvent::SecretsLoaded {
+                            generation,
+                            items: vec![],
+                            warnings: vec![],
+                            error: Some(message),
+                        })
+                        .await;
+                    return;
+                }
+            }
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let (ev_tx, mut ev_rx) = mpsc::channel::<DiscoveryEvent>(64);
+        let fwd_tx = tx.clone();
+        let fwd_cancel = cancel.child_token();
+        let fwd = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if fwd_cancel.is_cancelled() {
+                    break;
+                }
+                let mapped = match ev {
+                    DiscoveryEvent::Chunk { project, items } => AppEvent::DiscoveryChunk {
+                        generation,
+                        root: project,
+                        added: items,
+                    },
+                    DiscoveryEvent::Warning { scope, message } => {
+                        AppEvent::Log(format!("[warning] {scope}: {message}"))
+                    }
+                    DiscoveryEvent::Done { total } => {
+                        AppEvent::Log(format!("secrets discovery done: {total} items"))
+                    }
+                    _ => continue,
+                };
+                let _ = fwd_tx.send(mapped).await;
+            }
+        });
+        let adapter = kctl_resources::secrets::SecretAdapter::new(client);
+        let res = adapter
+            .discover(
+                &tree,
+                &kctl_resources::secrets::SecretFilter::default(),
+                true,
+                Some(ev_tx),
+            )
+            .await;
+        let _ = fwd.await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        match res {
+            Ok(batch) => {
+                let _ = tx
+                    .send(AppEvent::SecretsLoaded {
+                        generation,
+                        items: batch.items,
+                        warnings: batch.warnings,
+                        error: None,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(AppEvent::SecretsLoaded {
+                        generation,
+                        items: vec![],
+                        warnings: vec![],
+                        error: Some(e.to_string()),
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+/// Refresh version metadata for a single secret (strictly metadata-only).
+pub fn spawn_secret_versions_load(
+    client: Arc<GcpClient>,
+    project: String,
+    secret_id: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let base = kctl_gcp::secrets::secretmanager_api_base();
+        let res = kctl_gcp::secrets::list_versions(&client, &base, &project, &secret_id)
+            .await
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::SecretVersionsLoaded {
+                generation,
+                project,
+                secret_id,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Explicitly fetch a single secret version payload via `access_secret_version`.
+///
+/// SECURITY: Invoked ONLY from an explicit user reveal action, never during
+/// discovery or table browsing. Cancelled responses drop the `SecretPayload`
+/// immediately (zeroing its bytes via `Drop`).
+pub fn spawn_secret_access(
+    client: Arc<GcpClient>,
+    project: String,
+    secret_id: String,
+    version_id: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let base = kctl_gcp::secrets::secretmanager_api_base();
+        let res = kctl_gcp::secrets::access_secret_version(
+            &client,
+            &base,
+            &project,
+            &secret_id,
+            &version_id,
+        )
+        .await
+        .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            drop(res);
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::SecretPayloadLoaded {
+                generation,
+                project,
+                secret_id,
+                version_id,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Compute a dry-run `SecretMutationPlan` asynchronously.
+pub fn spawn_secrets_plan(
+    client: Arc<GcpClient>,
+    ops: Vec<kctl_resources::secrets::SecretMutation>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let adapter = kctl_resources::secrets::SecretAdapter::new(client);
+        let res = adapter
+            .plan_secret_mutations(ops)
+            .await
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::SecretsPlanReady {
+                generation,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Maximum Secret Manager payload size supported by GCP (64 KiB).
+const MAX_SECRET_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Read a local file via `tokio::fs::read` and compute an `AddVersion` dry-run plan.
+///
+/// The resulting diff carries only SHA-256 + byte length — never raw payload bytes.
+pub fn spawn_secrets_plan_add_version_file(
+    client: Arc<GcpClient>,
+    project: String,
+    secret_id: String,
+    path: String,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(b) => b,
+            Err(e) => {
+                if !cancel.is_cancelled() {
+                    let _ = tx
+                        .send(AppEvent::SecretsPlanReady {
+                            generation,
+                            result: Err(format!("read {path}: {e}")),
+                        })
+                        .await;
+                }
+                return;
+            }
+        };
+        if bytes.is_empty() {
+            if !cancel.is_cancelled() {
+                let _ = tx
+                    .send(AppEvent::SecretsPlanReady {
+                        generation,
+                        result: Err(format!("file {path} is empty")),
+                    })
+                    .await;
+            }
+            return;
+        }
+        if bytes.len() > MAX_SECRET_PAYLOAD_BYTES {
+            let len = bytes.len();
+            drop(bytes);
+            if !cancel.is_cancelled() {
+                let _ = tx
+                    .send(AppEvent::SecretsPlanReady {
+                        generation,
+                        result: Err(format!(
+                            "file {path} is {len} bytes (exceeds Secret Manager 64 KiB limit)"
+                        )),
+                    })
+                    .await;
+            }
+            return;
+        }
+        let payload = kctl_gcp::secrets::SecretPayload::new(bytes);
+        let op = kctl_resources::secrets::SecretMutation::AddVersion {
+            project,
+            secret_id,
+            payload,
+        };
+        let adapter = kctl_resources::secrets::SecretAdapter::new(client);
+        let res = adapter
+            .plan_secret_mutations(vec![op])
+            .await
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::SecretsPlanReady {
+                generation,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Apply a confirmed `SecretMutationPlan` and emit `AppEvent::ApplyDone`.
+pub fn spawn_secrets_apply(
+    client: Arc<GcpClient>,
+    plan: kctl_resources::secrets::SecretMutationPlan,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let adapter = kctl_resources::secrets::SecretAdapter::new(client);
+        let opts = ApplyOptions::default();
+        let report = match adapter.apply_secret_mutations(&plan, &opts).await {
+            Ok(r) => r,
+            Err(e) => {
+                let mut counts = std::collections::BTreeMap::new();
+                counts.insert("ERROR".to_string(), 1);
+                kctl_resources::BatchMutationReport {
+                    service: "secrets".to_string(),
+                    counts,
+                    results: vec![serde_json::json!({"status": "ERROR", "error": e.to_string()})],
+                    warnings: vec![e.to_string()],
+                    ..Default::default()
+                }
+            }
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx.send(AppEvent::ApplyDone { generation, report }).await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1448,5 +1772,90 @@ mod tests {
             !evs.iter()
                 .any(|e| matches!(e, AppEvent::MonitorData { generation: 7, .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn secrets_add_version_file_worker_reads_async_and_plans_sha256_only() {
+        let dir =
+            std::env::temp_dir().join(format!("kctl-secrets-tui-test-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let file = dir.join("payload.bin");
+        let raw_secret = b"demo-not-real-secret-bytes-999";
+        tokio::fs::write(&file, raw_secret).await.unwrap();
+
+        let client = Arc::new(
+            GcpClient::new(Arc::new(TokenProvider::static_token("tok")), None)
+                .await
+                .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+
+        // Missing file produces a clean Err without panicking.
+        let (tx, mut rx) = mpsc::channel(8);
+        spawn_secrets_plan_add_version_file(
+            client.clone(),
+            "demo-proj".into(),
+            "demo-secret".into(),
+            dir.join("missing-file.bin").to_string_lossy().into_owned(),
+            1,
+            tx,
+            cancel.child_token(),
+        );
+        let ev = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev,
+            AppEvent::SecretsPlanReady {
+                generation: 1,
+                result: Err(_)
+            }
+        ));
+
+        // Existing file reads async via tokio::fs::read; mock Secret Manager GET metadata.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/v1/projects/demo-proj/secrets/demo-secret",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": "projects/demo-proj/secrets/demo-secret",
+                    "replication": { "automatic": {} }
+                })),
+            )
+            .mount(&server)
+            .await;
+        let prev_sm = std::env::var("KCTL_SECRETMANAGER_ENDPOINT").ok();
+        unsafe { std::env::set_var("KCTL_SECRETMANAGER_ENDPOINT", server.uri()) };
+
+        let (tx, mut rx) = mpsc::channel(8);
+        spawn_secrets_plan_add_version_file(
+            client,
+            "demo-proj".into(),
+            "demo-secret".into(),
+            file.to_string_lossy().into_owned(),
+            2,
+            tx,
+            cancel,
+        );
+        let ev = rx.recv().await.unwrap();
+
+        match prev_sm {
+            Some(v) => unsafe { std::env::set_var("KCTL_SECRETMANAGER_ENDPOINT", v) },
+            None => unsafe { std::env::remove_var("KCTL_SECRETMANAGER_ENDPOINT") },
+        }
+
+        if let AppEvent::SecretsPlanReady {
+            generation: 2,
+            result: Ok(plan),
+        } = ev
+        {
+            let serialized = serde_json::to_string(&plan.changes).unwrap();
+            assert!(!serialized.contains("demo-not-real-secret-bytes-999"));
+            assert!(serialized.contains("sha256") || serialized.contains("30"));
+        } else {
+            panic!("expected Ok(plan) from local file add_version dry-run, got {ev:?}");
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

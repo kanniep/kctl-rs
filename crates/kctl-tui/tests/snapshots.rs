@@ -1025,3 +1025,215 @@ fn iam_confirm_modal_snapshot() {
     });
     insta::assert_snapshot!(draw(&mut app));
 }
+
+// ---------------------------------------------------------------------------
+// Secrets Manager (:secrets) view snapshots (zero-org-branding demo-* fixtures)
+// ---------------------------------------------------------------------------
+
+fn secrets_app() -> App {
+    use kctl_gcp::secrets::{SecretRecord, SecretVersionRecord, SecretVersionState};
+    use kctl_resources::secrets::{
+        SecretHygieneFinding, SecretHygieneKind, SecretHygieneSeverity, SecretInventoryItem,
+    };
+
+    use std::collections::BTreeMap;
+
+    let mut app = App::new(
+        "demo".into(),
+        "quota-demo".into(),
+        default_mode_map(),
+        ViewKind::Secrets,
+    );
+    app.set_scope(ScopeSpec {
+        projects: vec!["demo-app-prod".into(), "demo-ops-dev".into()],
+        ..Default::default()
+    });
+    let items = vec![
+        SecretInventoryItem {
+            secret: SecretRecord {
+                name: "projects/demo-app-prod/secrets/db-primary-password".into(),
+                project: "demo-app-prod".into(),
+                secret_id: "db-primary-password".into(),
+                create_time: Some("2026-01-10T08:00:00Z".into()),
+                labels: BTreeMap::from([
+                    ("env".into(), "prod".into()),
+                    ("tier".into(), "db".into()),
+                ]),
+                replication_summary: "user-managed(us-central1)".into(),
+                cmek_keys: vec![
+                    "projects/demo-kms/locations/us-central1/keyRings/prod/cryptoKeys/db".into(),
+                ],
+                expire_time: Some("2027-06-01T00:00:00Z".into()),
+                rotation_period: Some("2592000s".into()),
+                ..Default::default()
+            },
+            versions: vec![
+                SecretVersionRecord {
+                    name: "projects/demo-app-prod/secrets/db-primary-password/versions/3".into(),
+                    version_id: "3".into(),
+                    state: SecretVersionState::Enabled,
+                    create_time: Some("2026-03-01T12:00:00Z".into()),
+                    etag: Some("etag-v3".into()),
+                    replication_status: Some("user-managed(us-central1)".into()),
+                    ..Default::default()
+                },
+                SecretVersionRecord {
+                    name: "projects/demo-app-prod/secrets/db-primary-password/versions/2".into(),
+                    version_id: "2".into(),
+                    state: SecretVersionState::Disabled,
+                    create_time: Some("2026-02-01T12:00:00Z".into()),
+                    etag: Some("etag-v2".into()),
+                    replication_status: Some("user-managed(us-central1)".into()),
+                    ..Default::default()
+                },
+                SecretVersionRecord {
+                    name: "projects/demo-app-prod/secrets/db-primary-password/versions/1".into(),
+                    version_id: "1".into(),
+                    state: SecretVersionState::Destroyed,
+                    create_time: Some("2026-01-10T08:00:00Z".into()),
+                    destroy_time: Some("2026-02-15T09:30:00Z".into()),
+                    etag: Some("etag-v1".into()),
+                    replication_status: Some("user-managed(us-central1)".into()),
+                    ..Default::default()
+                },
+            ],
+            enabled_count: 1,
+            disabled_count: 1,
+            destroyed_count: 1,
+            findings: vec![],
+        },
+        SecretInventoryItem {
+            secret: SecretRecord {
+                name: "projects/demo-ops-dev/secrets/legacy-webhook-token".into(),
+                project: "demo-ops-dev".into(),
+                secret_id: "legacy-webhook-token".into(),
+                create_time: Some("2025-05-01T08:00:00Z".into()),
+                labels: BTreeMap::from([("env".into(), "dev".into())]),
+                replication_summary: "automatic".into(),
+                expire_time: Some("2026-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+            versions: vec![SecretVersionRecord {
+                name: "projects/demo-ops-dev/secrets/legacy-webhook-token/versions/1".into(),
+                version_id: "1".into(),
+                state: SecretVersionState::Enabled,
+                create_time: Some("2025-05-01T08:00:00Z".into()),
+                etag: Some("etag-w1".into()),
+                replication_status: Some("automatic".into()),
+                ..Default::default()
+            }],
+            enabled_count: 1,
+            disabled_count: 0,
+            destroyed_count: 0,
+            findings: vec![
+                SecretHygieneFinding {
+                    kind: SecretHygieneKind::Expired,
+                    severity: SecretHygieneSeverity::High,
+                    title: "Secret expired".into(),
+                    detail: "expireTime 2026-01-01T00:00:00Z is in the past".into(),
+                    recommendation: "Rotate or remove this expired secret".into(),
+                },
+                SecretHygieneFinding {
+                    kind: SecretHygieneKind::MissingRotation,
+                    severity: SecretHygieneSeverity::Medium,
+                    title: "No rotation schedule".into(),
+                    detail: "Secret has no rotationPeriod configured".into(),
+                    recommendation: "Configure a rotation schedule and Pub/Sub topic".into(),
+                },
+                SecretHygieneFinding {
+                    kind: SecretHygieneKind::GoogleManagedEncryption,
+                    severity: SecretHygieneSeverity::Info,
+                    title: "Google-managed encryption".into(),
+                    detail: "Secret uses Google-managed encryption keys rather than CMEK".into(),
+                    recommendation: "Consider CMEK for sensitive workloads".into(),
+                },
+            ],
+        },
+    ];
+    app.secrets.set_items(items, vec![]);
+    app.status = "loaded 2 secrets across 2 projects (metadata only)".into();
+    app
+}
+
+#[test]
+fn secrets_tab_snapshot() {
+    let mut app = secrets_app();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn secrets_versions_masked_reveal_snapshot() {
+    use kctl_gcp::secrets::SecretPayload;
+    use kctl_tui::app::{Modal, SecretRevealState, SecretsTab};
+
+    let mut app = secrets_app();
+    app.secrets.switch_tab(SecretsTab::Versions);
+    let sentinel = "DEMO_PLAINTEXT_MUST_NOT_APPEAR_MASKED";
+    let reveal = SecretRevealState::with_payload(
+        "demo-app-prod".into(),
+        "db-primary-password".into(),
+        "3".into(),
+        SecretPayload::new(sentinel.as_bytes().to_vec()),
+    );
+    app.modal = Modal::SecretReveal(Box::new(reveal));
+    let rendered = draw(&mut app);
+    let text = format!("{rendered}");
+    assert!(
+        !text.contains(sentinel),
+        "plaintext secret leaked into default masked modal!"
+    );
+    insta::assert_snapshot!(rendered);
+}
+
+#[test]
+fn secrets_hygiene_tab_snapshot() {
+    use kctl_tui::app::SecretsTab;
+
+    let mut app = secrets_app();
+    app.secrets.switch_tab(SecretsTab::Hygiene);
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn secrets_destroy_diff_modal_snapshot() {
+    use kctl_resources::secrets::{SecretMutation, SecretMutationPlan};
+    use kctl_resources::{ChangeDisposition, FieldDiff, PlannedChange, ResourceId};
+    use kctl_tui::app::{AnyMutation, AnyTargets, Modal, SecretsTab};
+
+    let mut app = secrets_app();
+    app.secrets.switch_tab(SecretsTab::Versions);
+    let changes = vec![PlannedChange {
+        resource_id: ResourceId {
+            provider: None,
+            service: "secrets".into(),
+            project: "demo-app-prod".into(),
+            location: "global".into(),
+            name: "db-primary-password@3".into(),
+            full_name: "projects/demo-app-prod/secrets/db-primary-password/versions/3".into(),
+        },
+        action: "destroy_version".into(),
+        disposition: ChangeDisposition::WillChange,
+        fields: vec![FieldDiff {
+            field: "state".into(),
+            before: "ENABLED".into(),
+            after: "DESTROYED (PERMANENT)".into(),
+        }],
+    }];
+    let plan = SecretMutationPlan {
+        changes: changes.clone(),
+        operations: vec![SecretMutation::DestroyVersion {
+            project: "demo-app-prod".into(),
+            secret_id: "db-primary-password".into(),
+            version_id: "3".into(),
+            etag: Some("etag-v3".into()),
+        }],
+    };
+    app.modal = Modal::Diff {
+        plan: changes,
+        mutation: AnyMutation::Secret(plan),
+        targets: AnyTargets::Secret(vec!["demo-app-prod".into()]),
+        need_typed_confirm: true,
+        confirm: tui_input::Input::default(),
+    };
+    insta::assert_snapshot!(draw(&mut app));
+}

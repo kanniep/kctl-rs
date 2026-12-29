@@ -26,6 +26,7 @@ mod iam;
 mod logo;
 mod logs;
 mod modals;
+mod secrets;
 mod table;
 mod welcome;
 use detail::render_detail;
@@ -83,6 +84,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
         app.table_geom = TableGeom::default();
     } else if app.view == ViewKind::Iam {
         render_iam(f, content, app);
+        app.pane_layout = PaneLayout::default();
+        app.table_geom = TableGeom::default();
+    } else if app.view == ViewKind::Secrets {
+        secrets::render_secrets(f, content, app);
         app.pane_layout = PaneLayout::default();
         app.table_geom = TableGeom::default();
     } else if app.screen_mode == ScreenMode::Full {
@@ -182,16 +187,25 @@ pub fn render(f: &mut Frame, app: &mut App) {
         }
         Modal::Diff {
             plan,
+            mutation,
             need_typed_confirm,
             confirm,
             targets,
-            ..
         } => {
+            let destroy_warning = matches!(
+                mutation,
+                crate::app::AnyMutation::Secret(p)
+                    if p.operations.iter().any(|op| matches!(
+                        op,
+                        kctl_resources::secrets::SecretMutation::DestroyVersion { .. }
+                    ))
+            );
             diff_btns = render_diff(
                 f,
                 area,
                 plan,
                 *need_typed_confirm,
+                destroy_warning,
                 confirm.value(),
                 targets.len(),
                 app.modal_fullscreen,
@@ -211,6 +225,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::IamDiff(state) => render_iam_diff(f, area, state, &app.theme),
         Modal::IamDossier(state) => iam::render_iam_dossier(f, area, state, &app.theme),
         Modal::IamResult(state) => render_iam_result(f, area, state, &app.theme),
+        Modal::SecretReveal(state) => {
+            secrets::render_secret_reveal(f, area, state, app.spinner, &app.theme)
+        }
+        Modal::SecretDetail(state) => secrets::render_secret_detail(f, area, state, &app.theme),
+        Modal::SecretForm(state) => secrets::render_secret_form(f, area, state, &app.theme),
     }
     app.diff_btn_rects = diff_btns;
     if app.help_open {
@@ -235,7 +254,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
             app.scope_label
         )),
     ];
-    // Clickable view pills (mouse parity with keys 1-5).
+    // Clickable view pills (mouse parity with keys 1-7).
     let pills: Vec<(String, ViewKind)> = [
         ViewKind::Run,
         ViewKind::Sql,
@@ -243,6 +262,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
         ViewKind::AlloyDb,
         ViewKind::Cai,
         ViewKind::Iam,
+        ViewKind::Secrets,
     ]
     .into_iter()
     .map(|v| {
@@ -253,6 +273,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
             ViewKind::AlloyDb => "AlloyDB",
             ViewKind::Cai => "CAI",
             ViewKind::Iam => "IAM",
+            ViewKind::Secrets => "Secrets",
         };
         (format!(" {short} "), v)
     })
@@ -577,7 +598,7 @@ fn render_hints(f: &mut Frame, area: Rect, app: &App) {
     }
     if app.welcome {
         let line = Line::from(
-            " [j/k] move [Enter] open [1-6] service [P] scope picker [:] cmd [?] help [q] quit ",
+            " [j/k] move [Enter] open [1-7] service [P] scope picker [:] cmd [?] help [q] quit ",
         )
         .dim();
         f.render_widget(Paragraph::new(line), area);
@@ -587,6 +608,18 @@ fn render_hints(f: &mut Frame, area: Rect, app: &App) {
         " [j/k] move  [h/l/←/→/Space] fold  [Enter] scope  [Backspace] back  [Tab/Esc] table  [t] hide  [P] picker  [?] help"
     } else if app.view == ViewKind::Iam {
         " [Tab] tab [j/k] move [Enter] dossier [Space] check [m] mode [g/r/s] policy [u/c/d] roles [o] log [?] help"
+    } else if app.view == ViewKind::Secrets {
+        match app.secrets.tab {
+            crate::app::SecretsTab::Secrets => {
+                " [Tab/1-3] tab [j/k] move [Enter/d] meta [v] versions [/] filter [S] sort [a] add-ver [u] policy [?] help"
+            }
+            crate::app::SecretsTab::Versions => {
+                " [Tab/1-3] tab [j/k] move [r/Enter] reveal(x/v) [D] disable [E] enable [X] destroy [a] add-ver [d] meta"
+            }
+            crate::app::SecretsTab::Hygiene => {
+                " [Tab/1-3] tab [j/k] move [Enter/d] meta [v] versions [/] filter [S] sort [u] policy [o] log [?] help"
+            }
+        }
     } else if app.view == ViewKind::Run {
         " [:] cmd  [/] filter  [Enter] detail  [l] logs  [C] cols  [s] scale  [n] nat  [M] mon  [o] TUI log  [?] help  [q] quit"
     } else if app.view.service().is_some() {

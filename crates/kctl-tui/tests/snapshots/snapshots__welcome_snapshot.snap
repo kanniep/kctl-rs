@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI  IAM 3 resources         "
+" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/…│ Run  SQL  Redis  AlloyDB  CAI  IAM  Secrets 3 resources "
 "┌ kctl — Choose a Service ─────────────────────────────────────────────────────────────────────────────────────────────┐"
 "│                                           ██╗  ██╗ ██████╗████████╗██╗                                               │"
 "│                                           ██║ ██╔╝██╔════╝╚══██╔══╝██║                                               │"
@@ -21,7 +21,7 @@ expression: draw(&mut app)
 "││  [4] AlloyDB              clusters, versions, maintenance windows                                                  ││"
 "││  [5] Cloud Asset (CAI)    cross-project resource inventory search                                                  ││"
 "││  [6] IAM                  principals, bindings, custom roles, access dossier                                       ││"
-"││                                                                                                                    ││"
+"││  [7] Secrets              Secret Manager inventory, versions, hygiene audit                                        ││"
 "││                                                                                                                    ││"
 "││                                                                                                                    ││"
 "││                                                                                                                    ││"
@@ -39,6 +39,6 @@ expression: draw(&mut app)
 "││                                                                                                                    ││"
 "││                                                                                                                    ││"
 "│└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│"
-"│ 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · P scope picker · : cmd · ? help                                        │"
+"│ 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · 6 IAM · 7 Secrets · P picker · : cmd · ? help                          │"
 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
-" [j/k] move [Enter] open [1-6] service [P] scope picker [:] cmd [?] help [q] quit                                       "
+" [j/k] move [Enter] open [1-7] service [P] scope picker [:] cmd [?] help [q] quit                                       "
