@@ -915,7 +915,7 @@ async fn secret_manager_tools_are_metadata_only_and_dry_run_never_writes() {
 }
 
 #[tokio::test]
-async fn storage_tools_multiscope_list_audit_preview_and_dry_run_harden() {
+async fn storage_tools_multi_scope_list_audit_preview_and_dry_run_harden() {
     let _guard = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     let base = server.uri();
