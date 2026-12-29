@@ -583,3 +583,445 @@ fn scale_form_snapshot() {
     app.open_action(FormKind::Scale);
     insta::assert_snapshot!(draw(&mut app));
 }
+// ---------------------------------------------------------------------------
+// IAM view snapshots (zero-org-branding fixtures: demo / example.com / 111111)
+// ---------------------------------------------------------------------------
+
+fn iam_tree() -> ScopeTree {
+    ScopeTree {
+        roots: vec![HierarchyNode {
+            kind: NodeKind::Org,
+            id: "111111".into(),
+            display_name: "organizations/111111".into(),
+            children: vec![HierarchyNode {
+                kind: NodeKind::Folder,
+                id: "222222".into(),
+                display_name: "demo-folder".into(),
+                children: vec![
+                    HierarchyNode {
+                        kind: NodeKind::Project,
+                        id: "demo-alpha".into(),
+                        display_name: "demo-alpha".into(),
+                        children: vec![],
+                    },
+                    HierarchyNode {
+                        kind: NodeKind::Project,
+                        id: "demo-beta".into(),
+                        display_name: "demo-beta".into(),
+                        children: vec![],
+                    },
+                ],
+            }],
+        }],
+        projects: vec![ProjectNode {
+            project_id: "demo-alpha".into(),
+            project_number: "333333".into(),
+            display_name: "demo-alpha".into(),
+            parent: None,
+            ancestry_path: vec![],
+            ancestry_ids: vec![],
+            labels: Default::default(),
+            inferred_mode: Some("pro".into()),
+        }],
+        cai_roots: vec![],
+        warnings: vec![],
+    }
+}
+
+fn iam_bindings() -> Vec<kctl_resources::iam::IamBindingRecord> {
+    use kctl_resources::iam::{BindingOrigin, IamBindingRecord, IamScopeTarget};
+    let proj = IamScopeTarget::project("demo-alpha");
+    let org = IamScopeTarget::organization("111111");
+    vec![
+        IamBindingRecord::new(
+            proj.clone(),
+            "projects/demo-alpha",
+            Some("cloudresourcemanager.googleapis.com/Project".into()),
+            Some("demo-alpha".into()),
+            vec!["222222".into()],
+            Some("111111".into()),
+            "roles/viewer",
+            "user:alice@example.com",
+            None,
+            BindingOrigin::Direct,
+        ),
+        IamBindingRecord::new(
+            proj.clone(),
+            "projects/demo-alpha",
+            Some("cloudresourcemanager.googleapis.com/Project".into()),
+            Some("demo-alpha".into()),
+            vec!["222222".into()],
+            Some("111111".into()),
+            "roles/owner",
+            "user:bob@example.com",
+            None,
+            BindingOrigin::Direct,
+        ),
+        IamBindingRecord::new(
+            proj.clone(),
+            "projects/demo-alpha",
+            Some("cloudresourcemanager.googleapis.com/Project".into()),
+            Some("demo-alpha".into()),
+            vec!["222222".into()],
+            Some("111111".into()),
+            "roles/iam.securityReviewer",
+            "group:auditors@example.com",
+            None,
+            BindingOrigin::Inherited { from: org.clone() },
+        ),
+        IamBindingRecord::new(
+            proj,
+            "projects/demo-alpha",
+            Some("cloudresourcemanager.googleapis.com/Project".into()),
+            Some("demo-alpha".into()),
+            vec!["222222".into()],
+            Some("111111".into()),
+            "roles/viewer",
+            "allUsers",
+            Some(kctl_resources::iam::IamCondition {
+                title: "temp-access".into(),
+                description: None,
+                expression: "request.time < timestamp('2026-01-01T00:00:00Z')".into(),
+            }),
+            BindingOrigin::Direct,
+        ),
+    ]
+}
+
+fn iam_roles() -> Vec<kctl_resources::iam::IamRoleRecord> {
+    use kctl_resources::iam::{IamRoleRecord, RoleParent};
+    vec![
+        IamRoleRecord {
+            name: "projects/demo-alpha/roles/customViewer".into(),
+            short_id: "customViewer".into(),
+            parent: RoleParent::project("demo-alpha"),
+            title: "Custom Viewer".into(),
+            description: "Read-only custom role".into(),
+            stage: "GA".into(),
+            included_permissions: vec!["storage.buckets.get".into(), "storage.buckets.list".into()],
+            deleted: false,
+            etag: Some("BwXyz".into()),
+            bound_principal_count: 2,
+            is_custom: true,
+        },
+        IamRoleRecord {
+            name: "roles/iam.securityReviewer".into(),
+            short_id: "iam.securityReviewer".into(),
+            parent: RoleParent::Predefined,
+            title: "Security Reviewer".into(),
+            description: "View IAM policies".into(),
+            stage: "GA".into(),
+            included_permissions: vec![
+                "iam.policies.get".into(),
+                "resourcemanager.projects.getIamPolicy".into(),
+            ],
+            deleted: false,
+            etag: None,
+            bound_principal_count: 1,
+            is_custom: false,
+        },
+    ]
+}
+
+fn iam_app() -> App {
+    let mut app = App::new(
+        "demo".into(),
+        "quota-demo".into(),
+        default_mode_map(),
+        ViewKind::Iam,
+    );
+    app.set_scope(ScopeSpec {
+        org: Some("111111".into()),
+        recursive: true,
+        ..Default::default()
+    });
+    let generation = app.generation;
+    app.apply(AppEvent::ScopeResolved {
+        generation,
+        tree: iam_tree(),
+    });
+    app.apply(AppEvent::IamBindingsLoaded {
+        generation,
+        bindings: iam_bindings(),
+        error: None,
+    });
+    app.apply(AppEvent::IamRolesLoaded {
+        generation,
+        roles: iam_roles(),
+        error: None,
+    });
+    app
+}
+
+#[test]
+fn iam_principals_tab_snapshot() {
+    let mut app = iam_app();
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn iam_bindings_tab_snapshot() {
+    let mut app = iam_app();
+    app.iam.tab = kctl_tui::app::IamTab::Bindings;
+    app.iam.selected = 2;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn iam_roles_tab_snapshot() {
+    let mut app = iam_app();
+    app.iam.tab = kctl_tui::app::IamTab::Roles;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn iam_scope_tree_tristate_and_pill_bar_snapshot() {
+    let mut app = iam_app();
+    // Check one leaf project under the folder -> folder and org become partial [-].
+    app.iam.toggle_node(2);
+    app.iam.toggle_expansion();
+    app.iam.tree_sel = 1;
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+fn iam_binding(role: &str, member: &str) -> kctl_resources::iam::IamBindingRecord {
+    use kctl_resources::iam::{BindingOrigin, IamBindingRecord, IamScopeTarget};
+    IamBindingRecord::new(
+        IamScopeTarget::project("demo-alpha"),
+        "projects/demo-alpha",
+        Some("cloudresourcemanager.googleapis.com/Project".into()),
+        Some("demo-alpha".into()),
+        vec!["222222".into()],
+        Some("111111".into()),
+        role,
+        member,
+        None,
+        BindingOrigin::Direct,
+    )
+}
+
+#[test]
+fn iam_dossier_overlay_snapshot() {
+    use kctl_resources::iam::{
+        AccessHierarchyNode, EffectivePermissionEntry, IamScopeTarget, PrincipalAccessDossier,
+        PrincipalKind,
+    };
+    let mut app = iam_app();
+    let direct = iam_binding("roles/owner", "user:alice@example.com");
+    let inherited = kctl_resources::iam::IamBindingRecord::new(
+        IamScopeTarget::project("demo-alpha"),
+        "projects/demo-alpha",
+        Some("cloudresourcemanager.googleapis.com/Project".into()),
+        Some("demo-alpha".into()),
+        vec!["222222".into()],
+        Some("111111".into()),
+        "roles/iam.securityReviewer",
+        "user:alice@example.com",
+        None,
+        kctl_resources::iam::BindingOrigin::Inherited {
+            from: IamScopeTarget::organization("111111"),
+        },
+    );
+    let dossier = PrincipalAccessDossier {
+        member: "user:alice@example.com".into(),
+        kind: PrincipalKind::User,
+        direct_bindings: vec![direct.clone()],
+        inherited_bindings: vec![inherited.clone()],
+        hierarchy_nodes: vec![
+            AccessHierarchyNode {
+                scope: IamScopeTarget::organization("111111"),
+                display: "organizations/111111".into(),
+                parent: None,
+                direct_bindings: vec![],
+                inherited_bindings: vec![inherited.clone()],
+                roles: vec!["roles/iam.securityReviewer".into()],
+                lines: vec!["Inherited from organization".into()],
+                children: vec![],
+            },
+            AccessHierarchyNode {
+                scope: IamScopeTarget::project("demo-alpha"),
+                display: "demo-alpha".into(),
+                parent: Some(IamScopeTarget::organization("111111")),
+                direct_bindings: vec![direct],
+                inherited_bindings: vec![inherited],
+                roles: vec!["roles/owner".into(), "roles/iam.securityReviewer".into()],
+                lines: vec!["Direct grant on project".into()],
+                children: vec![],
+            },
+        ],
+        effective_permissions: vec![EffectivePermissionEntry {
+            permission: "storage.buckets.delete".into(),
+            roles: vec!["roles/owner".into()],
+            scopes: vec![IamScopeTarget::project("demo-alpha")],
+        }],
+        service_account_info: None,
+        findings: vec![Finding {
+            severity: Severity::High,
+            code: "IAM_PRIMITIVE_ROLE",
+            title: "Primitive role granted".into(),
+            detail: "roles/owner grants broad access on demo-alpha".into(),
+            recommendation: "Replace with least-privilege predefined roles".into(),
+        }],
+    };
+    let mut state = kctl_tui::app::IamDossierState::new(
+        app.generation,
+        "user:alice@example.com".into(),
+        Some(app.spec.clone().unwrap_or_default()),
+    );
+    state.loading = false;
+    state.dossier = Some(dossier);
+    app.modal = kctl_tui::app::Modal::IamDossier(Box::new(state));
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+fn iam_resource(project: &str, name: &str) -> kctl_resources::ResourceId {
+    kctl_resources::ResourceId {
+        provider: None,
+        service: "iam".into(),
+        project: project.into(),
+        location: "".into(),
+        name: name.into(),
+        full_name: format!("projects/{project}"),
+    }
+}
+
+#[test]
+fn iam_dry_run_grant_diff_snapshot() {
+    use kctl_resources::iam::{IamMutationPlan, IamPolicyMutation, IamScopeTarget};
+    use kctl_resources::{ChangeDisposition, FieldDiff, PlannedChange};
+    let mut app = iam_app();
+    let plan = IamMutationPlan {
+        mutation: IamPolicyMutation::Grant {
+            members: vec!["user:alice@example.com".into()],
+            roles: vec!["roles/viewer".into()],
+            condition: None,
+        },
+        targets: vec![IamScopeTarget::project("demo-alpha")],
+        changes: vec![
+            PlannedChange {
+                resource_id: iam_resource("demo-alpha", "policy"),
+                action: "grant".into(),
+                disposition: ChangeDisposition::WillChange,
+                fields: vec![
+                    FieldDiff {
+                        field: "member".into(),
+                        before: "-".into(),
+                        after: "user:alice@example.com".into(),
+                    },
+                    FieldDiff {
+                        field: "role".into(),
+                        before: "-".into(),
+                        after: "roles/viewer".into(),
+                    },
+                ],
+            },
+            PlannedChange {
+                resource_id: iam_resource("demo-folder", "policy"),
+                action: "grant".into(),
+                disposition: ChangeDisposition::Unchanged,
+                fields: vec![FieldDiff {
+                    field: "member".into(),
+                    before: "user:alice@example.com".into(),
+                    after: "user:alice@example.com".into(),
+                }],
+            },
+        ],
+        warnings: vec!["demo-alpha has an existing conditional binding".into()],
+    };
+    app.modal = kctl_tui::app::Modal::IamDiff(kctl_tui::app::IamDiffState {
+        plan: kctl_tui::app::IamPlanKind::Policy(plan),
+        need_typed_confirm: false,
+        confirm: tui_input::Input::default(),
+    });
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn iam_dry_run_bulk_role_update_diff_snapshot() {
+    use kctl_resources::iam::{IamRoleMutation, IamRoleMutationPlan};
+    use kctl_resources::{ChangeDisposition, FieldDiff, PlannedChange};
+    let mut app = iam_app();
+    let plan = IamRoleMutationPlan {
+        mutation: IamRoleMutation::UpdateRolePermissions {
+            role_names: vec![
+                "projects/demo-alpha/roles/customViewer".into(),
+                "projects/demo-alpha/roles/customEditor".into(),
+            ],
+            add_permissions: vec!["storage.buckets.get".into()],
+            remove_permissions: vec![],
+            set_permissions: None,
+            title: None,
+            description: None,
+            stage: None,
+            validate_testable_on: None,
+        },
+        changes: vec![
+            PlannedChange {
+                resource_id: iam_resource("demo-alpha", "customViewer"),
+                action: "update_permissions".into(),
+                disposition: ChangeDisposition::WillChange,
+                fields: vec![FieldDiff {
+                    field: "permissions".into(),
+                    before: "storage.buckets.list".into(),
+                    after: "storage.buckets.list, storage.buckets.get".into(),
+                }],
+            },
+            PlannedChange {
+                resource_id: iam_resource("demo-alpha", "customEditor"),
+                action: "update_permissions".into(),
+                disposition: ChangeDisposition::WillChange,
+                fields: vec![FieldDiff {
+                    field: "permissions".into(),
+                    before: "storage.objects.list".into(),
+                    after: "storage.objects.list, storage.buckets.get".into(),
+                }],
+            },
+        ],
+        warnings: vec!["validate_testable_on not set".into()],
+    };
+    app.modal = kctl_tui::app::Modal::IamDiff(kctl_tui::app::IamDiffState {
+        plan: kctl_tui::app::IamPlanKind::Role(plan),
+        need_typed_confirm: true,
+        confirm: tui_input::Input::default(),
+    });
+    insta::assert_snapshot!(draw(&mut app));
+}
+
+#[test]
+fn iam_confirm_modal_snapshot() {
+    use kctl_resources::iam::{IamMutationPlan, IamPolicyMutation, IamScopeTarget};
+    use kctl_resources::{ChangeDisposition, FieldDiff, PlannedChange};
+    let mut app = iam_app();
+    let plan = IamMutationPlan {
+        mutation: IamPolicyMutation::Grant {
+            members: vec!["user:alice@example.com".into()],
+            roles: vec!["roles/viewer".into()],
+            condition: None,
+        },
+        targets: vec![IamScopeTarget::organization("111111")],
+        changes: vec![PlannedChange {
+            resource_id: kctl_resources::ResourceId {
+                provider: None,
+                service: "iam".into(),
+                project: "111111".into(),
+                location: "".into(),
+                name: "policy".into(),
+                full_name: "organizations/111111".into(),
+            },
+            action: "grant".into(),
+            disposition: ChangeDisposition::WillChange,
+            fields: vec![FieldDiff {
+                field: "member".into(),
+                before: "-".into(),
+                after: "user:alice@example.com".into(),
+            }],
+        }],
+        warnings: vec![],
+    };
+    app.modal = kctl_tui::app::Modal::IamDiff(kctl_tui::app::IamDiffState {
+        plan: kctl_tui::app::IamPlanKind::Policy(plan),
+        need_typed_confirm: true,
+        confirm: tui_input::Input::new("apply".into()),
+    });
+    insta::assert_snapshot!(draw(&mut app));
+}

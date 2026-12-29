@@ -7,8 +7,8 @@ use ratatui::layout::{Position, Rect};
 use tui_input::backend::crossterm::EventHandler;
 
 use crate::app::{
-    Action, App, ColDrag, Focus, FormKind, InputMode, Modal, ResizeDrag, ScreenMode, ViewKind,
-    parse_command,
+    Action, App, ColDrag, Focus, FormKind, IamFormKind, IamTab, InputMode, Modal, ResizeDrag,
+    ScreenMode, ViewKind, parse_command,
 };
 use kctl_resources::maintenance::MaMutation;
 
@@ -384,13 +384,14 @@ fn handle_welcome_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('P') => return app.open_scope_picker(),
         KeyCode::Char('?') => app.help_open = true,
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char(c @ '1'..='5') => {
+        KeyCode::Char(c @ '1'..='6') => {
             let view = match c {
                 '1' => ViewKind::Run,
                 '2' => ViewKind::Sql,
                 '3' => ViewKind::Redis,
                 '4' => ViewKind::AlloyDb,
-                _ => ViewKind::Cai,
+                '5' => ViewKind::Cai,
+                _ => ViewKind::Iam,
             };
             return Action::SwitchView(view);
         }
@@ -526,6 +527,69 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         Modal::Agent(_) => {}
         Modal::ScopePicker(_) => {}
         Modal::ColumnPicker(_) => {}
+        Modal::IamForm(state) => {
+            let kind = state.kind;
+            match key.code {
+                KeyCode::Esc => app.cancel_iam_modal(),
+                KeyCode::Enter => {
+                    let values = state.values();
+                    return app.submit_iam_form(kind, &values);
+                }
+                KeyCode::Tab | KeyCode::Down => state.next_field(),
+                KeyCode::BackTab | KeyCode::Up => state.prev_field(),
+                _ => {
+                    if let Some(field) = state.fields.get_mut(state.active) {
+                        field.input.handle_event(&Event::Key(key));
+                    }
+                }
+            }
+            return Action::Nothing;
+        }
+        Modal::IamDiff(state) => {
+            let need_typed = state.need_typed_confirm;
+            match key.code {
+                KeyCode::Esc => app.cancel_iam_modal(),
+                KeyCode::Enter => return app.confirm_iam_diff(),
+                KeyCode::Char('y' | 'Y') if !need_typed => return app.confirm_iam_diff(),
+                _ if need_typed => {
+                    state.confirm.handle_event(&Event::Key(key));
+                }
+                _ => {}
+            }
+            return Action::Nothing;
+        }
+        Modal::IamDossier(state) => {
+            match key.code {
+                KeyCode::Esc => app.cancel_iam_modal(),
+                KeyCode::Tab => state.next_section(),
+                KeyCode::BackTab => state.prev_section(),
+                KeyCode::Char('j') | KeyCode::Down => {
+                    state.scroll = state.scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    state.scroll = state.scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => state.scroll = state.scroll.saturating_add(10),
+                KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
+                _ => {}
+            }
+            return Action::Nothing;
+        }
+        Modal::IamResult(state) => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.cancel_iam_modal(),
+                KeyCode::Char('j') | KeyCode::Down => {
+                    state.scroll = state.scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    state.scroll = state.scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => state.scroll = state.scroll.saturating_add(10),
+                KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
+                _ => {}
+            }
+            return Action::Nothing;
+        }
         Modal::None => {}
     }
 
@@ -593,6 +657,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     // Welcome page: lazy startup, dedicated key set (no resource keys yet).
     if app.welcome {
         return handle_welcome_key(app, key);
+    }
+
+    // IAM view: dedicated keys (tabs, scope target checkboxes, guided actions).
+    if app.view == ViewKind::Iam
+        && matches!(app.modal, Modal::None)
+        && let Some(action) = handle_iam_key(app, key)
+    {
+        return action;
     }
 
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -703,6 +775,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('3') => return Action::SwitchView(ViewKind::Redis),
         KeyCode::Char('4') => return Action::SwitchView(ViewKind::AlloyDb),
         KeyCode::Char('5') => return Action::SwitchView(ViewKind::Cai),
+        KeyCode::Char('6') => return Action::SwitchView(ViewKind::Iam),
         KeyCode::Char('j') | KeyCode::Down => nav(app, 1),
         KeyCode::Char('k') | KeyCode::Up => nav(app, -1),
         KeyCode::Left | KeyCode::Char('h') if app.focus == Focus::Tree => {
@@ -764,6 +837,143 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         _ => {}
     }
     Action::Nothing
+}
+
+/// IAM view keys. Returns `None` to fall through to the global keymap
+/// (reload, command palette, filter, help, drawer, zoom, view switches).
+fn handle_iam_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    match key.code {
+        KeyCode::Tab => {
+            app.iam.tab = app.iam.tab.next();
+            app.iam.selected = 0;
+            app.iam.clamp_selection();
+            Some(Action::Nothing)
+        }
+        KeyCode::BackTab => {
+            app.iam.tab = app.iam.tab.prev();
+            app.iam.selected = 0;
+            app.iam.clamp_selection();
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('1') => {
+            app.iam.tab = IamTab::Principals;
+            app.iam.selected = 0;
+            app.iam.clamp_selection();
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('2') => {
+            app.iam.tab = IamTab::Bindings;
+            app.iam.selected = 0;
+            app.iam.clamp_selection();
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('3') => {
+            app.iam.tab = IamTab::Roles;
+            app.iam.selected = 0;
+            app.iam.clamp_selection();
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('m') => {
+            app.iam.toggle_expansion();
+            app.status = format!("target expansion: {:?}", app.iam.expansion);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char(' ') => {
+            if app.tree_visible && !app.iam.scope_nodes.is_empty() {
+                app.iam.toggle_node(app.iam.tree_sel);
+            }
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            if app.focus == Focus::Tree && app.tree_visible {
+                app.iam.move_tree(1);
+            } else {
+                app.iam.move_selection(1);
+            }
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if app.focus == Focus::Tree && app.tree_visible {
+                app.iam.move_tree(-1);
+            } else {
+                app.iam.move_selection(-1);
+            }
+            Some(Action::Nothing)
+        }
+        KeyCode::Home => {
+            if app.focus == Focus::Tree && app.tree_visible {
+                app.iam.tree_sel = 0;
+            } else {
+                app.iam.selected = 0;
+            }
+            Some(Action::Nothing)
+        }
+        KeyCode::End => {
+            if app.focus == Focus::Tree && app.tree_visible {
+                app.iam.tree_sel = app.iam.scope_nodes.len().saturating_sub(1);
+            } else {
+                app.iam.selected = app.iam.list_len().saturating_sub(1);
+            }
+            Some(Action::Nothing)
+        }
+        KeyCode::PageDown => {
+            app.iam.move_selection(10);
+            Some(Action::Nothing)
+        }
+        KeyCode::PageUp => {
+            app.iam.move_selection(-10);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('g') => {
+            app.open_iam_form(IamFormKind::Grant);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('r') => {
+            app.open_iam_form(IamFormKind::Revoke);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('s') => {
+            app.open_iam_form(IamFormKind::SyncRoles);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('u') => {
+            app.open_iam_form(IamFormKind::UpdateRole);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('c') => {
+            app.open_iam_form(IamFormKind::CreateRole);
+            Some(Action::Nothing)
+        }
+        KeyCode::Char('d') => {
+            app.open_iam_form(IamFormKind::DeleteRole);
+            Some(Action::Nothing)
+        }
+        KeyCode::Enter => {
+            if app.focus == Focus::Tree && app.tree_visible {
+                app.iam.toggle_node(app.iam.tree_sel);
+                return Some(Action::Nothing);
+            }
+            let member = match app.iam.tab {
+                IamTab::Principals => app.iam.selected_principal().map(|p| p.member.clone()),
+                IamTab::Bindings => app.iam.selected_binding().map(|b| b.member.clone()),
+                IamTab::Roles => None,
+            };
+            match member {
+                Some(m) => Some(app.open_iam_dossier(m)),
+                None => Some(Action::Nothing),
+            }
+        }
+        KeyCode::Esc => {
+            if app.focus == Focus::Tree {
+                app.focus = Focus::Table;
+            } else {
+                app.iam.checked.clear();
+                app.selected.clear();
+            }
+            Some(Action::Nothing)
+        }
+        _ => None,
+    }
 }
 
 fn handle_explain_key(app: &mut App, key: KeyEvent) -> Action {

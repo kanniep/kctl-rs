@@ -72,7 +72,7 @@ pub(super) fn render_welcome(f: &mut Frame, area: Rect, app: &mut App) {
             app.profile_name, app.quota_label
         ))
         .dim(),
-        Line::from(" Press 1-5 or Enter to open · P to narrow scope first · : for commands").dim(),
+        Line::from(" Press 1-6 or Enter to open · P to narrow scope first · : for commands").dim(),
     ];
     let header: Vec<Line> = header.into_iter().take(usize::from(header_h)).collect();
     f.render_widget(Paragraph::new(header), rows[1]);

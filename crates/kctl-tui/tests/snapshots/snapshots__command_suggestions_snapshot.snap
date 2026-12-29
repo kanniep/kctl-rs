@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI 3 resources              "
+" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI  IAM 3 resources         "
 "┌ Scope [t] ─────────────────┐┌ Cloud Run — /: - · auto-compact ───────────────────────────────────────────────────────┐"
 "│▼ org/1                     ││  SEL  NAME                                                │MIN    │MAX    │STATUS      │"
 "│  ▶ Production              ││▶ [ ]  api                                                 ┊2      ┊10     ┊READY       │"
@@ -34,11 +34,11 @@ expression: draw(&mut app)
 "││ sql           Cloud SQL instances                         │                            ┊       ┊       ┊            │"
 "││ redis         Memorystore Redis                           │                            ┊       ┊       ┊            │"
 "││ alloydb       AlloyDB clusters                            │                            ┊       ┊       ┊            │"
+"││ iam           IAM principals, bindings, roles             │                            ┊       ┊       ┊            │"
 "││ scope         auto | org/<id> | folder/<id> | proj/<id>   │                            ┊       ┊       ┊            │"
 "││ scopes        pick accessible folders/projects            │                            ┊       ┊       ┊            │"
 "││ cols          pick visible columns for current view       │                            ┊       ┊       ┊            │"
 "││ profile       profile <name>                              │                            ┊       ┊       ┊            │"
-"││ bookmark      save current scope as <name>                │                            ┊       ┊       ┊            │"
 "└└───────────────────────────────────────────────────────────┘─────────────────────────────────────────────────────────┘"
 ":█                                                                                                                      "
 " [:] cmd  [/] filter  [Enter] detail  [l] logs  [C] cols  [s] scale  [n] nat  [M] mon  [o] TUI log  [?] help  [q] quit  "

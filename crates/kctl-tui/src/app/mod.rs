@@ -6,6 +6,8 @@
 //! confirmation, and live LRO operation tracking.
 
 pub mod cloud;
+pub mod iam;
+pub use iam::*;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -24,6 +26,7 @@ use kctl_gcp::storage::{Bucket, GcsListing};
 use kctl_gcp::trace::TraceDetail;
 use kctl_resources::cloudrun::{self, CloudRunAdapter, NatSummary, RunMutation, RunResource};
 use kctl_resources::explain::{self, Facts, Finding};
+use kctl_resources::iam::{IamPolicyMutation, IamRoleMutation, build_principal_summaries};
 use kctl_resources::investigate::Investigation;
 use kctl_resources::maintenance::{self, MaMutation};
 use kctl_resources::observability::{
@@ -224,6 +227,8 @@ pub struct App {
     pub agent_session: Option<AgentState>,
     /// Multi-cloud backend registry & active non-GCP view state (strangler pattern).
     pub cloud: cloud::CloudState,
+    /// IAM view state (tabs, scope target tree, guided mutation state).
+    pub iam: iam::IamState,
 }
 
 /// Zero-allocation case-insensitive comparison matching `a.to_lowercase().cmp(&b.to_lowercase())`.
@@ -356,6 +361,7 @@ impl App {
             ai: kctl_core::config::AiConfig::default(),
             agent_session: None,
             cloud: cloud::CloudState::default(),
+            iam: iam::IamState::default(),
         }
     }
 
@@ -412,7 +418,10 @@ impl App {
         self.filter_mode = None;
         self.selected.clear();
         self.close_inspector();
-        self.modal = Modal::None;
+        if !matches!(self.modal, Modal::IamResult(_)) {
+            self.modal = Modal::None;
+        }
+        self.iam.reset();
         if self.focus == Focus::Inspector {
             self.focus = Focus::Table;
         }
@@ -439,6 +448,7 @@ impl App {
                 if let Some(spec) = self.spec.clone() {
                     self.scope_cache = Some((spec, Instant::now(), tree.clone()));
                 }
+                self.iam.rebuild_scope_tree(&tree);
                 self.tree = Some(tree);
             }
             AppEvent::ScopeTreeUpdated { generation, tree } => {
@@ -453,6 +463,7 @@ impl App {
                 if let Some(root) = tree.roots.first() {
                     self.tree_state.open(vec![node_identifier(root)]);
                 }
+                self.iam.rebuild_scope_tree(&tree);
                 // CAI-derived rows carry project numbers until the full tree
                 // lands; rewrite them (and their full names) to project IDs.
                 let needs_remap = self
@@ -547,6 +558,151 @@ impl App {
                             r["name"].as_str().unwrap_or("-"),
                             r["error"].as_str().unwrap_or("unknown")
                         ));
+                    }
+                }
+            }
+            AppEvent::IamBindingsLoaded {
+                generation,
+                bindings,
+                error,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.iam.generation = generation;
+                self.iam.bindings = bindings;
+                self.iam.principals = build_principal_summaries(&self.iam.bindings);
+                self.iam.loading_bindings = false;
+                self.iam.clamp_selection();
+                if let Some(e) = error {
+                    self.iam.error = Some(e.clone());
+                    self.push_log(format!("[error] iam bindings: {e}"));
+                    self.status = format!("iam bindings error: {e}");
+                } else {
+                    self.status = format!(
+                        "iam: {} bindings, {} principals, {} roles",
+                        self.iam.bindings.len(),
+                        self.iam.principals.len(),
+                        self.iam.roles.len()
+                    );
+                    self.push_log(format!(
+                        "[iam] loaded {} bindings ({} principals)",
+                        self.iam.bindings.len(),
+                        self.iam.principals.len()
+                    ));
+                }
+            }
+            AppEvent::IamRolesLoaded {
+                generation,
+                roles,
+                error,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.iam.roles = roles;
+                self.iam.loading_roles = false;
+                self.iam.clamp_selection();
+                if let Some(e) = error {
+                    self.push_log(format!("[error] iam roles: {e}"));
+                    self.status = format!("iam roles error: {e}");
+                } else {
+                    self.status = format!(
+                        "iam: {} bindings, {} principals, {} roles",
+                        self.iam.bindings.len(),
+                        self.iam.principals.len(),
+                        self.iam.roles.len()
+                    );
+                    self.push_log(format!("[iam] loaded {} roles", self.iam.roles.len()));
+                }
+            }
+            AppEvent::IamDossierLoaded {
+                generation,
+                member,
+                result,
+            } => {
+                if let Modal::IamDossier(state) = &mut self.modal
+                    && state.generation == generation
+                    && state.member == member
+                {
+                    state.loading = false;
+                    match result {
+                        Ok(d) => {
+                            state.dossier = Some(d);
+                            state.error = None;
+                        }
+                        Err(e) => {
+                            state.error = Some(e.clone());
+                            self.push_log(format!("[error] iam dossier {member}: {e}"));
+                        }
+                    }
+                }
+            }
+            AppEvent::IamPlanReady { generation, result } => {
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(plan) => {
+                        self.open_iam_diff(plan);
+                    }
+                    Err(e) => {
+                        self.modal = Modal::None;
+                        self.status = format!("plan error: {e}");
+                        self.push_log(format!("[error] iam plan: {e}"));
+                    }
+                }
+            }
+            AppEvent::IamApplyDone {
+                generation,
+                title,
+                result,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        let counts: Vec<String> = report
+                            .counts
+                            .iter()
+                            .map(|(k, v)| format!("{k}:{v}"))
+                            .collect();
+                        let failed = report
+                            .results
+                            .iter()
+                            .filter(|r| r["status"].as_str() == Some("ERROR"))
+                            .count();
+                        for w in &report.warnings {
+                            self.push_log(format!("[warning] {w}"));
+                        }
+                        for r in &report.results {
+                            if r["status"].as_str() == Some("ERROR") {
+                                self.push_log(format!(
+                                    "[error] {}/{}: {}",
+                                    r["project"].as_str().unwrap_or("-"),
+                                    r["name"].as_str().unwrap_or("-"),
+                                    r["error"].as_str().unwrap_or("unknown")
+                                ));
+                            }
+                        }
+                        self.push_log(format!("[iam] {title} applied — {}", counts.join(" ")));
+                        if failed > 0 {
+                            self.status = format!("{title}: {failed} failed — see log");
+                        } else {
+                            self.status = format!("{title} done — {}", counts.join(" "));
+                        }
+                        self.drawer_open = true;
+                        self.modal = Modal::IamResult(Box::new(IamResultState {
+                            title,
+                            report,
+                            scroll: 0,
+                        }));
+                    }
+                    Err(e) => {
+                        self.modal = Modal::None;
+                        self.status = format!("apply error: {e}");
+                        self.push_log(format!("[error] iam apply: {e}"));
                     }
                 }
             }
@@ -2326,6 +2482,12 @@ impl App {
                 summary: "cross-project resource inventory search",
                 action: WelcomeAction::Service(ViewKind::Cai),
             },
+            WelcomeItem {
+                shortcut: '6',
+                name: "IAM",
+                summary: "principals, bindings, custom roles, access dossier",
+                action: WelcomeAction::Service(ViewKind::Iam),
+            },
         ]
     }
 
@@ -2368,6 +2530,133 @@ impl App {
         match &self.scope_cache {
             Some((s, at, t)) if s == spec && at.elapsed() < TTL => Some(t.clone()),
             _ => None,
+        }
+    }
+
+    /// Open the principal access dossier overlay for `member`.
+    pub fn open_iam_dossier(&mut self, member: String) -> Action {
+        let generation = self.generation;
+        self.modal = Modal::IamDossier(Box::new(IamDossierState::new(
+            generation,
+            member.clone(),
+            self.spec.clone(),
+        )));
+        Action::IamDossier { member, generation }
+    }
+
+    /// Open a guided IAM mutation form (blocked in read-only mode).
+    pub fn open_iam_form(&mut self, kind: IamFormKind) {
+        if self.readonly {
+            self.status = "read-only mode — mutation disabled".into();
+            return;
+        }
+        self.modal = Modal::IamForm(Box::new(IamFormState::new(kind)));
+    }
+
+    /// Validate the active IAM form and return the plan action to dispatch.
+    pub fn submit_iam_form(&mut self, kind: IamFormKind, values: &[String]) -> Action {
+        if self.readonly {
+            self.status = "read-only mode — mutation disabled".into();
+            return Action::Nothing;
+        }
+        let generation = self.generation;
+        let built: Result<Result<IamPolicyMutation, IamRoleMutation>, String> = match kind {
+            IamFormKind::Grant | IamFormKind::Revoke | IamFormKind::SyncRoles => {
+                build_policy_mutation(kind, values).map(Ok)
+            }
+            IamFormKind::UpdateRole | IamFormKind::CreateRole | IamFormKind::DeleteRole => {
+                build_role_mutation(kind, values).map(Err)
+            }
+        };
+        match built {
+            Ok(Ok(mutation)) => {
+                let targets = self
+                    .iam
+                    .concrete_targets(self.spec.as_ref(), self.tree.as_ref());
+                if targets.is_empty() {
+                    self.status = "no IAM targets selected".into();
+                    self.push_log("[error] iam: no targets selected".into());
+                    return Action::Nothing;
+                }
+                self.modal = Modal::None;
+                self.status = format!(
+                    "planning {} across {} target(s)…",
+                    kind.title(),
+                    targets.len()
+                );
+                Action::IamPlanPolicy {
+                    targets,
+                    mutation,
+                    generation,
+                }
+            }
+            Ok(Err(mutation)) => {
+                self.modal = Modal::None;
+                self.status = format!("planning {}…", kind.title());
+                Action::IamPlanRole {
+                    mutation,
+                    generation,
+                }
+            }
+            Err(e) => {
+                self.status = format!("form error: {e}");
+                self.push_log(format!("[error] iam form: {e}"));
+                Action::Nothing
+            }
+        }
+    }
+
+    /// Open the IAM dry-run diff modal for a planned mutation.
+    pub fn open_iam_diff(&mut self, plan: IamPlanKind) {
+        let need_typed_confirm = plan.need_typed_confirm();
+        self.modal = Modal::IamDiff(IamDiffState {
+            plan,
+            need_typed_confirm,
+            confirm: Input::default(),
+        });
+        self.status = "review dry-run diff — confirm to apply, Esc cancels".into();
+    }
+
+    /// Confirm the IAM diff modal: returns the apply action when allowed.
+    pub fn confirm_iam_diff(&mut self) -> Action {
+        if self.readonly {
+            self.status = "read-only mode — mutation disabled".into();
+            return Action::Nothing;
+        }
+        let Modal::IamDiff(state) = &self.modal else {
+            return Action::Nothing;
+        };
+        if state.need_typed_confirm && !state.confirm.value().trim().eq_ignore_ascii_case("apply") {
+            self.status = "type APPLY to confirm this broad mutation".into();
+            return Action::Nothing;
+        }
+        if state.plan.will_change_count() == 0 {
+            self.modal = Modal::None;
+            self.status = "nothing to change".into();
+            self.push_log("[iam] no changes planned".into());
+            return Action::Nothing;
+        }
+        let title = state.plan.title();
+        let plan = state.plan.clone();
+        let generation = self.generation;
+        self.modal = Modal::None;
+        self.drawer_open = true;
+        self.status = format!("applying {title}…");
+        Action::IamApply {
+            title,
+            plan,
+            generation,
+        }
+    }
+
+    /// Cancel an open IAM modal without applying.
+    pub fn cancel_iam_modal(&mut self) {
+        if matches!(
+            self.modal,
+            Modal::IamForm(_) | Modal::IamDiff(_) | Modal::IamDossier(_) | Modal::IamResult(_)
+        ) {
+            self.modal = Modal::None;
+            self.status = "cancelled".into();
         }
     }
 

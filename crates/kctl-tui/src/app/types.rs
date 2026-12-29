@@ -214,6 +214,7 @@ pub enum ViewKind {
     Redis,
     AlloyDb,
     Cai,
+    Iam,
 }
 
 impl ViewKind {
@@ -224,7 +225,8 @@ impl ViewKind {
             "sql" | "cloudsql" => Ok(Self::Sql),
             "redis" | "memorystore" => Ok(Self::Redis),
             "alloydb" => Ok(Self::AlloyDb),
-            other => anyhow::bail!("unknown view {other:?} (cai|run|sql|redis|alloydb)"),
+            "iam" | "iam-view" => Ok(Self::Iam),
+            other => anyhow::bail!("unknown view {other:?} (cai|run|sql|redis|alloydb|iam)"),
         }
     }
 
@@ -235,6 +237,7 @@ impl ViewKind {
             Self::Sql => "Cloud SQL",
             Self::Redis => "Memorystore Redis",
             Self::AlloyDb => "AlloyDB",
+            Self::Iam => "IAM",
         }
     }
 
@@ -246,6 +249,7 @@ impl ViewKind {
             Self::Sql => "sql",
             Self::Redis => "redis",
             Self::AlloyDb => "alloydb",
+            Self::Iam => "iam",
         }
     }
 
@@ -582,6 +586,30 @@ pub enum AppEvent {
         poll_ts: String,
         error: Option<String>,
     },
+    IamBindingsLoaded {
+        generation: u64,
+        bindings: Vec<kctl_resources::iam::IamBindingRecord>,
+        error: Option<String>,
+    },
+    IamRolesLoaded {
+        generation: u64,
+        roles: Vec<kctl_resources::iam::IamRoleRecord>,
+        error: Option<String>,
+    },
+    IamDossierLoaded {
+        generation: u64,
+        member: String,
+        result: Result<kctl_resources::iam::PrincipalAccessDossier, String>,
+    },
+    IamPlanReady {
+        generation: u64,
+        result: Result<IamPlanKind, String>,
+    },
+    IamApplyDone {
+        generation: u64,
+        title: String,
+        result: Result<BatchMutationReport, String>,
+    },
 }
 
 /// Parsed :command palette input.
@@ -677,6 +705,28 @@ pub enum Action {
         target: kctl_resources::observability::ObsTarget,
         severity: Option<String>,
         since: Option<String>,
+        generation: u64,
+    },
+    /// Fetch the principal access dossier.
+    IamDossier {
+        member: String,
+        generation: u64,
+    },
+    /// Plan an IAM policy mutation across concrete targets.
+    IamPlanPolicy {
+        targets: Vec<kctl_gcp::iam::IamScopeTarget>,
+        mutation: kctl_resources::iam::IamPolicyMutation,
+        generation: u64,
+    },
+    /// Plan an IAM role mutation.
+    IamPlanRole {
+        mutation: kctl_resources::iam::IamRoleMutation,
+        generation: u64,
+    },
+    /// Apply a confirmed IAM mutation plan.
+    IamApply {
+        title: String,
+        plan: IamPlanKind,
         generation: u64,
     },
 }
@@ -775,6 +825,14 @@ pub enum Modal {
     ScopePicker(Box<ScopePickerState>),
     /// Interactive column selector for the active view (`C` / `:cols`).
     ColumnPicker(ColumnPickerState),
+    /// IAM guided mutation form.
+    IamForm(Box<IamFormState>),
+    /// IAM dry-run diff preview + explicit confirmation.
+    IamDiff(IamDiffState),
+    /// Principal access dossier overlay.
+    IamDossier(Box<IamDossierState>),
+    /// IAM batch mutation result summary.
+    IamResult(Box<IamResultState>),
 }
 
 /// State for the interactive column-selector modal (`C` / `:cols`).

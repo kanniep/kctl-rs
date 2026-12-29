@@ -13,7 +13,7 @@ pub fn parse_command(raw: &str) -> Result<Command, String> {
     match head {
         "q" | "quit" | "exit" => Ok(Command::Quit),
         "cai" | "resources" | "assets" => Ok(Command::View(ViewKind::Cai)),
-        "run" | "sql" | "redis" | "alloydb" => ViewKind::parse(head)
+        "run" | "sql" | "redis" | "alloydb" | "iam" | "iam-view" => ViewKind::parse(head)
             .map(Command::View)
             .map_err(|e| e.to_string()),
         "scope" => {
@@ -76,6 +76,7 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("sql", "Cloud SQL instances", false),
     ("redis", "Memorystore Redis", false),
     ("alloydb", "AlloyDB clusters", false),
+    ("iam", "IAM principals, bindings, roles", false),
     ("scope", "auto | org/<id> | folder/<id> | proj/<id>", true),
     ("scopes", "pick accessible folders/projects", false),
     ("cols", "pick visible columns for current view", false),
@@ -347,10 +348,10 @@ mod suggestion_tests {
     #[test]
     fn empty_lists_all_commands() {
         let t = texts("");
-        assert_eq!(t.len(), 15);
+        assert_eq!(t.len(), 16);
         assert!(t.iter().any(|x| x == "cloud "));
         assert!(t.iter().any(|x| x == "cols"));
-        for c in ["cai", "run", "sql", "redis", "alloydb", "quit"] {
+        for c in ["cai", "run", "sql", "redis", "alloydb", "iam", "quit"] {
             assert!(t.iter().any(|x| x == c), "missing {c}");
         }
         assert!(t.iter().any(|x| x == "scope "));

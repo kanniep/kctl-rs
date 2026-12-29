@@ -2,7 +2,7 @@
 source: crates/kctl-tui/tests/snapshots.rs
 expression: draw(&mut app)
 ---
-" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI 3 resources              "
+" kctl  0.3.2 │ profile: acme │ quota: ops-alpha │ scope: org/1 │ Run  SQL  Redis  AlloyDB  CAI  IAM 3 resources         "
 "┌ kctl — Choose a Service ─────────────────────────────────────────────────────────────────────────────────────────────┐"
 "│                                           ██╗  ██╗ ██████╗████████╗██╗                                               │"
 "│                                           ██║ ██╔╝██╔════╝╚══██╔══╝██║                                               │"
@@ -13,14 +13,14 @@ expression: draw(&mut app)
 "│                                            multi-scope GCP explorer & ops                                            │"
 "│ Select a GCP service to explore (auto-discovers accessible scopes)                                                   │"
 "│ profile: acme   quota: ops-alpha                                                                                     │"
-"│ Press 1-5 or Enter to open · P to narrow scope first · : for commands                                                │"
+"│ Press 1-6 or Enter to open · P to narrow scope first · : for commands                                                │"
 "│┌ Services ──────────────────────────────────────────────────────────────────────────────────────────────────────────┐│"
 "││  [1] Cloud Run            services & jobs, scaling, NAT, revisions                                                 ││"
 "││  [2] Cloud SQL            instances, versions, maintenance windows                                                 ││"
 "││  [3] Memorystore Redis    instances, tiers, maintenance windows                                                    ││"
 "││  [4] AlloyDB              clusters, versions, maintenance windows                                                  ││"
 "││  [5] Cloud Asset (CAI)    cross-project resource inventory search                                                  ││"
-"││                                                                                                                    ││"
+"││  [6] IAM                  principals, bindings, custom roles, access dossier                                       ││"
 "││                                                                                                                    ││"
 "││                                                                                                                    ││"
 "││                                                                                                                    ││"
@@ -41,4 +41,4 @@ expression: draw(&mut app)
 "│└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│"
 "│ 1 Run · 2 SQL · 3 Redis · 4 AlloyDB · 5 CAI · P scope picker · : cmd · ? help                                        │"
 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
-" [j/k] move [Enter] open [1-5] service [P] scope picker [:] cmd [?] help [q] quit                                       "
+" [j/k] move [Enter] open [1-6] service [P] scope picker [:] cmd [?] help [q] quit                                       "

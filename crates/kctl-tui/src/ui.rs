@@ -22,6 +22,7 @@ use monitor::render_monitor;
 pub(crate) mod detail;
 mod drawer;
 mod help;
+mod iam;
 mod logo;
 mod logs;
 mod modals;
@@ -30,10 +31,12 @@ mod welcome;
 use detail::render_detail;
 use drawer::render_drawer;
 use help::render_help;
+use iam::render_iam;
 use logs::render_logs;
 use modals::{
     render_agent, render_column_picker, render_diff, render_explain, render_form, render_gcs,
-    render_nat, render_scope_picker, render_xray,
+    render_iam_diff, render_iam_form, render_iam_result, render_nat, render_scope_picker,
+    render_xray,
 };
 use table::render_table;
 use welcome::render_welcome;
@@ -76,6 +79,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
         app.table_geom = TableGeom::default();
     } else if app.welcome {
         render_welcome(f, content, app);
+        app.pane_layout = PaneLayout::default();
+        app.table_geom = TableGeom::default();
+    } else if app.view == ViewKind::Iam {
+        render_iam(f, content, app);
         app.pane_layout = PaneLayout::default();
         app.table_geom = TableGeom::default();
     } else if app.screen_mode == ScreenMode::Full {
@@ -200,6 +207,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Modal::Agent(state) => render_agent(f, area, state, app.spinner, &app.theme),
         Modal::ScopePicker(state) => render_scope_picker(f, area, state, &app.theme),
         Modal::ColumnPicker(state) => render_column_picker(f, area, state, &app.theme),
+        Modal::IamForm(state) => render_iam_form(f, area, state, &app.theme),
+        Modal::IamDiff(state) => render_iam_diff(f, area, state, &app.theme),
+        Modal::IamDossier(state) => iam::render_iam_dossier(f, area, state, &app.theme),
+        Modal::IamResult(state) => render_iam_result(f, area, state, &app.theme),
     }
     app.diff_btn_rects = diff_btns;
     if app.help_open {
@@ -231,6 +242,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
         ViewKind::Redis,
         ViewKind::AlloyDb,
         ViewKind::Cai,
+        ViewKind::Iam,
     ]
     .into_iter()
     .map(|v| {
@@ -240,6 +252,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &mut App) {
             ViewKind::Redis => "Redis",
             ViewKind::AlloyDb => "AlloyDB",
             ViewKind::Cai => "CAI",
+            ViewKind::Iam => "IAM",
         };
         (format!(" {short} "), v)
     })
@@ -564,7 +577,7 @@ fn render_hints(f: &mut Frame, area: Rect, app: &App) {
     }
     if app.welcome {
         let line = Line::from(
-            " [j/k] move [Enter] open [1-5] service [P] scope picker [:] cmd [?] help [q] quit ",
+            " [j/k] move [Enter] open [1-6] service [P] scope picker [:] cmd [?] help [q] quit ",
         )
         .dim();
         f.render_widget(Paragraph::new(line), area);
@@ -572,6 +585,8 @@ fn render_hints(f: &mut Frame, area: Rect, app: &App) {
     }
     let full = if app.focus == Focus::Tree {
         " [j/k] move  [h/l/←/→/Space] fold  [Enter] scope  [Backspace] back  [Tab/Esc] table  [t] hide  [P] picker  [?] help"
+    } else if app.view == ViewKind::Iam {
+        " [Tab] tab [j/k] move [Enter] dossier [Space] check [m] mode [g/r/s] policy [u/c/d] roles [o] log [?] help"
     } else if app.view == ViewKind::Run {
         " [:] cmd  [/] filter  [Enter] detail  [l] logs  [C] cols  [s] scale  [n] nat  [M] mon  [o] TUI log  [?] help  [q] quit"
     } else if app.view.service().is_some() {

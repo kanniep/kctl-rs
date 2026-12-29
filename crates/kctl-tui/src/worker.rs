@@ -13,15 +13,19 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use kctl_core::scope::{ScopeSpec, ScopeTree};
+use kctl_gcp::iam::RoleParent;
 use kctl_gcp::{GcpClient, ScopeResolver};
 use kctl_resources::cloudrun::{RunMutation, RunResource};
+use kctl_resources::iam::{
+    IamAdapter, IamFilter, IamMutationPlan, IamPolicyMutation, IamRoleMutation, IamRoleMutationPlan,
+};
 use kctl_resources::maintenance::MaMutation;
 use kctl_resources::{
     ApplyOptions, CaiAdapter, CaiFilter, CloudRunAdapter, DiscoveryEvent, MaResource,
     MaintenanceAdapter, ResourceAdapter, RunFilter, ServiceKind,
 };
 
-use crate::app::{AppEvent, Row, ViewKind};
+use crate::app::{AppEvent, IamPlanKind, Row, ViewKind};
 
 /// Spawn an accessible-scope search for the interactive scope picker modal.
 pub fn spawn_accessible_scopes(
@@ -284,6 +288,7 @@ async fn discover_rows(
                 .await
                 .map(|b| (b.items.into_iter().map(Row::Cai).collect(), b.warnings))
         }
+        ViewKind::Iam => Ok((vec![], vec![])),
         _ => {
             let service = view.service().expect("sql/redis/alloydb view");
             let adapter = MaintenanceAdapter::new(service);
@@ -387,6 +392,271 @@ pub fn spawn_apply_run(
                     .await;
             }
         }
+    });
+}
+
+/// Resolve the scope tree for the IAM view (reusing a cached tree when present).
+pub fn spawn_iam_load(
+    client: Arc<GcpClient>,
+    spec: ScopeSpec,
+    mode_map: BTreeMap<String, String>,
+    cached: Option<ScopeTree>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let tree = if let Some(t) = cached {
+            let _ = tx
+                .send(AppEvent::ScopeResolved {
+                    generation,
+                    tree: t.clone(),
+                })
+                .await;
+            t
+        } else {
+            let resolved = ScopeResolver::new(&client)
+                .resolve_with_progress(&spec, &mode_map, None)
+                .await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            match resolved {
+                Ok(t) => {
+                    let _ = tx
+                        .send(AppEvent::ScopeResolved {
+                            generation,
+                            tree: t.clone(),
+                        })
+                        .await;
+                    t
+                }
+                Err(e) => {
+                    let message = format!("iam scope: {e}");
+                    let _ = tx
+                        .send(AppEvent::Error {
+                            generation,
+                            message,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(AppEvent::IamBindingsLoaded {
+                            generation,
+                            bindings: vec![],
+                            error: Some("scope resolution failed".into()),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(AppEvent::IamRolesLoaded {
+                            generation,
+                            roles: vec![],
+                            error: Some("scope resolution failed".into()),
+                        })
+                        .await;
+                    return;
+                }
+            }
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let adapter = IamAdapter::with_default_endpoints(client.clone());
+        let bindings_res = adapter
+            .discover_bindings(&spec, &IamFilter::default(), None)
+            .await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let (bindings, bindings_err) = match bindings_res {
+            Ok(b) => (b, None),
+            Err(e) => (vec![], Some(e.to_string())),
+        };
+        let _ = tx
+            .send(AppEvent::IamBindingsLoaded {
+                generation,
+                bindings,
+                error: bindings_err,
+            })
+            .await;
+
+        let mut parents: Vec<RoleParent> = Vec::new();
+        if let Some(org) = &spec.org {
+            parents.push(RoleParent::organization(org.clone()));
+        }
+        for p in &spec.projects {
+            parents.push(RoleParent::project(p.clone()));
+        }
+        if parents.is_empty() {
+            for root in &tree.roots {
+                match root.kind {
+                    kctl_core::scope::NodeKind::Org => {
+                        parents.push(RoleParent::organization(root.id.clone()));
+                    }
+                    kctl_core::scope::NodeKind::Project => {
+                        parents.push(RoleParent::project(root.id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let roles_res = adapter.list_roles(&parents, true, false).await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let (roles, roles_err) = match roles_res {
+            Ok(r) => (r, None),
+            Err(e) => (vec![], Some(e.to_string())),
+        };
+        let _ = tx
+            .send(AppEvent::IamRolesLoaded {
+                generation,
+                roles,
+                error: roles_err,
+            })
+            .await;
+    });
+}
+
+/// Build the principal access dossier in a background task.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_iam_dossier(
+    client: Arc<GcpClient>,
+    member: String,
+    spec: ScopeSpec,
+    bindings: Vec<kctl_resources::iam::IamBindingRecord>,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let adapter = IamAdapter::with_default_endpoints(client);
+        let res = adapter
+            .build_principal_dossier(&member, &spec, &bindings, true, true)
+            .await
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::IamDossierLoaded {
+                generation,
+                member,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Plan an IAM policy mutation across concrete targets.
+pub fn spawn_iam_plan_policy(
+    client: Arc<GcpClient>,
+    targets: Vec<kctl_gcp::iam::IamScopeTarget>,
+    mutation: IamPolicyMutation,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let adapter = IamAdapter::with_default_endpoints(client);
+        let res = adapter
+            .plan_policy_mutations(&targets, &mutation)
+            .await
+            .map(IamPlanKind::Policy)
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::IamPlanReady {
+                generation,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Plan an IAM role mutation.
+pub fn spawn_iam_plan_role(
+    client: Arc<GcpClient>,
+    mutation: IamRoleMutation,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let adapter = IamAdapter::with_default_endpoints(client);
+        let res = adapter
+            .plan_role_mutations(&mutation)
+            .await
+            .map(IamPlanKind::Role)
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::IamPlanReady {
+                generation,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Apply a confirmed IAM policy mutation plan (dry_run = false).
+pub fn spawn_iam_apply_policy(
+    client: Arc<GcpClient>,
+    title: String,
+    plan: IamMutationPlan,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let adapter = IamAdapter::with_default_endpoints(client);
+        let opts = crate::app::iam::confirmed_apply_options();
+        let res = adapter
+            .apply_policy_mutations(&plan, &opts, None)
+            .await
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::IamApplyDone {
+                generation,
+                title,
+                result: res,
+            })
+            .await;
+    });
+}
+
+/// Apply a confirmed IAM role mutation plan (dry_run = false).
+pub fn spawn_iam_apply_role(
+    client: Arc<GcpClient>,
+    title: String,
+    plan: IamRoleMutationPlan,
+    generation: u64,
+    tx: mpsc::Sender<AppEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let adapter = IamAdapter::with_default_endpoints(client);
+        let opts = crate::app::iam::confirmed_apply_options();
+        let res = adapter
+            .apply_role_mutations(&plan, &opts, None)
+            .await
+            .map_err(|e| e.to_string());
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx
+            .send(AppEvent::IamApplyDone {
+                generation,
+                title,
+                result: res,
+            })
+            .await;
     });
 }
 

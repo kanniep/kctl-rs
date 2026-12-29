@@ -33,7 +33,7 @@ use kctl_core::config::{active_profile, default_mode_map, load_config, resolve_q
 use kctl_core::scope::ScopeSpec;
 use kctl_gcp::{GcpClient, TokenProvider};
 
-use app::{Action, AnyMutation, AnyTargets, Modal, SPINNER};
+use app::{Action, AnyMutation, AnyTargets, IamPlanKind, Modal, SPINNER};
 use kctl_resources::observability::Range;
 
 /// Launch options (CLI parses flags; None scope = auto-discover accessible scopes).
@@ -323,6 +323,18 @@ fn reload_current(
     } else {
         app.fresh_scope_cache(&spec)
     };
+    if app.view == ViewKind::Iam {
+        worker::spawn_iam_load(
+            client.clone(),
+            spec,
+            mode_map.clone(),
+            cached,
+            app.generation,
+            tx.clone(),
+            cancel.child_token(),
+        );
+        return;
+    }
     worker::spawn_load(
         client.clone(),
         worker::LoadRequest {
@@ -492,7 +504,10 @@ where
                     // pending worker events so none are lost, flush once, then exit.
                     while let Ok(ev) = rx.try_recv() {
                         dirty = true;
-                        let refresh = matches!(ev, AppEvent::ApplyDone { .. });
+                        let refresh = matches!(
+                            ev,
+                            AppEvent::ApplyDone { .. } | AppEvent::IamApplyDone { .. }
+                        );
                         app.apply(ev);
                         if refresh {
                             app.view_cache.clear();
@@ -508,10 +523,16 @@ where
             Some(ev) = rx.recv() => {
                 dirty = true;
                 // Coalesce bursty worker events (e.g. discovery chunks) before painting once.
-                let mut need_refresh = matches!(ev, AppEvent::ApplyDone { .. });
+                let mut need_refresh = matches!(
+                    ev,
+                    AppEvent::ApplyDone { .. } | AppEvent::IamApplyDone { .. }
+                );
                 app.apply(ev);
                 while let Ok(more) = rx.try_recv() {
-                    need_refresh |= matches!(more, AppEvent::ApplyDone { .. });
+                    need_refresh |= matches!(
+                        more,
+                        AppEvent::ApplyDone { .. } | AppEvent::IamApplyDone { .. }
+                    );
                     app.apply(more);
                 }
                 if need_refresh {
@@ -965,6 +986,70 @@ where
                     cancel.child_token(),
                 );
             }
+            Action::IamDossier { member, generation } => {
+                if let Some(spec) = app.spec.clone() {
+                    worker::spawn_iam_dossier(
+                        client.clone(),
+                        member,
+                        spec,
+                        app.iam.bindings.clone(),
+                        generation,
+                        tx.clone(),
+                        cancel.child_token(),
+                    );
+                } else if let Modal::IamDossier(s) = &mut app.modal {
+                    s.loading = false;
+                    s.error = Some("IAM dossier needs a scope".into());
+                }
+            }
+            Action::IamPlanPolicy {
+                targets,
+                mutation,
+                generation,
+            } => {
+                worker::spawn_iam_plan_policy(
+                    client.clone(),
+                    targets,
+                    mutation,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::IamPlanRole {
+                mutation,
+                generation,
+            } => {
+                worker::spawn_iam_plan_role(
+                    client.clone(),
+                    mutation,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                );
+            }
+            Action::IamApply {
+                title,
+                plan,
+                generation,
+            } => match plan {
+                IamPlanKind::Policy(plan) => worker::spawn_iam_apply_policy(
+                    client.clone(),
+                    title,
+                    plan,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                ),
+                IamPlanKind::Role(plan) => worker::spawn_iam_apply_role(
+                    client.clone(),
+                    title,
+                    plan,
+                    generation,
+                    tx.clone(),
+                    cancel.child_token(),
+                ),
+            },
             Action::Nothing => {}
         }
         if app.should_quit {

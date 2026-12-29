@@ -362,6 +362,263 @@ pub(super) fn render_diff(
     ]
 }
 
+pub(super) fn render_iam_form(
+    f: &mut Frame,
+    area: Rect,
+    state: &crate::app::IamFormState,
+    theme: &Palette,
+) {
+    let height = (state.fields.len() as u16 * 2 + 7).clamp(12, 34);
+    let rect = popup(area, 72, height.min(90));
+    f.render_widget(Clear, rect);
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, field) in state.fields.iter().enumerate() {
+        let active = idx == state.active;
+        let label_style = if active {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.dim)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} {}: ", if active { "▸" } else { " " }, field.label),
+                label_style,
+            ),
+            Span::raw(field.input.value().to_string()),
+            if active {
+                Span::styled("█", Style::default().fg(theme.dim))
+            } else {
+                Span::raw("")
+            },
+        ]));
+        if field.input.value().is_empty() && active {
+            lines.push(Line::from(format!("    {}", field.placeholder)).dim());
+        }
+    }
+    lines.push(Line::from(""));
+    lines
+        .push(Line::from("Enter: preview dry-run diff   Tab/Down: next field   Esc: cancel").dim());
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::bordered()
+            .border_style(Style::default().fg(theme.border))
+            .title(Line::from(format!(" {} ", state.kind.title())).bold()),
+    );
+    f.render_widget(p, rect);
+}
+
+pub(super) fn render_iam_diff(
+    f: &mut Frame,
+    area: Rect,
+    state: &crate::app::IamDiffState,
+    theme: &Palette,
+) {
+    let rect = popup(area, 88, 80);
+    f.render_widget(Clear, rect);
+    let plan = &state.plan;
+    let changes = plan.changes();
+    let will_change = plan.will_change_count();
+    let unchanged = changes
+        .iter()
+        .filter(|c| matches!(c.disposition, ChangeDisposition::Unchanged))
+        .count();
+    let skipped = changes.len().saturating_sub(will_change + unchanged);
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!(
+            " {} — {} targets — {} will change | {} no-op | {} skipped",
+            plan.title(),
+            match plan {
+                crate::app::IamPlanKind::Policy(p) => p.targets.len(),
+                crate::app::IamPlanKind::Role(_) => changes.len(),
+            },
+            will_change,
+            unchanged,
+            skipped
+        ))
+        .bold(),
+        Line::from(""),
+    ];
+    for w in plan.warnings() {
+        lines.push(Line::from(Span::styled(
+            format!(" ⚠ {w}"),
+            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+        )));
+    }
+    if !plan.warnings().is_empty() {
+        lines.push(Line::from(""));
+    }
+    let mut last_key: Option<String> = None;
+    for change in changes {
+        let key = change.resource_id.display_key();
+        if last_key.as_deref() != Some(key.as_str()) {
+            lines.push(Line::from(Span::styled(
+                format!(" {key}"),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            last_key = Some(key);
+        }
+        match &change.disposition {
+            ChangeDisposition::WillChange => {
+                lines.push(Line::from(vec![Span::styled(
+                    format!("   + {}: {}", change.action, "change"),
+                    Style::default().fg(theme.ok),
+                )]));
+                for fld in &change.fields {
+                    lines.push(Line::from(Span::styled(
+                        format!("     - {}: {}", fld.field, fld.before),
+                        Style::default().fg(theme.error),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!("     + {}: {}", fld.field, fld.after),
+                        Style::default().fg(theme.ok),
+                    )));
+                }
+            }
+            ChangeDisposition::Unchanged => {
+                lines.push(Line::from(Span::styled(
+                    format!("   NoOp {}: {}", change.action, "unchanged"),
+                    Style::default().fg(theme.dim),
+                )));
+                for fld in &change.fields {
+                    lines.push(Line::from(Span::styled(
+                        format!("     = {}: {}", fld.field, fld.after),
+                        Style::default().fg(theme.dim),
+                    )));
+                }
+            }
+            ChangeDisposition::NotApplicable { reason } => {
+                lines.push(Line::from(Span::styled(
+                    format!("   SKIP {}: {reason}", change.action),
+                    Style::default().fg(theme.warn),
+                )));
+            }
+        }
+    }
+    if changes.is_empty() {
+        lines.push(Line::from(" (no changes planned)".dim()));
+    }
+    lines.push(Line::from(""));
+    let inner = Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.accent))
+        .title(Line::from(format!(" Dry-run diff — {} ", plan.title())).bold());
+    if state.need_typed_confirm {
+        lines.push(Line::from(Span::styled(
+            " ⚠ broad-scope mutation — type apply to confirm:",
+            Style::default()
+                .fg(theme.error)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(vec![
+            Span::raw(" > "),
+            Span::raw(state.confirm.value().to_string()),
+            Span::styled("█", Style::default().fg(theme.dim)),
+        ]));
+        lines.push(Line::from(" Esc: cancel ".dim()));
+        f.render_widget(block, rect);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        return;
+    }
+    lines.push(Line::from(Span::styled(
+        " APPLY BANNER — Enter or y to apply · Esc to cancel ",
+        Style::default()
+            .fg(theme.selection_fg)
+            .bg(theme.ok)
+            .add_modifier(Modifier::BOLD),
+    )));
+    f.render_widget(block, rect);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+pub(super) fn render_iam_result(
+    f: &mut Frame,
+    area: Rect,
+    state: &crate::app::IamResultState,
+    theme: &Palette,
+) {
+    let rect = popup(area, 84, 76);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.accent))
+        .title(Line::from(format!(" Result — {} ", state.title)).bold());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(inner);
+    let mut lines: Vec<Line> = vec![
+        Line::from(format!(
+            " service: {}   dry_run: {}",
+            state.report.service, state.report.dry_run
+        ))
+        .bold(),
+    ];
+    if !state.report.counts.is_empty() {
+        let counts: Vec<String> = state
+            .report
+            .counts
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        lines.push(Line::from(format!(" counts: {}", counts.join("  "))));
+    }
+    if let Some(t) = &state.report.timing {
+        lines.push(Line::from(format!(" timing: {t:?}")).dim());
+    }
+    lines.push(Line::from(""));
+    for r in &state.report.results {
+        let status = r["status"].as_str().unwrap_or("UNKNOWN");
+        let ok = status != "ERROR";
+        let target = r["target"]
+            .as_str()
+            .or_else(|| r["resource"].as_str())
+            .or_else(|| r["resource_name"].as_str())
+            .unwrap_or("");
+        let message = r["error"]
+            .as_str()
+            .or_else(|| r["message"].as_str())
+            .unwrap_or("");
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" [{status}] "),
+                Style::default()
+                    .fg(if ok { theme.ok } else { theme.error })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(if message.is_empty() {
+                target.to_string()
+            } else {
+                format!("{target} — {message}")
+            }),
+        ]));
+    }
+    if state.report.results.is_empty() {
+        lines.push(Line::from(" (no result rows)".dim()));
+    }
+    for w in &state.report.warnings {
+        lines.push(Line::from(Span::styled(
+            format!(" ⚠ {w}"),
+            Style::default().fg(theme.warn),
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((state.scroll, 0)),
+        chunks[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(" [j/k] scroll  [Esc/Enter] close").dim()),
+        chunks[1],
+    );
+}
+
 pub(super) fn render_nat(f: &mut Frame, area: Rect, s: &NatSummary, theme: &Palette) {
     let rect = popup(area, 82, 66);
     f.render_widget(Clear, rect);

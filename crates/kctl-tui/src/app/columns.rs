@@ -127,6 +127,18 @@ const CAI_ALL_COLUMNS: &[Column] = &[
     extra("labels", "LABELS", Width::Fixed(24)),
 ];
 
+const IAM_ALL_COLUMNS: &[Column] = &[
+    col("sel", "SEL", Width::Fixed(4), false),
+    col("member", "MEMBER", Width::Min(22), false),
+    col("role", "ROLE", Width::Fixed(24), false),
+    col("scope", "SCOPE", Width::Fixed(22), true),
+    col("origin", "ORIGIN", Width::Fixed(12), false),
+    col("condition", "CONDITION", Width::Fixed(16), true),
+    extra("kind", "KIND", Width::Fixed(12)),
+    extra("risk", "RISK", Width::Fixed(9)),
+    extra("flags", "FLAGS", Width::Fixed(18)),
+];
+
 /// Full catalog of selectable columns for a view.
 pub fn all_columns(view: ViewKind) -> Vec<Column> {
     match view {
@@ -135,6 +147,7 @@ pub fn all_columns(view: ViewKind) -> Vec<Column> {
         ViewKind::Redis => REDIS_ALL_COLUMNS.to_vec(),
         ViewKind::AlloyDb => ALLOYDB_ALL_COLUMNS.to_vec(),
         ViewKind::Cai => CAI_ALL_COLUMNS.to_vec(),
+        ViewKind::Iam => IAM_ALL_COLUMNS.to_vec(),
     }
 }
 
