@@ -15,6 +15,7 @@ pub mod logging;
 pub mod lro;
 pub mod monitoring;
 pub mod scope;
+pub mod secrets;
 pub mod storage;
 pub mod trace;
 
