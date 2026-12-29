@@ -81,6 +81,23 @@ impl GcpApiError {
         self.status == 404
     }
 
+    /// True when a write lost an optimistic-concurrency race (HTTP 409, ABORTED,
+    /// or an explicit ETag mismatch). Callers retry by re-reading and re-applying.
+    pub fn is_etag_conflict(&self) -> bool {
+        if self.status == 409 {
+            return true;
+        }
+        if self
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("ABORTED"))
+        {
+            return true;
+        }
+        let low = self.message.to_lowercase();
+        low.contains("etag") || low.contains("concurrent")
+    }
+
     /// Per-minute quota exhaustion (longer backoff schedule than generic 429).
     pub fn is_minute_quota(&self) -> bool {
         if self.reason.as_deref() == Some("RATE_LIMIT_EXCEEDED") {

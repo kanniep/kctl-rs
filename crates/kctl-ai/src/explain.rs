@@ -13,6 +13,8 @@ const SYSTEM: &str = "You are a concise Google Cloud operations assistant. Given
 fn sev(s: &Severity) -> &'static str {
     match s {
         Severity::Critical => "CRITICAL",
+        Severity::High => "HIGH",
+        Severity::Medium => "MEDIUM",
         Severity::Warning => "WARNING",
         Severity::Info => "INFO",
     }

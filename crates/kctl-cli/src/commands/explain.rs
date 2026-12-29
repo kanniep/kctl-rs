@@ -139,6 +139,8 @@ pub async fn run_explain(args: ExplainArgs, quota: Option<&str>) -> anyhow::Resu
         for f in findings {
             let (label, color) = match f.severity {
                 Severity::Critical => ("CRITICAL", Color::Red),
+                Severity::High => ("HIGH", Color::Red),
+                Severity::Medium => ("MEDIUM", Color::Yellow),
                 Severity::Warning => ("WARNING", Color::Yellow),
                 Severity::Info => ("INFO", Color::Cyan),
             };

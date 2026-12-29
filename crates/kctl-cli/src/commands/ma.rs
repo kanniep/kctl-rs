@@ -267,6 +267,7 @@ pub async fn run(
                 wait: !exec.no_wait,
                 poll_interval: Duration::from_secs_f64(exec.poll_interval.max(0.01)),
                 timeout: Duration::from_secs_f64(exec.timeout.max(1.0)),
+                dry_run: false,
             };
             let (tx, mut rx) = mpsc::channel::<OperationEvent>(64);
             let label = service.label();

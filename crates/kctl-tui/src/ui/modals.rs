@@ -645,7 +645,9 @@ pub(super) fn render_explain(
             .iter()
             .fold((0, 0, 0), |(c, w, i), fnd| match fnd.severity {
                 kctl_resources::explain::Severity::Critical => (c + 1, w, i),
-                kctl_resources::explain::Severity::Warning => (c, w + 1, i),
+                kctl_resources::explain::Severity::High
+                | kctl_resources::explain::Severity::Medium
+                | kctl_resources::explain::Severity::Warning => (c, w + 1, i),
                 kctl_resources::explain::Severity::Info => (c, w, i + 1),
             });
     let status = if state.loading {
@@ -667,6 +669,8 @@ pub(super) fn render_explain(
     for fnd in &state.findings {
         let (label, color) = match fnd.severity {
             kctl_resources::explain::Severity::Critical => ("CRITICAL", theme.error),
+            kctl_resources::explain::Severity::High => ("HIGH", theme.error),
+            kctl_resources::explain::Severity::Medium => ("MEDIUM", theme.warn),
             kctl_resources::explain::Severity::Warning => ("WARNING", theme.warn),
             kctl_resources::explain::Severity::Info => ("INFO", theme.info),
         };

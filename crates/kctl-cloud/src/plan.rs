@@ -115,6 +115,8 @@ pub struct ApplyOptions {
     pub wait: bool,
     pub poll_interval: Duration,
     pub timeout: Duration,
+    /// When true, apply returns a dry-run report without dispatching writes.
+    pub dry_run: bool,
 }
 
 impl Default for ApplyOptions {
@@ -124,6 +126,7 @@ impl Default for ApplyOptions {
             wait: true,
             poll_interval: Duration::from_secs(5),
             timeout: Duration::from_secs(1800),
+            dry_run: false,
         }
     }
 }
@@ -197,5 +200,6 @@ mod tests {
         assert!(opts.wait);
         assert_eq!(opts.poll_interval, Duration::from_secs(5));
         assert_eq!(opts.timeout, Duration::from_secs(1800));
+        assert!(!opts.dry_run);
     }
 }

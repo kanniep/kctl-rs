@@ -6,6 +6,7 @@
 
 use crate::cai::CaiAsset;
 use crate::cloudrun::{RunKind, RunResource};
+use crate::iam::IamBindingRecord;
 use crate::maintenance::{MaResource, ServiceKind};
 use kctl_gcp::logging::LogEntry;
 use kctl_gcp::monitoring::Alert;
@@ -15,6 +16,8 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Severity {
     Critical,
+    High,
+    Medium,
     Warning,
     Info,
 }
@@ -288,6 +291,229 @@ pub fn explain(
     }
 
     out.sort_by(|a, b| a.severity.cmp(&b.severity).then(a.code.cmp(b.code)));
+    out
+}
+
+fn iam_condition_expiry(expression: &str) -> Option<jiff::Timestamp> {
+    let idx = expression.find("timestamp(")?;
+    let rest = &expression[idx + "timestamp(".len()..];
+    let rest = rest.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &rest[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    rest[..end].parse::<jiff::Timestamp>().ok()
+}
+
+fn is_prod_like(b: &IamBindingRecord) -> bool {
+    if matches!(
+        b.scope,
+        crate::iam::IamScopeTarget::Organization(_) | crate::iam::IamScopeTarget::Folder(_)
+    ) {
+        return true;
+    }
+    let mut haystacks: Vec<&str> = vec![b.resource_name.as_str()];
+    if let Some(p) = &b.project {
+        haystacks.push(p.as_str());
+    }
+    if let Some(o) = &b.organization {
+        haystacks.push(o.as_str());
+    }
+    haystacks.extend(b.folders.iter().map(String::as_str));
+    haystacks
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("prod"))
+}
+
+fn is_org_admin_role(role: &str) -> bool {
+    let lower = role.to_ascii_lowercase();
+    lower.contains("admin")
+        || matches!(
+            lower.as_str(),
+            "roles/owner" | "roles/editor" | "roles/resourcemanager.organizationadmin"
+        )
+}
+
+fn is_primitive_high_role(role: &str) -> bool {
+    matches!(role, "roles/owner" | "roles/editor")
+}
+
+fn iam_findings_from_bindings(bindings: &[crate::iam::IamBindingRecord]) -> Vec<Finding> {
+    let mut out: Vec<Finding> = Vec::new();
+    let now = jiff::Timestamp::now().as_second();
+    for b in bindings {
+        let scope_display = b.scope.display();
+        if b.is_public {
+            out.push(Finding {
+                severity: Severity::Critical,
+                code: "IAM_PUBLIC_ACCESS",
+                title: "Public IAM access".into(),
+                detail: format!(
+                    "{} is bound to {} on {}.",
+                    b.member, b.role, scope_display
+                ),
+                recommendation: "Remove allUsers/allAuthenticatedUsers bindings or replace with scoped authenticated principals.".into(),
+            });
+        }
+        if is_primitive_high_role(&b.role) && is_prod_like(b) {
+            out.push(Finding {
+                severity: Severity::High,
+                code: "IAM_PRIMITIVE_ROLE",
+                title: "Primitive role on broad or production scope".into(),
+                detail: format!(
+                    "{} holds {} on {}.",
+                    b.member, b.role, scope_display
+                ),
+                recommendation: "Replace primitive Owner/Editor with least-privilege predefined or custom roles.".into(),
+            });
+        }
+        if matches!(b.scope, crate::iam::IamScopeTarget::Organization(_))
+            && is_org_admin_role(&b.role)
+        {
+            out.push(Finding {
+                severity: Severity::High,
+                code: "IAM_ORG_WIDE_ADMIN",
+                title: "Organization-wide administrative grant".into(),
+                detail: format!(
+                    "{} holds {} at organization scope {}.",
+                    b.member, b.role, scope_display
+                ),
+                recommendation: "Constrain administrative roles to folders/projects and prefer conditional, time-bound grants.".into(),
+            });
+        }
+        if b.is_deleted_principal {
+            out.push(Finding {
+                severity: Severity::Medium,
+                code: "IAM_DELETED_PRINCIPAL",
+                title: "Orphaned deleted principal".into(),
+                detail: format!(
+                    "Deleted principal {} still holds {} on {}.",
+                    b.member, b.role, scope_display
+                ),
+                recommendation: "Remove bindings referencing deleted principals to reduce policy drift and attack surface.".into(),
+            });
+        }
+        if !b.is_conditional
+            && b.role.to_ascii_lowercase().contains("admin")
+            && !matches!(b.scope, crate::iam::IamScopeTarget::Organization(_))
+        {
+            out.push(Finding {
+                severity: Severity::Medium,
+                code: "IAM_BROAD_ADMIN_GRANT",
+                title: "Unconditional administrative grant".into(),
+                detail: format!(
+                    "{} holds {} without a condition on {}.",
+                    b.member, b.role, scope_display
+                ),
+                recommendation:
+                    "Add an expiry or resource constraint condition, or narrow the role.".into(),
+            });
+        }
+        if let Some(cond) = &b.condition
+            && let Some(ts) = iam_condition_expiry(&cond.expression)
+        {
+            let delta = ts.as_second().saturating_sub(now);
+            if delta <= 0 {
+                out.push(Finding {
+                    severity: Severity::Info,
+                    code: "IAM_EXPIRED_CONDITION",
+                    title: "Expired conditional access".into(),
+                    detail: format!(
+                        "Condition '{}' on {} ({}) expired at {}.",
+                        cond.title, b.member, b.role, ts
+                    ),
+                    recommendation:
+                        "Remove the expired binding or renew it with a new explicit expiry.".into(),
+                });
+            } else if delta <= 7 * 24 * 3600 {
+                out.push(Finding {
+                    severity: Severity::Info,
+                    code: "IAM_EXPIRED_CONDITION",
+                    title: "Conditional access nearing expiry".into(),
+                    detail: format!(
+                        "Condition '{}' on {} ({}) expires at {}.",
+                        cond.title, b.member, b.role, ts
+                    ),
+                    recommendation:
+                        "Confirm whether the access should be renewed or removed before expiry."
+                            .into(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then(a.code.cmp(b.code))
+            .then(a.title.cmp(&b.title))
+            .then(a.detail.cmp(&b.detail))
+    });
+    out.dedup();
+    out
+}
+
+/// Pure deterministic IAM binding risk rules (public access, primitive roles, deleted principals, conditions).
+pub fn explain_iam_bindings(bindings: &[crate::iam::IamBindingRecord]) -> Vec<Finding> {
+    iam_findings_from_bindings(bindings)
+}
+
+/// Pure deterministic IAM dossier risk rules, including stale service-account keys.
+pub fn explain_principal_dossier(dossier: &crate::iam::PrincipalAccessDossier) -> Vec<Finding> {
+    let mut all: Vec<crate::iam::IamBindingRecord> =
+        Vec::with_capacity(dossier.direct_bindings.len() + dossier.inherited_bindings.len());
+    all.extend(dossier.direct_bindings.iter().cloned());
+    all.extend(dossier.inherited_bindings.iter().cloned());
+    let mut out = iam_findings_from_bindings(&all);
+
+    if dossier.member.starts_with("deleted:") || dossier.kind.is_deleted() {
+        out.push(Finding {
+            severity: Severity::Medium,
+            code: "IAM_DELETED_PRINCIPAL",
+            title: "Orphaned deleted principal".into(),
+            detail: format!("Principal {} is a deleted identity.", dossier.member),
+            recommendation: "Remove all bindings referencing this deleted principal.".into(),
+        });
+    }
+
+    if let Some(sa) = &dossier.service_account_info {
+        let mut oldest = sa
+            .oldest_user_managed_key_age_days
+            .or(sa.oldest_key_age_days);
+        let now = jiff::Timestamp::now().as_second();
+        for key in &sa.user_managed_keys {
+            if let Some(ts) = key
+                .valid_after_time
+                .as_deref()
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            {
+                let age_days = (now.saturating_sub(ts.as_second()) / 86400) as u64;
+                oldest = Some(oldest.map_or(age_days, |cur| cur.max(age_days)));
+            }
+        }
+        if let Some(days) = oldest.filter(|d| *d > 90) {
+            out.push(Finding {
+                severity: Severity::Medium,
+                code: "IAM_STALE_SA_KEY",
+                title: "Stale user-managed service-account key".into(),
+                detail: format!(
+                    "Service account {} has a user-managed key at least {} days old.",
+                    sa.email, days
+                ),
+                recommendation: "Rotate or delete user-managed keys older than 90 days and prefer workload identity federation.".into(),
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then(a.code.cmp(b.code))
+            .then(a.title.cmp(&b.title))
+            .then(a.detail.cmp(&b.detail))
+    });
+    out.dedup();
     out
 }
 

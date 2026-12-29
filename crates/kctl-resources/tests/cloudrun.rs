@@ -82,6 +82,7 @@ fn fast_opts() -> ApplyOptions {
         wait: true,
         poll_interval: Duration::from_millis(1),
         timeout: Duration::from_secs(5),
+        dry_run: false,
     }
 }
 

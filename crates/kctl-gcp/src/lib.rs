@@ -10,6 +10,7 @@ pub mod cai;
 pub mod client;
 pub mod error;
 pub mod errorreporting;
+pub mod iam;
 pub mod logging;
 pub mod lro;
 pub mod monitoring;
