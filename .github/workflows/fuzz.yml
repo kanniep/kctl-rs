@@ -26,7 +26,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: fuzz-${{ matrix.target }}
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-fuzz
       - name: Build + run fuzz target (60s)
